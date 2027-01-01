@@ -30,6 +30,12 @@ wheels/
 
 # Runtime outputs & scratch files
 out_openpeec.s*p
+/inductor_50g.s2p
+/inductor_50g_std.s2p
+/inductor_50g_high.s2p
+/mim_280f.s1p
+/examples/inductor_50g.s2p
+/examples/mim_280f.s1p
 *.log
 tmp/
 .tmp/
