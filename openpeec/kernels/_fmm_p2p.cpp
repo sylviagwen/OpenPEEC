@@ -477,7 +477,7 @@ void fmm_precompute_z_p2p_static(
 
 void fmm_assemble_z_p2p_freq(
     double w, double k0, double rad_coeff, int bochner_rad,
-    const double* r_eff, const double* lengths,
+    const double* r_eff, const double* x_eff, const double* lengths,
     const int* fil_zid, int n_fz, int n_grid,
     const double* rho_grid,
     const double* ga_re, const double* ga_im,
@@ -514,13 +514,25 @@ void fmm_assemble_z_p2p_freq(
                     double sinc_val = (ang > 1e-12) ? (s_ang / ang) : 1.0;
                     re = rad_coeff * dll * sinc_val;
                     im = w * lf * c_ang;
-                    if (gi == gj) re += r_eff[gi];
+                    if (gi == gj) {
+                        re += r_eff[gi];
+                        if (x_eff) {
+                            double x_add = x_eff[gi];
+                            if (im > 0.0 && im + x_add < 0.25 * im) x_add = -0.75 * im;
+                            im += x_add;
+                        }
+                    }
                 } else {
                     re = w * lf * s_ang;
                     im = w * lf * c_ang;
                     if (gi == gj) {
                         double li = lengths[gi];
                         re += r_eff[gi] + rad_coeff * li * li;
+                        if (x_eff) {
+                            double x_add = x_eff[gi];
+                            if (im > 0.0 && im + x_add < 0.25 * im) x_add = -0.75 * im;
+                            im += x_add;
+                        }
                     }
                 }
                 if (zi >= 0 && zj >= 0 && dll != 0.0) {

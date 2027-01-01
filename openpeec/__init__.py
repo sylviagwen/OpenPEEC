@@ -1,9 +1,9 @@
 """
-OpenPEEC v7.1.0 — Unified Full-Wave PEEC/MPIE EM Engine (GPU CUDA + CPU OpenMP).
+OpenPEEC v7.2.0 — Unified Full-Wave PEEC/MPIE EM Engine (GPU CUDA + CPU OpenMP).
 
 Single unified entry point covering both single passive devices and full-chip multi-device
 layouts via automatic engine selection across:
-  - Dense Full-Wave GPU/CPU (`solver_dense.py`)
+  - GPU CUDA / CPU OpenMP Dense PEEC/MPIE (`solver_dense.py`)
   - Zero-Dense Orientation-Decoupled H-ACA + Block-LDU GMRES (`solver_haca.py`)
   - 2.5D GPU Multilevel Black-Box FMM v2.0 (`fmm.py` + `solver_fmm.py`)
   - Strictly-Passive Adaptive Frequency Sweep (`afs.py`)
@@ -13,7 +13,7 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-__version__ = "7.1.0"
+__version__ = "7.2.0"
 
 _LAZY_EXPORTS = {
     "load_process": (".stackup", "load_process"),

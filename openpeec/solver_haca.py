@@ -54,7 +54,7 @@ _HLIB.precompute_z_near_static.restype = None
 
 _HLIB.assemble_z_haca_freq.argtypes = [
     ctypes.c_double, ctypes.c_double, ctypes.c_double,
-    _dp, _dp, _dp, _dp, _dp, _dp, _dp, _dp,
+    _dp, _dp, _dp, _dp, _dp, _dp, _dp, _dp, _dp,
     _ip, _ip, ctypes.c_int, ctypes.c_int, _dp, _dp, _dp,
     ctypes.c_int, _ip, _ip, _ip, _ip, _i64p,
     _dp, _dp, _dp, _dp, _dp,
@@ -75,7 +75,7 @@ _HLIB.precompute_z_near_static_proj.restype = None
 _HLIB.assemble_z_haca_freq_proj.argtypes = [
     ctypes.c_int,
     ctypes.c_double, ctypes.c_double, ctypes.c_double,
-    _dp, _dp, _dp, _dp, _dp, _dp, _dp, _dp,
+    _dp, _dp, _dp, _dp, _dp, _dp, _dp, _dp, _dp,
     _ip, _ip, ctypes.c_int, ctypes.c_int, _dp, _dp, _dp,
     ctypes.c_int, _ip, _ip, _ip, _ip, _i64p,
     _dp, _dp, _dp, _dp, _dp,
@@ -1062,6 +1062,7 @@ class StaticZGroupHACA:
         n_fz: int, rho_grid: np.ndarray,
         ga_re: np.ndarray, ga_im: np.ndarray,
         tol: float = 1e-4, max_rank: int = 40, n_threads: int = 16,
+        x_eff_global: Optional[np.ndarray] = None,
     ) -> HMatrixGPU:
         p = self.part
         if self.n == 0:
@@ -1070,6 +1071,10 @@ class StaticZGroupHACA:
                               np.zeros(0, np.int64), np.zeros(0, np.int64))
 
         r_eff_p = np.ascontiguousarray(r_eff_global[self.global_perm], dtype=np.float64)
+        x_eff_p = (
+            np.ascontiguousarray(x_eff_global[self.global_perm], dtype=np.float64)
+            if x_eff_global is not None else np.zeros(self.n, dtype=np.float64)
+        )
         near_c128 = np.empty(p.tot_near_elems, dtype=np.complex128)
 
         ranks = np.zeros(p.n_far, dtype=np.int32)
@@ -1090,7 +1095,7 @@ class StaticZGroupHACA:
             _HLIB.assemble_z_haca_freq_proj(
                 int(self.proj_axis),
                 float(w), float(k0), float(rad_coeff),
-                r_eff_p.ctypes.data_as(_dp), self.l_p.ctypes.data_as(_dp),
+                r_eff_p.ctypes.data_as(_dp), x_eff_p.ctypes.data_as(_dp), self.l_p.ctypes.data_as(_dp),
                 self.p0_p.ctypes.data_as(_dp), self.p1_p.ctypes.data_as(_dp),
                 self.u_p.ctypes.data_as(_dp), self.v_p.ctypes.data_as(_dp),
                 self.w_p.ctypes.data_as(_dp), self.t_p.ctypes.data_as(_dp),
@@ -1116,7 +1121,7 @@ class StaticZGroupHACA:
         else:
             _HLIB.assemble_z_haca_freq(
                 float(w), float(k0), float(rad_coeff),
-                r_eff_p.ctypes.data_as(_dp), self.l_p.ctypes.data_as(_dp),
+                r_eff_p.ctypes.data_as(_dp), x_eff_p.ctypes.data_as(_dp), self.l_p.ctypes.data_as(_dp),
                 self.p0_p.ctypes.data_as(_dp), self.p1_p.ctypes.data_as(_dp),
                 self.u_p.ctypes.data_as(_dp), self.v_p.ctypes.data_as(_dp),
                 self.w_p.ctypes.data_as(_dp), self.t_p.ctypes.data_as(_dp),
@@ -2726,29 +2731,12 @@ def solve_fullchip_haca(
         k0 = w * math.sqrt(MU0 * EPS0)
         rad_coeff = w * MU0 * k0 / (4.0 * np.pi)
 
-        # Skin-effect effective filament resistance (exact match to fullchip_mbf_solver.py)
-        R_eff = R_vec.copy()
-        if freq > 1e6:
-            surf_mask = (~is_via_arr) & (is_tb_arr | is_side_arr)
-            if np.any(surf_mask):
-                idx_s = np.where(surf_mask)[0]
-                delta_m = np.sqrt(2.0 / (w * MU0 * np.maximum(sigma_arr[idx_s], 1.0)))
-                both = is_tb_arr[idx_s] & is_side_arr[idx_s]
-                tb_only = is_tb_arr[idx_s] & (~is_side_arr[idx_s])
-                d_eff = np.where(
-                    both,
-                    (w_arr[idx_s] * t_arr[idx_s]) / np.maximum(w_arr[idx_s] + t_arr[idx_s], 1e-12),
-                    np.where(tb_only, t_arr[idx_s], w_arr[idx_s]),
-                )
-                xi = d_eff / np.maximum(delta_m, 1e-12)
-                fac = np.ones_like(xi)
-                m_hi = xi > 15.0
-                m_mid = (xi > skin_xi_thresh) & (~m_hi)
-                fac[m_hi] = xi[m_hi]
-                if np.any(m_mid):
-                    x2 = 2.0 * xi[m_mid]
-                    fac[m_mid] = xi[m_mid] * (np.sinh(x2) + np.sin(x2)) / np.maximum(np.cosh(x2) - np.cos(x2), 1e-15)
-                R_eff[idx_s] = R_vec[idx_s] * np.maximum(1.0, fac)
+        from .solver_dense import compute_skin_impedance_delta
+        R_eff, X_eff = compute_skin_impedance_delta(
+            freq, R_vec, sigma_arr, w_arr, t_arr,
+            is_via_arr, is_tb_arr, is_side_arr,
+            use_half_skin=False, apply_dowell=True, skin_xi_thresh=skin_xi_thresh,
+        )
 
         # Compute per-archetype common-mode p_cm_self and differential Y_diff_int
         arch_cm = {}
@@ -2776,6 +2764,7 @@ def solve_fullchip_haca(
                 w, k0, rad_coeff, R_eff, len(fil_z_unique), rho_grid,
                 gtabs["dga_re"][k_ac], gtabs["dga_im"][k_ac],
                 tol=aca_tol_z, max_rank=aca_max_rank, n_threads=n_threads,
+                x_eff_global=X_eff,
             )
             Hz_list.append((zg, hz, cp.asarray(zg.orig_indices)))
             z_vram += hz.vram_bytes
@@ -4054,20 +4043,12 @@ def solve_mesh_haca_gpu(
             _use_hs = any(c.thickness_um >= 1.5 for c in getattr(pp, "conductors", {}).values())
         else:
             _use_hs = bool(use_half_skin)
-        R_eff = R_vec.copy()
-        if _use_hs and freq > 1e6:
-            from .solver_dense import _half_layer_skin_np
-            delta_m = np.sqrt(2.0 / (w * MU0 * np.maximum(sigma_arr, 1.0)))
-            ft_raw = _half_layer_skin_np(t_arr, delta_m)
-            fw_raw = _half_layer_skin_np(w_arr, delta_m)
-            # Exact 2D parallel surface-skin area conductance (exact parity with solver_dense.py)
-            nv = ~is_via_arr
-            tb_v = nv & is_tb_arr
-            sd_v = nv & is_side_arr & (w_arr <= 4.0 * t_arr)
-            a_crn = (1.0 / ft_raw) + (1.0 / fw_raw) - (1.0 / (ft_raw * fw_raw))
-            f_crn = 1.0 / np.maximum(a_crn, 1e-6)
-            f_eff = np.where(tb_v & sd_v, f_crn, np.where(tb_v, ft_raw, np.where(sd_v, fw_raw, 1.0)))
-            R_eff = np.ascontiguousarray(R_vec * f_eff, dtype=np.float64)
+        from .solver_dense import compute_skin_impedance_delta
+        R_eff, X_eff = compute_skin_impedance_delta(
+            freq, R_vec, sigma_arr, w_arr, t_arr,
+            is_via_arr, is_tb_arr, is_side_arr,
+            use_half_skin=bool(_use_hs), apply_dowell=False,
+        )
 
         t_h0 = time.perf_counter()
         Hz_list = []
@@ -4077,6 +4058,7 @@ def solve_mesh_haca_gpu(
                 w, k0, rad_coeff, R_eff, len(fil_z_unique), rho_grid,
                 gtabs["dga_re"][k_ac], gtabs["dga_im"][k_ac],
                 tol=aca_tol_z, max_rank=aca_max_rank, n_threads=n_threads,
+                x_eff_global=X_eff,
             )
             Hz_list.append((zg, hz, cp.asarray(zg.orig_indices)))
             z_vram += hz.vram_bytes

@@ -1,5 +1,5 @@
 """
-Unified OpenPEEC Auto-Router (`inspect_gds` + `solve`) — v7.1.0.
+Unified OpenPEEC Auto-Router (`inspect_gds` + `solve`) — v7.2.0.
 
 Automatically inspects any GDSII layout (< 1 s) and dispatches to the optimal GPU engine
 without manual tuning, with optional universal strictly-passive Adaptive Frequency Sweep
@@ -17,6 +17,7 @@ without manual tuning, with optional universal strictly-passive Adaptive Frequen
 """
 from __future__ import annotations
 
+import math
 import os
 import resource
 import time
@@ -213,6 +214,7 @@ def solve(
     def_files: Optional[List[str]] = None,
     parsed_proc: Optional[ParsedProcess] = None,
     mode: str = "auto",
+    accuracy: str = "standard",
     force_flattened: bool = False,
     dense_dof_threshold: int = 36000,
     fmm_dof_threshold: int = 80000,
@@ -369,8 +371,42 @@ def solve(
     # ------------------------------------------------------------------------
     else:
         cname = cell_name or (meta.get("cell_name") if meta else None) or info["top_cell"]
+        acc_tier = str(accuracy or "standard").strip().lower()
+        if acc_tier not in ("standard", "high"):
+            raise ValueError(f"Unsupported accuracy '{accuracy}'. Choose from: standard, high.")
         cur_kw = dict(mesh_kw or {})
+        f_max_req = float(np.max(freqs_arr)) if len(freqs_arr) > 0 else 50e9
+        cur_kw.setdefault("f_max_hz", f_max_req)
         has_thick_metal = any(c.thickness_um >= 1.5 for c in pp.conductors.values())
+        max_thick_um = max((c.thickness_um for c in pp.conductors.values()), default=0.5)
+        is_large_flat = (info.get("n_polygons_flat", 0) >= 50000)
+
+        # v7.2 Unified Dual-Tier First-Principles Accuracy Controls:
+        # - standard: compact DOF + universal physics (distributed wide vias, conformal 45-deg strips,
+        #             delta(f_max)-graded 2D skin, Kramers-Kronig complex half-layer skin ALWAYS on thick metals)
+        # - high:     tapeout sign-off (finer delta(f_max) 2D cross-section & wavelength-capped panels/segments
+        #             + tighter H-ACA/FMM/GMRES tolerances, bounded safely within GPU VRAM)
+        if acc_tier == "high":
+            if is_large_flat:
+                cur_kw.setdefault("max_seg_um", 14.0)
+                cur_kw.setdefault("gnd_outer_seg_um", 30.0)
+                cur_kw.setdefault("max_panel_um", 28.0)
+                cur_kw.setdefault("n_lanes", 3)
+                cur_kw.setdefault("nt_thick", 3)
+                cur_kw.setdefault("nt_thin", 1)
+            else:
+                lam_g_um = (3e8 / max(f_max_req, 1e9)) / math.sqrt(4.1) * 1e6
+                cur_kw.setdefault("max_seg_um", round(min(7.5, max(5.0, lam_g_um / 45.0)), 2))
+                cur_kw.setdefault("max_panel_um", round(min(15.0, max(10.0, lam_g_um / 28.0)), 2))
+                cur_kw.setdefault("gnd_outer_seg_um", 18.0)
+                cur_kw.setdefault("n_lanes", 5 if has_thick_metal else 4)
+                cur_kw.setdefault("nt_thick", 6 if (max_thick_um >= 2.0 and f_max_req >= 75e9) else 5)
+                cur_kw.setdefault("nt_thin", 2)
+                cur_kw.setdefault("independent_z", True)
+        else:
+            if has_thick_metal and (not is_large_flat) and max_thick_um >= 2.5 and f_max_req >= 120e9:
+                cur_kw.setdefault("nt_thick", 5)
+
         if has_thick_metal:
             if "n_lanes" in cur_kw and int(cur_kw["n_lanes"]) < 2:
                 cur_kw["n_lanes"] = 2
@@ -378,14 +414,13 @@ def solve(
                 cur_kw["nt_thick"] = 2
             cur_kw.setdefault("adaptive_lanes", True)
         cur_kw.setdefault("rf_adaptive_refine", True)
-        eff_nt_thick = int(cur_kw.get("nt_thick", 4))
-        use_half_skin = cur_kw.pop("use_half_skin", True if (has_thick_metal and eff_nt_thick <= 3) else False)
-        if len(freqs_arr) > 0:
-            cur_kw.setdefault("f_max_hz", float(np.max(freqs_arr)))
+        # v7.2 Track B1: Enable Kramers-Kronig complex 2D half-layer skin whenever thick metal is present
+        use_half_skin = cur_kw.pop("use_half_skin", True if (has_thick_metal or max_thick_um >= 0.85) else False)
+
         if route in ("haca", "fmm"):
             if info.get("n_rf_moms", 0) > 0:
                 cur_kw.setdefault("compress_rf_moms", True)
-            if mode == "auto" and info.get("n_polygons_flat", 0) >= 50000:
+            if mode == "auto" and is_large_flat:
                 cur_kw.setdefault("max_seg_um", 18.0)
                 cur_kw.setdefault("gnd_outer_seg_um", 40.0)
                 cur_kw.setdefault("n_lanes", 2)
@@ -408,6 +443,9 @@ def solve(
         if route == "fmm":
             fkw = dict(fmm_kw or {}); eff_v = fkw.pop("verbose", verbose)
             fkw.setdefault("use_half_skin", use_half_skin)
+            if acc_tier == "high":
+                fkw.setdefault("gmres_tol", 5e-7)
+                fkw.setdefault("m2l_svd_tol", 5e-5)
             res = solve_mesh_fmm_gpu(
                 mesh, pp, freqs_arr, emx_ports=emx_ports, n_threads=fkw.pop("n_threads", n_threads),
                 afs=fkw.pop("afs", afs), afs_kw=fkw.pop("afs_kw", afs_kw), z0=z0, verbose=eff_v, **fkw,
@@ -423,6 +461,10 @@ def solve(
             if mode == "auto" and info.get("n_polygons_flat", 0) >= 50000:
                 hkw.setdefault("gmres_tol", 5e-6)
             hkw.setdefault("use_half_skin", use_half_skin)
+            if acc_tier == "high":
+                hkw.setdefault("aca_tol_z", 5e-5)
+                hkw.setdefault("aca_tol_p", 5e-5)
+                hkw.setdefault("gmres_tol", 5e-7)
             hkw.setdefault("z0", z0)
             if afs and len(freqs_arr) > 6:
                 res = _solve_mesh_haca_with_afs(
@@ -449,6 +491,10 @@ def solve(
             if est_v > eff_cap and mode == "auto":
                 hkw = dict(haca_kw or {})
                 hkw.setdefault("use_half_skin", use_half_skin)
+                if acc_tier == "high":
+                    hkw.setdefault("aca_tol_z", 5e-5)
+                    hkw.setdefault("aca_tol_p", 5e-5)
+                    hkw.setdefault("gmres_tol", 5e-7)
                 hkw.setdefault("z0", z0)
                 if afs and len(freqs_arr) > 6:
                     res = _solve_mesh_haca_with_afs(
@@ -509,6 +555,7 @@ def solve(
                 res["inspect_info"] = {k: v for k, v in info.items() if k != "_disc"}
                 res["wall_s"] = round(time.perf_counter() - t_entry0, 3)
 
+    res.setdefault("accuracy", str(accuracy or "standard").strip().lower())
     res.setdefault("z0", float(z0))
     res.setdefault("device_used", "gpu" if HAS_CUPY else "cpu")
     res.setdefault("peak_ram_gb", round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024.0 * 1024.0), 3))

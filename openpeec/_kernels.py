@@ -1,5 +1,5 @@
 """
-Unified multi-ABI C++/OpenMP kernel loader for OpenPEEC v7.1.0.
+Unified multi-ABI C++/OpenMP kernel loader for OpenPEEC v7.2.0.
 
 Automatically selects the matching prebuilt shared library (`el7_x86_64` for glibc < 2.28,
 `el8_x86_64` for glibc >= 2.28) or honors `OPENPEEC_KERNEL_DIR`, eliminating per-module

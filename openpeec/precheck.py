@@ -1,5 +1,5 @@
 """
-OpenPEEC v7.1.0 Pre-Simulation Layout Health Check (`precheck`).
+OpenPEEC v7.2.0 Pre-Simulation Layout Health Check (`precheck`).
 
 Performs a fast (< 2-3 s even on 44 MB / 13.7M-polygon tape-out GDSII) non-destructive audit:
   1. Dummy Fill (`FMET/FODPO/fill_m*`, dummy datatypes) & Seal Ring / CDU detection + one-click filtering.
@@ -143,7 +143,7 @@ class PrecheckReport:
 
     def summary_text(self) -> str:
         lines = [
-            f"=== OpenPEEC v7.1.0 Layout Precheck Report [{self.status}] ({self.elapsed_s:.3f} s) ===",
+            f"=== OpenPEEC v7.2.0 Layout Precheck Report [{self.status}] ({self.elapsed_s:.3f} s) ===",
             f"  GDS      : {self.gds_path} (top={self.top_cell}, cells={self.n_cells}, depth={self.max_depth}, polys={self.n_polygons_expanded:,})",
             f"  Process  : {self.proc_path}",
             f"  [1] Dummy Fill   : {self.dummy_fill['n_polygons']:,} polys across {self.dummy_fill['n_unique_cells']} cells ({self.dummy_fill['n_instances']:,} refs) | dummy_datatypes={self.dummy_fill['dummy_datatypes'][:6]}",

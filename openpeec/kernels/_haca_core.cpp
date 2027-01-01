@@ -725,7 +725,7 @@ void precompute_z_near_static(
 // 2) Per-frequency Z_f near-leaf FP64 + far-field FP32 ACA+ assembly
 void assemble_z_haca_freq(
     double w, double k0, double rad_coeff,
-    const double* r_eff, const double* lengths,
+    const double* r_eff, const double* x_eff, const double* lengths,
     const double* p0, const double* p1,
     const double* u_vec, const double* v_vec,
     const double* widths, const double* thicks,
@@ -776,6 +776,11 @@ void assemble_z_haca_freq(
                 double im = w * lf * std::cos(ang);
                 if (gi == gj) {
                     re += r_eff[gi];
+                    if (x_eff) {
+                        double x_add = x_eff[gi];
+                        if (im > 0.0 && im + x_add < 0.25 * im) x_add = -0.75 * im;
+                        im += x_add;
+                    }
                 }
                 if (zi >= 0 && zj >= 0) {
                     int goff = (zi * n_fz + zj) * n_grid;
@@ -874,7 +879,7 @@ void precompute_z_near_static_proj(
 void assemble_z_haca_freq_proj(
     int proj_axis,
     double w, double k0, double rad_coeff,
-    const double* r_eff, const double* lengths,
+    const double* r_eff, const double* x_eff, const double* lengths,
     const double* p0, const double* p1,
     const double* u_vec, const double* v_vec,
     const double* widths, const double* thicks,
@@ -924,6 +929,11 @@ void assemble_z_haca_freq_proj(
                 double im = w * lf * std::cos(ang);
                 if (gi == gj) {
                     re += wt_ii * r_eff[gi];
+                    if (x_eff) {
+                        double x_add = wt_ii * x_eff[gi];
+                        if (im > 0.0 && im + x_add < 0.25 * im) x_add = -0.75 * im;
+                        im += x_add;
+                    }
                 }
                 if (zi >= 0 && zj >= 0) {
                     int goff = (zi * n_fz + zj) * n_grid;

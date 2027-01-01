@@ -636,6 +636,7 @@ extern "C" void assemble_Zf_cpp(
     double rad_coeff,
     int bochner_rad,
     const double* r_eff,
+    const double* x_eff,
     const double* L_f,
     const double* R_ff,
     const double* rho_ff,
@@ -671,7 +672,14 @@ extern "C" void assemble_Zf_cpp(
                 re = w * lf * s_ang;
                 im = w * lf * c_ang;
             }
-            if (i == j) re += r_eff[i];
+            if (i == j) {
+                re += r_eff[i];
+                if (x_eff) {
+                    double x_add = x_eff[i];
+                    if (im > 0.0 && im + x_add < 0.25 * im) x_add = -0.75 * im;
+                    im += x_add;
+                }
+            }
 
             int zj = fil_zid[j];
             if (zi >= 0 && zj >= 0) {

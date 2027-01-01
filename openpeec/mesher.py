@@ -459,6 +459,15 @@ def _try_extract_constant_width_strip(pts_ccw: np.ndarray) -> Optional[Tuple[np.
 # Tier 1B: Block-Structured Local Per-Arm + 2D Corner Junction Decomposer
 # ============================================================================
 
+def _wide_via_subcuts(v0: float, v1: float, step_um: float = 3.8, max_sub: int = 4) -> List[float]:
+    """Return matched 1D sub-grid coordinates across a wide via footprint [v0, v1]."""
+    span = v1 - v0
+    if span <= 1.25 * step_um or span > 35.0:
+        return [v0, v1]
+    n_sub = min(max_sub, max(2, int(math.ceil(span / max(step_um, 1.5)))))
+    return [v0 + span * (k / n_sub) for k in range(n_sub + 1)]
+
+
 def _try_decompose_manhattan_blocks(
     poly: gdstk.Polygon,
     pts_clean: np.ndarray,
@@ -647,11 +656,12 @@ def _try_decompose_manhattan_blocks(
                     b_ports.append((px, py))
         B["local_ports"] = b_ports
 
+        _vstep_1b = min(max_seg_eff, 3.8)
         if B["kind"] == "H":
             B["ys"] = _lane_axis(y0, y1)
             vcuts = []
             for (vx0, _, vx1, _) in b_vias:
-                vcuts.extend([vx0, vx1])
+                vcuts.extend(_wide_via_subcuts(max(x0, vx0), min(x1, vx1), _vstep_1b))
             for (px, _py) in b_ports:
                 if x0 + 0.35 < px < x1 - 0.35:
                     vcuts.extend([px - 1.0, px + 1.0])
@@ -660,7 +670,7 @@ def _try_decompose_manhattan_blocks(
             B["xs"] = _lane_axis(x0, x1)
             vcuts = []
             for (_, vy0, _, vy1) in b_vias:
-                vcuts.extend([vy0, vy1])
+                vcuts.extend(_wide_via_subcuts(max(y0, vy0), min(y1, vy1), _vstep_1b))
             for (_px, py) in b_ports:
                 if y0 + 0.35 < py < y1 - 0.35:
                     vcuts.extend([py - 1.0, py + 1.0])
@@ -755,7 +765,7 @@ def _is_clean_tier1_or_2a(pts_ccw: np.ndarray) -> bool:
 
 
 def _split_polygon_t_junctions(
-    poly: gdstk.Polygon, w_est: float, max_depth: int = 6
+    poly: gdstk.Polygon, w_est: float, max_depth: int = 6, min_clean_frac: float = 0.85
 ) -> Tuple[List[gdstk.Polygon], List[Tuple[np.ndarray, np.ndarray]]]:
     """
     Recursively decompose a non-Manhattan polygon that fails Tier 2A strip extraction
@@ -765,6 +775,39 @@ def _split_polygon_t_junctions(
     """
     pts0 = _ensure_ccw(_clean_ring(np.asarray(poly.points, dtype=np.float64), tol=1e-4))
     if len(pts0) < 6 or _is_clean_tier1_or_2a(pts0):
+        return [poly], []
+
+    def _has_keyhole_slit(ring: np.ndarray) -> bool:
+        # Detect GDS hole-connecting zero-width keyhole slits: repeated vertex OR anti-parallel overlapping collinear edges
+        nr = len(ring)
+        for ii in range(nr):
+            pi = ring[ii]
+            for jj in range(ii + 2, nr):
+                if ii == 0 and jj == nr - 1:
+                    continue
+                if abs(pi[0] - ring[jj][0]) < 1e-3 and abs(pi[1] - ring[jj][1]) < 1e-3:
+                    return True
+        for ii in range(nr):
+            a0, a1 = ring[ii], ring[(ii + 1) % nr]
+            va = a1 - a0; la = float(np.linalg.norm(va))
+            if la < 1e-4:
+                continue
+            ua = va / la; na = np.array([-ua[1], ua[0]])
+            for jj in range(ii + 2, nr):
+                if ii == 0 and jj == nr - 1:
+                    continue
+                b0, b1 = ring[jj], ring[(jj + 1) % nr]
+                vb = b1 - b0; lb = float(np.linalg.norm(vb))
+                if lb < 1e-4:
+                    continue
+                ub = vb / lb
+                if float(np.dot(ua, ub)) < -0.999 and abs(float(np.dot(b0 - a0, na))) < 1e-3:
+                    s0 = float(np.dot(b1 - a0, ua)); s1 = float(np.dot(b0 - a0, ua))
+                    if min(la, max(s0, s1)) - max(0.0, min(s0, s1)) > 1e-3:
+                        return True
+        return False
+
+    if _has_keyhole_slit(pts0):
         return [poly], []
 
     area0 = abs(float(poly.area()))
@@ -1011,10 +1054,151 @@ def _split_polygon_t_junctions(
         sp_pts = _ensure_ccw(_clean_ring(np.asarray(sp.points, dtype=np.float64), tol=1e-4))
         if _is_clean_tier1_or_2a(sp_pts):
             clean_area += abs(float(sp.area()))
-    if clean_area < 0.85 * area0:
+    if clean_area < min_clean_frac * area0:
         return [poly], []
 
     return sub_polys, cuts
+
+
+def _extract_parallel_angled_strips(
+    poly: gdstk.Polygon, w_est: float, max_strips: int = 8
+) -> Tuple[List[gdstk.Polygon], List[Tuple[np.ndarray, np.ndarray]]]:
+    """
+    First-principles conformal 45-deg / arbitrary-angle strip extractor for complex
+    non-Manhattan polygons (including polygons with CMP keyhole slots or mitered junctions).
+    Detects anti-parallel non-Manhattan sidewall pairs, carves exact flush-cap rotated
+    rectangles (guaranteed Tier 2A angled_strip) via boolean subtraction, and records
+    watertight cut seams wherever a strip end-cap meets the remaining polygon pieces.
+    """
+    area0 = abs(float(poly.area()))
+    if area0 < 1.0:
+        return [poly], []
+    max_strip_w = max(24.0, 4.5 * w_est)
+
+    pending: List[gdstk.Polygon] = [poly]
+    out_strips: List[gdstk.Polygon] = []
+    out_rem: List[gdstk.Polygon] = []
+    out_cuts: List[Tuple[np.ndarray, np.ndarray]] = []
+
+    while pending and len(out_strips) < max_strips:
+        cur = pending.pop(0)
+        cur_area = abs(float(cur.area()))
+        pts = _ensure_ccw(_clean_ring(np.asarray(cur.points, dtype=np.float64), tol=1e-4))
+        nv = len(pts)
+        if cur_area < 1.0 or nv < 5 or _is_clean_tier1_or_2a(pts):
+            out_rem.append(cur)
+            continue
+
+        edges = []
+        for k in range(nv):
+            p0 = pts[k]
+            p1 = pts[(k + 1) % nv]
+            ev = p1 - p0
+            L = float(np.linalg.norm(ev))
+            if L < 1.5:
+                continue
+            u = ev / L
+            if abs(u[0]) > 0.05 and abs(u[1]) > 0.05:
+                edges.append((k, p0, p1, u, L))
+
+        best = None
+        for ia in range(len(edges)):
+            _, pa0, pa1, ua, La = edges[ia]
+            n_in = np.array([-ua[1], ua[0]], dtype=np.float64)
+            for ib in range(ia + 1, len(edges)):
+                _, pb0, pb1, ub, Lb = edges[ib]
+                if float(np.dot(ua, ub)) > -0.995:
+                    continue
+                w0 = float(np.dot(pb0 - pa0, n_in))
+                w1 = float(np.dot(pb1 - pa0, n_in))
+                if w0 * w1 <= 0.0:
+                    continue
+                if w0 < 0.0:
+                    ref_p, ref_u, ref_n, ref_L = pb0, ub, np.array([-ub[1], ub[0]], dtype=np.float64), Lb
+                    opp_p0, opp_p1 = pa0, pa1
+                    w_a = float(np.dot(opp_p0 - ref_p, ref_n))
+                    w_b = float(np.dot(opp_p1 - ref_p, ref_n))
+                else:
+                    ref_p, ref_u, ref_n, ref_L = pa0, ua, n_in, La
+                    opp_p0, opp_p1 = pb0, pb1
+                    w_a, w_b = w0, w1
+                # Strictly inscribed width: prevents irrational-angle (e.g. 60-deg) GDS grid rounding
+                # from overhanging raw metal by >1 nm and triggering air-bridge violations.
+                if min(w_a, w_b) <= 0.0 or abs(w_a - w_b) > 0.05:
+                    continue
+                w = min(w_a, w_b)
+
+                if not (0.35 <= w <= max_strip_w):
+                    continue
+                s_o0 = float(np.dot(opp_p1 - ref_p, ref_u))
+                s_o1 = float(np.dot(opp_p0 - ref_p, ref_u))
+                s0 = max(0.0, min(s_o0, s_o1))
+                s1 = min(ref_L, max(s_o0, s_o1))
+                L_ov = s1 - s0
+                if L_ov < max(1.5, 0.75 * w):
+                    continue
+                a_r = L_ov * w
+                if best is not None and a_r <= best[0]:
+                    continue
+
+                c0 = ref_p + s0 * ref_u
+                c1 = ref_p + s1 * ref_u
+                c2 = c1 + w * ref_n
+                c3 = c0 + w * ref_n
+                R = gdstk.Polygon(np.array([c0, c1, c2, c3], dtype=np.float64))
+                # Strict containment gate: all 4 corners + edge midpoints must lie within 0.5 nm of cur
+                cur_buf = gdstk.offset([cur], 5e-4, tolerance=1e-4)
+                chk_pts = [tuple(c0), tuple(c1), tuple(c2), tuple(c3),
+                           tuple(0.5 * (c0 + c1)), tuple(0.5 * (c2 + c3)), tuple(0.25 * (c0 + c1 + c2 + c3))]
+                if not all(any(gdstk.inside([pt], bp)[0] for bp in cur_buf) for pt in chk_pts):
+                    continue
+                ov = gdstk.boolean([R], [cur], "and", precision=1e-4)
+                if sum(abs(float(q.area())) for q in ov) < 0.998 * a_r:
+                    continue
+                rem_raw = gdstk.boolean([cur], [R], "not", precision=1e-4)
+                rem = [q for q in rem_raw if abs(float(q.area())) >= 1e-3]
+                rem_area = sum(abs(float(q.area())) for q in rem)
+                if abs((a_r + rem_area) - cur_area) > 2e-3 * max(cur_area, 1e-9):
+                    continue
+                if any(abs(float(q.area())) < 0.12 for q in rem):
+                    continue
+                best = (a_r, R, c0, c1, c2, c3, ref_u, rem)
+
+        if best is None:
+            out_rem.append(cur)
+            continue
+
+        _, R, c0, c1, c2, c3, ref_u, rem = best
+        out_strips.append(R)
+        if rem:
+            for (ca, cb, u_out) in ((c0, c3, -ref_u), (c1, c2, ref_u)):
+                probes = np.array([
+                    0.25 * ca + 0.75 * cb + 0.02 * u_out,
+                    0.50 * ca + 0.50 * cb + 0.02 * u_out,
+                    0.75 * ca + 0.25 * cb + 0.02 * u_out,
+                ], dtype=np.float64)
+                if bool(np.any(gdstk.inside(probes, rem))):
+                    out_cuts.append((ca.copy(), cb.copy()))
+            pending.extend(rem)
+
+    if not out_strips:
+        return [poly], []
+
+    final_polys: List[gdstk.Polygon] = list(out_strips)
+    final_cuts: List[Tuple[np.ndarray, np.ndarray]] = list(out_cuts)
+    for rp in (out_rem + pending):
+        rpts = _ensure_ccw(_clean_ring(np.asarray(rp.points, dtype=np.float64), tol=1e-4))
+        if len(rpts) >= 6 and (not _is_clean_tier1_or_2a(rpts)):
+            sp2, sc2 = _split_polygon_t_junctions(rp, w_est, min_clean_frac=0.50)
+            final_polys.extend(sp2)
+            final_cuts.extend(sc2)
+        else:
+            final_polys.append(rp)
+
+    tot_a = sum(abs(float(q.area())) for q in final_polys)
+    if abs(tot_a - area0) > 3e-3 * max(area0, 1e-9):
+        return [poly], []
+    return final_polys, final_cuts
 
 
 def _union_welding_abutting(
@@ -1244,6 +1428,7 @@ def _build_cutcell_grid_1d(
     max_seg_eff: float, gnd_outer_seg_um: float,
     port_xys: List[Tuple[float, float]],
     via_xys: List[Tuple[float, float]],
+    via_boxes: Optional[List[Tuple[float, float, float, float]]] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
     Narrow-neck-aware & vertex-aligned adaptive grid for Tier 2B cut-cell polygons.
@@ -1265,12 +1450,28 @@ def _build_cutcell_grid_1d(
             raw_y.append(min(by1, max(by0, py)))
             key_x.append(px)
             key_y.append(py)
-    for vx, vy in via_xys:
-        if bx0 - 2.0 <= vx <= bx1 + 2.0 and by0 - 2.0 <= vy <= by1 + 2.0:
-            raw_x.append(min(bx1, max(bx0, vx)))
-            raw_y.append(min(by1, max(by0, vy)))
-            key_x.append(vx)
-            key_y.append(vy)
+    if via_boxes and (not is_large_plane) and len(via_boxes) <= 40:
+        _vstep_cc = min(max_seg_eff, 3.8)
+        for (vx0, vy0, vx1, vy1) in via_boxes:
+            if vx1 < bx0 - 0.1 or vx0 > bx1 + 0.1 or vy1 < by0 - 0.1 or vy0 > by1 + 0.1:
+                continue
+            cx0, cx1 = max(bx0, vx0), min(bx1, vx1)
+            cy0, cy1 = max(by0, vy0), min(by1, vy1)
+            if (cx1 - cx0) >= 0.25:
+                for xc in _wide_via_subcuts(cx0, cx1, _vstep_cc):
+                    raw_x.append(xc)
+                    key_x.append(xc)
+            if (cy1 - cy0) >= 0.25:
+                for yc in _wide_via_subcuts(cy0, cy1, _vstep_cc):
+                    raw_y.append(yc)
+                    key_y.append(yc)
+    else:
+        for vx, vy in via_xys:
+            if bx0 - 2.0 <= vx <= bx1 + 2.0 and by0 - 2.0 <= vy <= by1 + 2.0:
+                raw_x.append(min(bx1, max(bx0, vx)))
+                raw_y.append(min(by1, max(by0, vy)))
+                key_x.append(vx)
+                key_y.append(vy)
 
     cx = _cluster_coords(raw_x, tol=v_tol)
     cy = _cluster_coords(raw_y, tol=v_tol)
@@ -2391,6 +2592,29 @@ def build_gds_mesh(
     total_area_mesh_um2 = 0.0
     max_seg_eff = max_seg_um * gs
 
+    # v7.2 Track B2: First-principles delta(f_max)-anchored geometric progression ratio
+    # Targets outer surface slice ~1.15 * delta(f_max) while bounding r <= r_max
+    # to prevent mid-band impedance-step overshoot across 1-200 GHz.
+    def _skin_z_ratio(cond: ParsedConductor, nt_val: int, base_ratio: float) -> float:
+        if nt_val < 3 or f_max_hz is None or f_max_hz <= 1e8 or cond.thickness_um < 0.85:
+            return base_ratio if nt_val >= 3 else 2.2
+        sig_c = max(float(cond.sigma_S_m), 1e5)
+        delta_um = math.sqrt(1.0 / (math.pi * float(f_max_hz) * (4e-7 * math.pi) * sig_c)) * 1e6
+        if cond.thickness_um < 2.0 * delta_um:
+            return base_ratio
+        target_frac = min(0.48 / max(nt_val / 2.0, 1.0), max(0.035, (1.15 * delta_um) / cond.thickness_um))
+        r_max = 2.55 if nt_val >= 6 else (2.75 if nt_val >= 5 else 2.65)
+        lo_r, hi_r = max(1.8, base_ratio), max(r_max, base_ratio)
+        if float(_nonuniform_partition(nt_val, ratio=lo_r)[0]) <= target_frac:
+            return lo_r
+        for _ in range(20):
+            mid_r = 0.5 * (lo_r + hi_r)
+            if float(_nonuniform_partition(nt_val, ratio=mid_r)[0]) > target_frac:
+                lo_r = mid_r
+            else:
+                hi_r = mid_r
+        return hi_r
+
     # Helper to compute z-slices for a conductor
     def _z_slicing(cond: ParsedConductor, nt_override: Optional[int] = None, z_ratio: float = 2.2, force_3d_z: Optional[bool] = None):
         z_bot = cond.z_bot_um * 1e-6
@@ -2398,7 +2622,8 @@ def build_gds_mesh(
         z_top = z_bot + thick
         z_mid = 0.5 * (z_bot + z_top)
         nt = int(nt_override) if nt_override is not None else (nt_thick if cond.thickness_um >= 0.85 else nt_thin)
-        t_fracs = _nonuniform_partition(nt, ratio=(z_ratio if nt >= 3 else 2.2))
+        eff_zr = _skin_z_ratio(cond, nt, z_ratio)
+        t_fracs = _nonuniform_partition(nt, ratio=eff_zr)
         t_edges = z_bot + np.concatenate([[0.0], np.cumsum(t_fracs)]) * thick
         t_centers = 0.5 * (t_edges[:-1] + t_edges[1:])
         _ind_z = independent_z if force_3d_z is None else bool(force_3d_z)
@@ -2579,8 +2804,12 @@ def build_gds_mesh(
             raw_area = abs(float(raw_p.area()))
             raw_west = _estimate_island_width_um(raw_p)
             pts_chk = _ensure_ccw(_clean_ring(np.asarray(raw_p.points, dtype=np.float64), tol=1e-4))
-            if len(pts_chk) >= 6 and (not _is_manhattan(pts_chk)) and (_try_extract_constant_width_strip(pts_chk) is None):
-                sub_ps, sub_cuts = _split_polygon_t_junctions(raw_p, raw_west)
+            if len(pts_chk) >= 5 and (not _is_manhattan(pts_chk)) and (_try_extract_constant_width_strip(pts_chk) is None):
+                sub_ps, sub_cuts = _split_polygon_t_junctions(raw_p, raw_west, min_clean_frac=0.85)
+                if len(sub_ps) <= 1:
+                    sub_ps, sub_cuts = _extract_parallel_angled_strips(raw_p, raw_west)
+                if len(sub_ps) <= 1:
+                    sub_ps, sub_cuts = _split_polygon_t_junctions(raw_p, raw_west, min_clean_frac=0.50)
                 for sp_i in sub_ps:
                     work_polys.append((sp_i, pid, raw_area, raw_west))
                 for (sa, sb) in sub_cuts:
@@ -2938,14 +3167,17 @@ def build_gds_mesh(
                                         raw_y.append(float(yc))
                                 gnd_y_zones.append((y0_s - pad_g, y1_s + pad_g, zg_p))
 
-                # Inject overlapping via footprint boundaries (only if well inside this island's bbox)
+                # Inject overlapping via footprint boundaries + matched wide-via sub-grid
+                _vstep_t1 = min(max_seg_isl, 3.8)
+                _sub_vias_t1 = (len(layer_vboxes) <= 60 or poly_area_cur <= 8000.0)
                 for (vx0, vy0, vx1, vy1) in layer_vboxes:
                     if vx1 >= bx0 - 0.1 and vx0 <= bx1 + 0.1 and vy1 >= by0 - 0.1 and vy0 <= by1 + 0.1:
-                        # Only inject if via is smaller than island span and avoids sliver creation
-                        if (vx1 - vx0) >= 0.25:
-                            raw_x.extend([max(bx0, vx0), min(bx1, vx1)])
-                        if (vy1 - vy0) >= 0.25:
-                            raw_y.extend([max(by0, vy0), min(by1, vy1)])
+                        cx0_v, cx1_v = max(bx0, vx0), min(bx1, vx1)
+                        cy0_v, cy1_v = max(by0, vy0), min(by1, vy1)
+                        if (cx1_v - cx0_v) >= 0.25:
+                            raw_x.extend(_wide_via_subcuts(cx0_v, cx1_v, _vstep_t1) if _sub_vias_t1 else [cx0_v, cx1_v])
+                        if (cy1_v - cy0_v) >= 0.25:
+                            raw_y.extend(_wide_via_subcuts(cy0_v, cy1_v, _vstep_t1) if _sub_vias_t1 else [cy0_v, cy1_v])
 
                 # Inject interior port-label cell brackets on wide planes so ground/interior taps stay <0.5 um accurate
                 # Sliver guard: only inject if >= 0.35 um away from all existing coordinates (prevents thin high-AR sliver rows)
@@ -3472,9 +3704,11 @@ def build_gds_mesh(
                                     is_via=True, is_tb_surf=False, is_side_surf=False,
                                 ))
 
+                _v0_s = (sub_center[1] - sub_center[0]) if n_st >= 2 else np.array([1.0, 0.0])
+                _v1_s = (sub_center[-2] - sub_center[-1]) if n_st >= 2 else np.array([-1.0, 0.0])
                 strip_ends = [
-                    {"xy_um": sub_center[0].copy(), "nodes_2d": s_grid[0].copy(), "w_um": w_um},
-                    {"xy_um": sub_center[-1].copy(), "nodes_2d": s_grid[-1].copy(), "w_um": w_um},
+                    {"xy_um": sub_center[0].copy(), "u_in": _v0_s / max(float(np.linalg.norm(_v0_s)), 1e-12), "nodes_2d": s_grid[0].copy(), "w_um": w_um},
+                    {"xy_um": sub_center[-1].copy(), "u_in": _v1_s / max(float(np.linalg.norm(_v1_s)), 1e-12), "nodes_2d": s_grid[-1].copy(), "w_um": w_um},
                 ]
                 islands.append(_IslandData(
                     layer=cname, cond=cond, poly=poly, tier="angled_strip",
@@ -3494,17 +3728,18 @@ def build_gds_mesh(
                 for (_, lxy, l_lay, _) in raw_labels
                 if l_lay == cond.gds_layer and (bx0 - 2.0 <= lxy[0] <= bx1 + 2.0 and by0 - 2.0 <= lxy[1] <= by1 + 2.0)
             ]
-            via_xys_isl = [
-                (0.5 * (vb[0] + vb[2]), 0.5 * (vb[1] + vb[3]))
-                for vb in layer_vboxes
+            via_boxes_isl = [
+                vb for vb in layer_vboxes
                 if not (vb[2] < bx0 - 1.0 or vb[0] > bx1 + 1.0 or vb[3] < by0 - 1.0 or vb[1] > by1 + 1.0)
             ]
+            via_xys_isl = [(0.5 * (vb[0] + vb[2]), 0.5 * (vb[1] + vb[3])) for vb in via_boxes_isl]
             max_seg_cc = min(max_seg_isl, max(3.0, 0.70 * w_est)) if is_rf_arm else max_seg_isl
             xs, ys = _build_cutcell_grid_1d(
                 pts_clean, bx0, bx1, by0, by1,
                 w_est, poly_area_um2,
                 max_seg_cc, float(gnd_outer_seg_um),
                 port_xys_isl, via_xys_isl,
+                via_boxes=via_boxes_isl,
             )
             nx, ny = len(xs) - 1, len(ys) - 1
             xm = 0.5 * (xs[:-1] + xs[1:])
@@ -4012,9 +4247,14 @@ def build_gds_mesh(
         lo_cells = [cells_by_layer[lo_layer][int(i)] for i in in_lo]
         hi_cells = [cells_by_layer[hi_layer][int(i)] for i in in_hi]
 
+        # v7.2 Track A1: Never collapse a wide via array/bar into a single equipotential hub!
+        # Only physically compact single vias (<= 2.2 um span & <= 4 um^2) or non-overlapping offset vias use hub nodes.
+        is_wide_via = (not is_offset_via) and (max(vx1 - vx0, vy1 - vy0) > 2.2 or a_um2 > 4.0)
+        if is_wide_via:
+            is_lumped_via = False
+
         if (is_lumped_via or is_offset_via) and (len(lo_cells) > 1 or len(hi_cells) > 1 or is_offset_via):
-            # Lumped ohms/via model (EMX merge()/count() semantics): two equipotential pad hub nodes
-            # bridged by ONE exact vertical via filament of resistance r_via_tot (no spurious AC crowding!)
+            # Compact single-via / offset-via lumped hub model
             vc_m = vc * 1e-6
             hub_lo = len(nodes_xyz)
             nodes_xyz.append(np.array([vc_m[0], vc_m[1], z_lo_m]))
@@ -4030,8 +4270,6 @@ def build_gds_mesh(
                 resistance=r_via_tot, sigma=sig_v,
                 is_via=True, is_tb_surf=False, is_side_surf=False,
             ))
-            # Zero-length ideal contact spreaders from hub to each overlapping cell on lo_layer and hi_layer
-            # (p0 == p1 == mid guarantees zero spurious vertical Hoer-Love mutual L and dz=0!)
             for lc in lo_cells:
                 mid_l = 0.5 * (nodes_xyz[lc.top_node] + nodes_xyz[hub_lo])
                 filaments.append(ArbFilament(
@@ -4049,29 +4287,124 @@ def build_gds_mesh(
                     resistance=1e-4, sigma=1e9, is_via=True, is_tb_surf=False, is_side_surf=False,
                 ))
         else:
-            # Volumetric conductivity via: parallel area-weighted filaments across overlapping cells
+            # v7.2 Track A1: Exact 2D cell-to-cell overlap-area-weighted distributed vertical filaments
+            # Preserves exact DC conductance sum(1/R_ij) = 1/r_via_tot, exact copper area sum(w_ij^2) = area_m2,
+            # and strict H/Z orthogonality (pure vertical via + pure horizontal metal tap if offset > 0.65 um).
             pairs = []
-            if len(lo_cells) >= len(hi_cells):
+            for lc in lo_cells:
+                lx0 = lc.xy_um[0] - 0.5 * lc.dx_um
+                lx1 = lc.xy_um[0] + 0.5 * lc.dx_um
+                ly0 = lc.xy_um[1] - 0.5 * lc.dy_um
+                ly1 = lc.xy_um[1] + 0.5 * lc.dy_um
+                bx_l0, bx_l1 = max(vx0, lx0), min(vx1, lx1)
+                by_l0, by_l1 = max(vy0, ly0), min(vy1, ly1)
+                if bx_l1 <= bx_l0 + 1e-4 or by_l1 <= by_l0 + 1e-4:
+                    continue
+                for hc in hi_cells:
+                    hx0 = hc.xy_um[0] - 0.5 * hc.dx_um
+                    hx1 = hc.xy_um[0] + 0.5 * hc.dx_um
+                    hy0 = hc.xy_um[1] - 0.5 * hc.dy_um
+                    hy1 = hc.xy_um[1] + 0.5 * hc.dy_um
+                    ix0, ix1 = max(bx_l0, hx0), min(bx_l1, hx1)
+                    iy0, iy1 = max(by_l0, hy0), min(by_l1, hy1)
+                    if ix1 > ix0 + 1e-4 and iy1 > iy0 + 1e-4:
+                        _aov = (ix1 - ix0) * (iy1 - iy0)
+                        if _aov >= 0.05 * min(lc.dx_um * lc.dy_um, hc.dx_um * hc.dy_um):
+                            pairs.append((lc, hc, _aov, 0.5 * (ix0 + ix1), 0.5 * (iy0 + iy1), ix1 - ix0, iy1 - iy0))
+
+            if not pairs:
+                seen_p = set()
                 hi_pts = np.array([c.xy_um for c in hi_cells])
+                lo_pts = np.array([c.xy_um for c in lo_cells])
                 for lc in lo_cells:
                     hc = hi_cells[int(np.argmin(np.linalg.norm(hi_pts - lc.xy_um[None, :], axis=1)))]
-                    pairs.append((lc, hc, lc.dx_um * lc.dy_um))
-            else:
-                lo_pts = np.array([c.xy_um for c in lo_cells])
+                    key_p = (id(lc), id(hc))
+                    if key_p not in seen_p:
+                        seen_p.add(key_p)
+                        mid_xy = 0.5 * (lc.xy_um + hc.xy_um)
+                        pairs.append((lc, hc, max(min(lc.dx_um * lc.dy_um, hc.dx_um * hc.dy_um), 1e-4), float(mid_xy[0]), float(mid_xy[1]), min(lc.dx_um, hc.dx_um), min(lc.dy_um, hc.dy_um)))
                 for hc in hi_cells:
                     lc = lo_cells[int(np.argmin(np.linalg.norm(lo_pts - hc.xy_um[None, :], axis=1)))]
-                    pairs.append((lc, hc, hc.dx_um * hc.dy_um))
-            a_sum = sum(a for _, _, a in pairs)
-            for lc, hc, a_cell in pairs:
+                    key_p = (id(lc), id(hc))
+                    if key_p not in seen_p:
+                        seen_p.add(key_p)
+                        mid_xy = 0.5 * (lc.xy_um + hc.xy_um)
+                        pairs.append((lc, hc, max(min(lc.dx_um * lc.dy_um, hc.dx_um * hc.dy_um), 1e-4), float(mid_xy[0]), float(mid_xy[1]), min(lc.dx_um, hc.dx_um), min(lc.dy_um, hc.dy_um)))
+
+            a_sum_raw = sum(p[2] for p in pairs)
+            if len(pairs) > 8 and a_sum_raw > 0.0:
+                pruned = [p for p in pairs if p[2] >= 0.002 * a_sum_raw]
+                if pruned:
+                    pairs = pruned
+            a_sum = max(sum(p[2] for p in pairs), 1e-12)
+
+            cond_lo_v = parsed_proc.conductors[lo_layer]
+            cond_hi_v = parsed_proc.conductors[hi_layer]
+            raw_lo_chk = raw_merged_by_layer.get(lo_layer, merged_cond_polys.get(lo_layer, []))
+            raw_hi_chk = raw_merged_by_layer.get(hi_layer, merged_cond_polys.get(hi_layer, []))
+            sp_lo_v = layer_spacings.get(lo_layer, 3.0)
+            sp_hi_v = layer_spacings.get(hi_layer, 3.0)
+
+            for lc, hc, a_cell, cx_ov, cy_ov, dx_ov, dy_ov in pairs:
                 n0 = lc.top_node
                 n1 = hc.bot_node
                 if n0 == n1:
                     continue
-                frac = max(a_cell / max(a_sum, 1e-12), 1e-4)
-                p0 = nodes_xyz[n0].copy()
-                p1 = nodes_xyz[n1].copy()
-                cx_m = 0.5 * (p0[0] + p1[0])
-                cy_m = 0.5 * (p0[1] + p1[1])
+                frac = a_cell / a_sum
+                c_ov_um = np.array([cx_ov, cy_ov], dtype=np.float64)
+                cx_m = cx_ov * 1e-6
+                cy_m = cy_ov * 1e-6
+
+                # Orthogonal horizontal metal tap whenever a via sub-pillar is laterally displaced > 0.35 um
+                # from the landing cell centroid (prevents zero-inductance horizontal teleportation across wide pads!)
+                d_lo_um = float(np.linalg.norm(lc.xy_um - c_ov_um))
+                if d_lo_um > 0.35 and _segment_inside_polys(lc.xy_um, c_ov_um, raw_lo_chk, 5):
+                    p_lc = nodes_xyz[lc.top_node]
+                    tap_lo = len(nodes_xyz)
+                    nodes_xyz.append(np.array([cx_m, cy_m, float(p_lc[2])], dtype=np.float64))
+                    dp_l = np.array([cx_m - float(p_lc[0]), cy_m - float(p_lc[1]), 0.0], dtype=np.float64)
+                    sl_l = float(np.linalg.norm(dp_l))
+                    if sl_l > 1e-11:
+                        u_l = dp_l / sl_l
+                        v_l = np.array([-u_l[1], u_l[0], 0.0], dtype=np.float64)
+                        w_perp_l = max(abs(u_l[1]) * dx_ov + abs(u_l[0]) * dy_ov, math.sqrt(a_cell), 0.5)
+                        w_tl = w_perp_l * 1e-6
+                        t_tl = max(cond_lo_v.thickness_um, 0.05) * 1e-6
+                        sig_tl = _eval_sig(lo_layer, w_perp_l, sp_lo_v)
+                        filaments.append(ArbFilament(
+                            n0=lc.top_node, n1=tap_lo,
+                            p0=p_lc.copy(), p1=nodes_xyz[tap_lo].copy(),
+                            u_vec=u_l, v_vec=v_l,
+                            length=sl_l, width=w_tl, thickness=t_tl,
+                            resistance=sl_l / (sig_tl * w_tl * t_tl), sigma=sig_tl,
+                            is_via=False, is_tb_surf=True, is_side_surf=False,
+                        ))
+                        n0 = tap_lo
+
+                d_hi_um = float(np.linalg.norm(hc.xy_um - c_ov_um))
+                if d_hi_um > 0.35 and _segment_inside_polys(hc.xy_um, c_ov_um, raw_hi_chk, 5):
+                    p_hc = nodes_xyz[hc.bot_node]
+                    tap_hi = len(nodes_xyz)
+                    nodes_xyz.append(np.array([cx_m, cy_m, float(p_hc[2])], dtype=np.float64))
+                    dp_h = np.array([float(p_hc[0]) - cx_m, float(p_hc[1]) - cy_m, 0.0], dtype=np.float64)
+                    sl_h = float(np.linalg.norm(dp_h))
+                    if sl_h > 1e-11:
+                        u_h = dp_h / sl_h
+                        v_h = np.array([-u_h[1], u_h[0], 0.0], dtype=np.float64)
+                        w_perp_h = max(abs(u_h[1]) * dx_ov + abs(u_h[0]) * dy_ov, math.sqrt(a_cell), 0.5)
+                        w_th = w_perp_h * 1e-6
+                        t_th = max(cond_hi_v.thickness_um, 0.05) * 1e-6
+                        sig_th = _eval_sig(hi_layer, w_perp_h, sp_hi_v)
+                        filaments.append(ArbFilament(
+                            n0=tap_hi, n1=hc.bot_node,
+                            p0=nodes_xyz[tap_hi].copy(), p1=p_hc.copy(),
+                            u_vec=u_h, v_vec=v_h,
+                            length=sl_h, width=w_th, thickness=t_th,
+                            resistance=sl_h / (sig_th * w_th * t_th), sigma=sig_th,
+                            is_via=False, is_tb_surf=True, is_side_surf=False,
+                        ))
+                        n1 = tap_hi
+
                 w_sub = math.sqrt(area_m2 * frac)
                 filaments.append(ArbFilament(
                     n0=n0, n1=n1,

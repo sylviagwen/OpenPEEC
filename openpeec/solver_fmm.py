@@ -40,7 +40,7 @@ from .fmm import FMMOperatorGPU, StaticPaugFMM, StaticZGroupFMM, _FMMPartView
 from .green import EPS0, MU0, NLayerGreen, batch_eval_green_tables, build_cubic_spline_coeffs
 from .mbf import solve_unit_cell_gpu
 from .mesher import _rot_matrix_3d, build_global_background_mesh, prepare_panel_arrays
-from .solver_dense import build_port_merge_and_excitation
+from .solver_dense import build_port_merge_and_excitation, compute_skin_impedance_delta
 from .solver_haca import (
     _SingleThreadBLAS,
     _apply_bdiag_gpu,
@@ -723,10 +723,10 @@ def solve_mesh_fmm_gpu(
             k0 = w * math.sqrt(MU0 * EPS0)
             rad_coeff = w * MU0 * k0 / (4.0 * np.pi)
 
-            R_eff = _compute_skin_r_eff(
-                freq, w, R_vec, sigma_arr, w_arr, t_arr,
+            R_eff, X_eff = compute_skin_impedance_delta(
+                freq, R_vec, sigma_arr, w_arr, t_arr,
                 is_via_arr, is_tb_arr, is_side_arr,
-                skin_xi_thresh=skin_xi_thresh, use_half_skin=bool(use_half_skin),
+                use_half_skin=bool(use_half_skin), apply_dowell=False, skin_xi_thresh=skin_xi_thresh,
             )
 
             t0 = time.perf_counter()
@@ -738,6 +738,7 @@ def solve_mesh_fmm_gpu(
                     gtabs["dga_re"][k_ac], gtabs["dga_im"][k_ac],
                     ga_re_cs=ga_re_cs[k_ac], ga_im_cs=ga_im_cs[k_ac],
                     bochner_rad=bochner_rad, m2l_svd_tol=m2l_svd_tol, n_threads=n_threads,
+                    x_eff_all=X_eff,
                 )
                 Fz_list.append((zg, fz, cp.asarray(zg.orig_indices)))
                 z_vram += fz.vram_bytes
@@ -1438,9 +1439,10 @@ def solve_fullchip_fmm(
             w = 2.0 * np.pi * f_eff
             k0 = w * math.sqrt(MU0 * EPS0)
             rad_coeff = w * MU0 * k0 / (4.0 * np.pi)
-            R_eff = _compute_skin_r_eff(
-                freq, w, R_vec, sigma_arr, w_arr, t_arr,
-                is_via_arr, is_tb_arr, is_side_arr, skin_xi_thresh=skin_xi_thresh, apply_dowell=True,
+            R_eff, X_eff = compute_skin_impedance_delta(
+                freq, R_vec, sigma_arr, w_arr, t_arr,
+                is_via_arr, is_tb_arr, is_side_arr,
+                use_half_skin=False, apply_dowell=True, skin_xi_thresh=skin_xi_thresh,
             )
 
             arch_cm = {}
@@ -1468,6 +1470,7 @@ def solve_fullchip_fmm(
                     gtabs["dga_re"][k_ac], gtabs["dga_im"][k_ac],
                     ga_re_cs=ga_re_cs[k_ac], ga_im_cs=ga_im_cs[k_ac],
                     bochner_rad=False, m2l_svd_tol=m2l_svd_tol, n_threads=n_threads,
+                    x_eff_all=X_eff,
                 )
                 Fz_list.append((zg, fz, cp.asarray(zg.orig_indices)))
                 z_vram += fz.vram_bytes

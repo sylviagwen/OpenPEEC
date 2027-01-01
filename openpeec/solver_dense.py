@@ -576,6 +576,7 @@ extern "C" __global__ void assemble_Zf_gpu(
     double rad_coeff,
     int bochner_rad,
     const double* __restrict__ r_eff,
+    const double* __restrict__ x_eff,
     const double* __restrict__ L_f,
     const double* __restrict__ R_ff,
     const double* __restrict__ rho_ff,
@@ -611,7 +612,14 @@ extern "C" __global__ void assemble_Zf_gpu(
         re = w * lf * s_ang;
         im = w * lf * c_ang;
     }
-    if (i == j) re += r_eff[i];
+    if (i == j) {
+        re += r_eff[i];
+        if (x_eff) {
+            double x_add = x_eff[i];
+            if (im > 0.0 && im + x_add < 0.25 * im) x_add = -0.75 * im;
+            im += x_add;
+        }
+    }
 
     int zi = fil_zid[i];
     int zj = fil_zid[j];
@@ -916,7 +924,7 @@ if _FAST_LIB is not None:
     if hasattr(_FAST_LIB, "assemble_Zf_cpp"):
         _FAST_LIB.assemble_Zf_cpp.argtypes = [
             ctypes.c_int, ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_int,
-            _c_dp2, _c_dp2, _c_dp2, _c_dp2, _c_dp2,
+            _c_dp2, _c_dp2, _c_dp2, _c_dp2, _c_dp2, _c_dp2,
             _c_ip2, ctypes.c_int, ctypes.c_int, _c_dp2, _c_dp2, _c_dp2, _c_dp2, ctypes.c_int,
         ]
     if hasattr(_FAST_LIB, "assemble_Ptot_cpp"):
@@ -936,12 +944,98 @@ else:
     _MOD = _K_ASM_L = _K_ASM_P0 = _K_ASM_ZF = _K_ASM_PTOT = None
 
 
-def _half_layer_skin_np(d_arr: np.ndarray, delta_arr: np.ndarray) -> np.ndarray:
+def _half_layer_skin_complex_np(d_arr: np.ndarray, delta_arr: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Exact 1D Maxwell surface-skin impedance factor u*coth(u), u=(1+j)*x, x=0.5*d/delta.
+    Returns (f_re, f_im_delta):
+      f_re       = Re(u*coth u) >= 1.0             (AC skin resistance multiplier)
+      f_im_delta = Im(u*coth u) - (2/3)*x^2 <= 0.0 (causal internal inductance drop vs DC Hoer-Love L_self)
+    """
     x = 0.5 * d_arr / np.maximum(delta_arr, 1e-12)
     u = (1.0 + 1j) * x
     e2 = np.exp(-2.0 * u)
-    val = np.real(u * (1.0 + e2) / np.where(x > 0.15, 1.0 - e2, 1.0))
-    return np.where(x > 0.15, val, 1.0)
+    active = x > 0.15
+    uc = u * (1.0 + e2) / np.where(active, 1.0 - e2, 1.0)
+    f_re = np.where(active, np.maximum(np.real(uc), 1.0), 1.0)
+    f_im_delta = np.where(active, np.minimum(np.imag(uc) - (2.0 / 3.0) * (x * x), 0.0), 0.0)
+    return f_re, f_im_delta
+
+
+def _half_layer_skin_np(d_arr: np.ndarray, delta_arr: np.ndarray) -> np.ndarray:
+    return _half_layer_skin_complex_np(d_arr, delta_arr)[0]
+
+
+def compute_skin_impedance_delta(
+    freq_hz: float,
+    R_dc: np.ndarray,
+    sigma_arr: np.ndarray,
+    w_arr: np.ndarray,
+    t_arr: np.ndarray,
+    is_via_arr: np.ndarray,
+    is_tb_arr: np.ndarray,
+    is_side_arr: np.ndarray,
+    use_half_skin: bool = True,
+    apply_dowell: bool = False,
+    skin_xi_thresh: float = 1.0,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Unified v7.2 Kramers-Kronig 2D surface-skin complex diagonal impedance shared identically
+    across Dense (GPU/CPU), H-ACA (GPU/CPU), and FMM v2.0 (GPU).
+    Returns (r_eff, x_skin_delta) as contiguous float64 arrays.
+    """
+    r_eff = np.ascontiguousarray(R_dc, dtype=np.float64).copy()
+    x_delta = np.zeros_like(r_eff)
+    if freq_hz <= 1e6:
+        return r_eff, x_delta
+
+    w_rad = 2.0 * np.pi * float(freq_hz)
+    delta = np.sqrt(2.0 / (w_rad * MU0 * np.maximum(sigma_arr, 1.0)))
+
+    if use_half_skin:
+        ft_re, ft_im = _half_layer_skin_complex_np(t_arr, delta)
+        fw_re, fw_im = _half_layer_skin_complex_np(w_arr, delta)
+        nv = ~is_via_arr
+        tb_v = nv & is_tb_arr
+        sd_v = nv & is_side_arr & (w_arr <= 4.0 * t_arr)
+        both_v = tb_v & sd_v
+        tb_only = tb_v & (~sd_v)
+        sd_only = (~tb_v) & sd_v
+
+        a_crn = (1.0 / ft_re) + (1.0 / fw_re) - (1.0 / (ft_re * fw_re))
+        f_crn = 1.0 / np.maximum(a_crn, 1e-6)
+        f_re = np.where(both_v, f_crn, np.where(tb_only, ft_re, np.where(sd_only, fw_re, 1.0)))
+        r_eff = np.ascontiguousarray(R_dc * f_re, dtype=np.float64)
+
+        f_im_crn = np.where(t_arr <= w_arr, ft_im, fw_im)
+        f_im = np.where(
+            both_v, f_im_crn,
+            np.where(tb_only & (t_arr <= 2.0 * w_arr), ft_im,
+                     np.where(sd_only & (w_arr <= 2.0 * t_arr), fw_im, 0.0)),
+        )
+        x_delta = np.ascontiguousarray(R_dc * f_im, dtype=np.float64)
+        return r_eff, x_delta
+
+    if apply_dowell:
+        surf_mask = (~is_via_arr) & (is_tb_arr | is_side_arr)
+        if np.any(surf_mask):
+            idx_s = np.where(surf_mask)[0]
+            both = is_tb_arr[idx_s] & is_side_arr[idx_s]
+            tb_only = is_tb_arr[idx_s] & (~is_side_arr[idx_s])
+            d_eff = np.where(
+                both,
+                (w_arr[idx_s] * t_arr[idx_s]) / np.maximum(w_arr[idx_s] + t_arr[idx_s], 1e-12),
+                np.where(tb_only, t_arr[idx_s], w_arr[idx_s]),
+            )
+            xi = d_eff / np.maximum(delta[idx_s], 1e-12)
+            fac = np.ones_like(xi)
+            m_hi = xi > 15.0
+            m_mid = (xi > skin_xi_thresh) & (~m_hi)
+            fac[m_hi] = xi[m_hi]
+            if np.any(m_mid):
+                x2 = 2.0 * xi[m_mid]
+                fac[m_mid] = xi[m_mid] * (np.sinh(x2) + np.sin(x2)) / np.maximum(np.cosh(x2) - np.cos(x2), 1e-15)
+            r_eff[idx_s] = R_dc[idx_s] * np.maximum(1.0, fac)
+    return r_eff, x_delta
 
 
 
@@ -1160,6 +1254,7 @@ class GPUFullWaveBackend:
         self.l_arr_h = np.ascontiguousarray([f.length for f in fils], dtype=np.float64)
         self.sigma_vec_h = np.ascontiguousarray([f.sigma for f in fils], dtype=np.float64)
         self.tb_mask_h = np.array([f.is_tb_surf for f in fils], dtype=bool)
+        self.via_mask_h = np.array([bool(f.is_via) for f in mesh["filaments"]], dtype=bool)
         self.side_mask_h = np.array([f.is_side_surf for f in fils], dtype=bool)
         horiz_mask = np.array([not f.is_via for f in fils], dtype=bool)
         z_fil = np.round(0.5 * (p0_h[:, 2] + p1_h[:, 2]), 12)
@@ -1478,32 +1573,19 @@ class GPUFullWaveBackend:
                 gp_re[ia, ib] = gp_re[ib, ia] = col.real
                 gp_im[ia, ib] = gp_im[ib, ia] = col.imag
 
-        if self.use_half_skin:
-            delta = np.sqrt(2.0 / (w * MU0 * self.sigma_vec_h))
-            ft_raw = _half_layer_skin_np(self.t_arr_h, delta)
-            fw_raw = _half_layer_skin_np(self.w_arr_h, delta)
-            # Exact 2D parallel surface-skin area conductance (v6.32-uhf):
-            # - Top/bottom-only filament: f = ft
-            # - Sidewall-only interior z-slice filament: f = fw (when w <= 4*t so wide plates stay 1D)
-            # - Corner filament (both tb & side exposed): A_eff/(w*t) = 1/ft + 1/fw - 1/(ft*fw) -> parallel L-skin!
-            side_valid = self.side_mask_h & (self.w_arr_h <= 4.0 * self.t_arr_h)
-            tb_only = self.tb_mask_h & (~side_valid)
-            side_only = (~self.tb_mask_h) & side_valid
-            both_crn = self.tb_mask_h & side_valid
-            a_crn = (1.0 / ft_raw) + (1.0 / fw_raw) - (1.0 / (ft_raw * fw_raw))
-            f_crn = 1.0 / np.maximum(a_crn, 1e-6)
-            f_eff = np.where(both_crn, f_crn, np.where(tb_only, ft_raw, np.where(side_only, fw_raw, 1.0)))
-            r_eff_h = np.ascontiguousarray(self.R_vec_h * f_eff, dtype=np.float64)
-        else:
-            r_eff_h = np.ascontiguousarray(self.R_vec_h, dtype=np.float64)
-
-        return (f_eff, w, kA, r_eff_h, ga_re, ga_im, gp_re, gp_im, c_inf_mat, k_pair_mat)
+        is_via_h = self.via_mask_h if hasattr(self, "via_mask_h") else np.zeros(self.nf, dtype=bool)
+        r_eff_h, x_eff_h = compute_skin_impedance_delta(
+            f_eff, self.R_vec_h, self.sigma_vec_h, self.w_arr_h, self.t_arr_h,
+            is_via_h, self.tb_mask_h, self.side_mask_h, use_half_skin=bool(self.use_half_skin),
+        )
+        return (f_eff, w, kA, r_eff_h, x_eff_h, ga_re, ga_im, gp_re, gp_im, c_inf_mat, k_pair_mat)
 
     def _assemble_on_gpu(self, pkg):
-        f_eff, w, kA, r_eff_h, ga_re_h, ga_im_h, gp_re_h, gp_im_h, c_inf_h, k_pair_h = pkg
+        f_eff, w, kA, r_eff_h, x_eff_h, ga_re_h, ga_im_h, gp_re_h, gp_im_h, c_inf_h, k_pair_h = pkg
 
         t0 = time.perf_counter()
         r_eff_g = cp.asarray(r_eff_h)
+        x_eff_g = cp.asarray(x_eff_h)
         ga_re_g = cp.asarray(ga_re_h)
         ga_im_g = cp.asarray(ga_im_h)
         gp_re_g = cp.asarray(gp_re_h)
@@ -1521,7 +1603,7 @@ class GPUFullWaveBackend:
             _K_ASM_ZF(
                 (gx, gy), (bx, by),
                 (self.nf, np.float64(w), np.float64(kA), np.float64(rad_coeff), np.int32(1 if self.v5_passivity else 0),
-                 r_eff_g, self.L_f_g, self.R_ff_g, self.rho_ff_g, self.dot_ll_g,
+                 r_eff_g, x_eff_g, self.L_f_g, self.R_ff_g, self.rho_ff_g, self.dot_ll_g,
                  self.fil_zid_g, self.n_fz, self.n_grid, self.rho_grid_g,
                  ga_re_g, ga_im_g, self.Z_f_g.view(cp.float64))
             )
@@ -1531,11 +1613,12 @@ class GPUFullWaveBackend:
             _dp_c = ctypes.POINTER(ctypes.c_double)
             _ip_c = ctypes.POINTER(ctypes.c_int)
             r_eff_c = np.ascontiguousarray(r_eff_h, dtype=np.float64)
+            x_eff_c = np.ascontiguousarray(x_eff_h, dtype=np.float64)
             ga_re_c = np.ascontiguousarray(ga_re_h, dtype=np.float64)
             ga_im_c = np.ascontiguousarray(ga_im_h, dtype=np.float64)
             _FAST_LIB.assemble_Zf_cpp(
                 int(self.nf), float(w), float(kA), float(rad_coeff), int(1 if self.v5_passivity else 0),
-                r_eff_c.ctypes.data_as(_dp_c), self.L_f_g.ctypes.data_as(_dp_c),
+                r_eff_c.ctypes.data_as(_dp_c), x_eff_c.ctypes.data_as(_dp_c), self.L_f_g.ctypes.data_as(_dp_c),
                 self.R_ff_g.ctypes.data_as(_dp_c), self.rho_ff_g.ctypes.data_as(_dp_c),
                 self.dot_ll_g.ctypes.data_as(_dp_c), self.fil_zid_g.ctypes.data_as(_ip_c),
                 int(self.n_fz), int(self.n_grid), self.rho_grid_g.ctypes.data_as(_dp_c),
@@ -2067,14 +2150,12 @@ class GPUFullWaveBackend:
             w = 2.0 * np.pi * f_eff
             kA = w * np.sqrt(MU0 * EPS0 * self.eps_ref_A)
             k_pair_mat = w * np.sqrt(MU0 * EPS0 * eps_asym_mat)
-            if self.use_half_skin:
-                delta = np.sqrt(2.0 / (w * MU0 * self.sigma_vec_h))
-                f_t = np.where(self.tb_mask_h, _half_layer_skin_np(self.t_arr_h, delta), 1.0)
-                f_w = np.where(self.side_mask_h & (self.w_arr_h <= 1.2e-6), _half_layer_skin_np(self.w_arr_h, delta), 1.0)
-                r_eff_h = np.ascontiguousarray(self.R_vec_h * np.maximum(f_t, f_w), dtype=np.float64)
-            else:
-                r_eff_h = np.ascontiguousarray(self.R_vec_h, dtype=np.float64)
-            pkgs.append((f_eff, w, kA, r_eff_h, ga_re_all[fi], ga_im_all[fi], gp_re_all[fi], gp_im_all[fi], c_inf_mat_base, k_pair_mat))
+            is_via_h = self.via_mask_h if hasattr(self, "via_mask_h") else np.zeros(self.nf, dtype=bool)
+            r_eff_h, x_eff_h = compute_skin_impedance_delta(
+                f_eff, self.R_vec_h, self.sigma_vec_h, self.w_arr_h, self.t_arr_h,
+                is_via_h, self.tb_mask_h, self.side_mask_h, use_half_skin=bool(self.use_half_skin),
+            )
+            pkgs.append((f_eff, w, kA, r_eff_h, x_eff_h, ga_re_all[fi], ga_im_all[fi], gp_re_all[fi], gp_im_all[fi], c_inf_mat_base, k_pair_mat))
         return pkgs
 
     def solve_batch(self, freqs_batch: np.ndarray) -> np.ndarray:

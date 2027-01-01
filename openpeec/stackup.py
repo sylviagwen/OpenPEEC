@@ -473,7 +473,7 @@ def parse_proc_file(pdk_name: str, proc_path: str, def_files: Optional[List[str]
             # Separate trailing loss / conductivity clauses from eps_r expression
             loss_m = re.search(r"\b(conductivity|losstangent|tan\s+delta|tan)\b|[^\s]+\s+(?:ohm[-*]cm|s/m)\b", rest_clean, flags=re.IGNORECASE)
             eps_part = rest_clean[:loss_m.start()].strip() if loss_m else rest_clean
-            # Try evaluating full eps_part as expression first (handles spaces in arithmetic expressions like Tower PassDielER!)
+            # Try evaluating full eps_part as expression first (handles spaces in arithmetic dielectric expressions)
             eps_r = _safe_eval_num(eps_part, num_env) if eps_part else None
             if eps_r is None or eps_r <= 0:
                 eps_r = _safe_eval_num(rest[1], num_env) if len(rest) >= 2 else 1.0

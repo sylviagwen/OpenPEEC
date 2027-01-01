@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-click self-verifying runner for OpenPEEC v7.1.0 open-source IHP SG13G2 examples.
+# One-click self-verifying runner for OpenPEEC v7.2.0 open-source IHP SG13G2 examples.
 set -euo pipefail
 
 EX_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

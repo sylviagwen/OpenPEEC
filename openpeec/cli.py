@@ -1,5 +1,5 @@
 """
-Unified EMX-Friendly Command-Line Interface for OpenPEEC v7.1.0.
+Unified EMX-Friendly Command-Line Interface for OpenPEEC v7.2.0.
 
 Subcommands:
   openpeec doctor              Environment, kernel ABI, GPU/CPU, and 1-second physics self-test
@@ -26,7 +26,7 @@ import time
 import traceback
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-__VERSION__ = "7.1.0"
+__VERSION__ = "7.2.0"
 
 
 class OpenPEECUserError(Exception):
@@ -974,6 +974,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             def_files=args.definitions_file or [],
             parsed_proc=pp,
             mode=args.mode,
+            accuracy=getattr(args, "accuracy", "standard"),
             z0=float(args.z0),
             afs=use_afs,
             green_workers=eff_threads,
@@ -1017,7 +1018,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         n_samp = len(afs_info.get("sampled_freqs_ghz", []))
         freq_line += f" [AFS: {n_samp} exact solves]"
     print(f"  频点网格    : {freq_line} | Z0 = {args.z0:g} Ohm", flush=True)
-    print(f"  求解引擎    : {res.get('route_selected', '?')} ({res.get('sub_route', '?')}) | device={res.get('device_used', 'cpu')}", flush=True)
+    print(f"  求解引擎    : {res.get('route_selected', '?')} ({res.get('sub_route', '?')}) | accuracy={res.get('accuracy', 'standard')} | device={res.get('device_used', 'cpu')}", flush=True)
     if topo:
         print(
             f"  拓扑门禁    : air_bridges={topo.get('n_air_bridges', 0)} | "
@@ -1130,6 +1131,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--ports", action="append", default=None, help="端口映射（如 --ports 'P1=P1_S:P1_G,P2=P2_S:P2_G'）")
     p_run.add_argument("--definitions-file", action="append", default=[], help="可选 .proc definitions 文件")
     p_run.add_argument("--mode", choices=["auto", "dense", "haca", "fmm"], default="auto", help="求解引擎（默认 auto）")
+    p_run.add_argument("--accuracy", choices=["standard", "high"], default="standard", help="精度档位：standard（默认，普适高精度）或 high（流片签核极限精度）")
     p_run.add_argument("--device", choices=["auto", "gpu", "cpu"], default="auto", help="计算设备（默认 auto）")
     p_run.add_argument("--threads", type=int, default=None, help="OpenMP 线程数（默认礼貌限核：<=32核用4，>=64核用8）")
     p_run.add_argument("--no-afs", action="store_true", help="关闭自动 Passive AFS（逐频点直接求解）")

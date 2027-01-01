@@ -50,7 +50,7 @@ def _load_fmm_p2p_lib():
 
     lib.fmm_assemble_z_p2p_freq.argtypes = [
         ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_int,
-        _dp, _dp, _ip, ctypes.c_int, ctypes.c_int, _dp, _dp, _dp,
+        _dp, _dp, _dp, _ip, ctypes.c_int, ctypes.c_int, _dp, _dp, _dp,
         ctypes.c_int, _ip, _ip, _ip, _ip, _i64p,
         _dp, _dp, _dp, _dp, _dp, ctypes.c_int,
     ]
@@ -2230,8 +2230,13 @@ class StaticZGroupFMM:
         bochner_rad: bool = True,
         m2l_svd_tol: float = 1e-5,
         n_threads: int = 4,
+        x_eff_all: Optional[np.ndarray] = None,
     ) -> FMMOperatorGPU:
         r_eff_p = np.ascontiguousarray(r_eff_all[self.orig_indices][self.tree.perm], dtype=np.float64)
+        x_eff_p = (
+            np.ascontiguousarray(x_eff_all[self.orig_indices][self.tree.perm], dtype=np.float64)
+            if x_eff_all is not None else np.zeros(self.n, dtype=np.float64)
+        )
         ga_re_c = np.ascontiguousarray(ga_re, dtype=np.float64)
         ga_im_c = np.ascontiguousarray(ga_im, dtype=np.float64)
 
@@ -2239,7 +2244,7 @@ class StaticZGroupFMM:
         if len(self.tree.p2p_row_off) > 0:
             _FLIB.fmm_assemble_z_p2p_freq(
                 float(w), float(k0), float(rad_coeff), int(1 if bochner_rad else 0),
-                r_eff_p.ctypes.data_as(_dp), self.l_p.ctypes.data_as(_dp),
+                r_eff_p.ctypes.data_as(_dp), x_eff_p.ctypes.data_as(_dp), self.l_p.ctypes.data_as(_dp),
                 self.zid_p.ctypes.data_as(_ip), int(n_fz), len(rho_grid),
                 rho_grid.ctypes.data_as(_dp),
                 ga_re_c.ctypes.data_as(_dp), ga_im_c.ctypes.data_as(_dp),

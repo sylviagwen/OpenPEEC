@@ -1,12 +1,12 @@
-# OpenPEEC v7.1.0 用户上手指南 / User Guide
+# OpenPEEC v7.2.0 用户上手指南 / User Guide
 
-> **版本**：`OpenPEEC v7.1.0`  
+> **版本**：`OpenPEEC v7.2.0`  
 > **开源协议**：`Apache License 2.0`  
 > **定位**：面向 RF / 毫米波 / 亚太赫兹 / 模拟 IC 的全波 2.5D/3D PEEC/MPIE 电磁仿真器（支持标准 GDSII + 纯文本 EMX `.proc` 工艺栈，单器件与全芯片级仿真统一入口，支持 NVIDIA CUDA GPU 加速与多核 CPU OpenMP）
 
 ---
 
-## 一、安装与 1 分钟极速配置
+## 一、安装与 1 分钟配置
 
 ### 1. 环境要求
 - **操作系统**：Linux (`x86_64` / `aarch64`)，配备支持 OpenMP 的 C++ 编译器（`g++ >= 4.8.5`，推荐 `g++ >= 8`）
@@ -32,14 +32,31 @@ bash openpeec/kernels/build.sh
 ### 3. 运行 2 秒环境体检
 
 ```bash
+openpeec version
 openpeec doctor
 ```
 
-看到 `[OK] OpenPEEC 7.1.0 is healthy and ready to use on ...!` 即说明 Python 依赖、4 个 C++/OpenMP 内核、GPU/CPU 后端与内置 2 端口微带线全波物理自检全部通过！
+看到 `[OK] OpenPEEC 7.2.0 is healthy and ready to use on ...!` 即说明 Python 依赖、4 个 C++/OpenMP 内核、GPU/CPU 后端与内置 2 端口微带线全波物理自检全部通过。
 
 ---
 
-## 二、三步走实战示例（内置开源 IHP SG13G2 示例）
+## 二、v7.2.0 核心精度升级与 `--accuracy standard|high` 双档指南
+
+`v7.2.0` 在保持全部 CLI/API 向后兼容的前提下，引入了四项面向全波精度的底层升级：
+
+1. **分布式面积加权宽过孔模型**：宽过孔阵列/过孔条（跨度 `> 2.2 µm` 或面积 `> 4 µm²`）不再坍缩为单点等势节点，自动在上下金属层注入匹配子网格与正交微抽头，保持精确直流电导与三维磁场耦合；
+2. **严格内接共形斜边（45° / 任意角）**：自动提取复杂多边形中的平行斜带并进行共形剖分，消除八角/斜角螺旋电感与巴伦的阶梯锯齿误差；
+3. **$\delta(f_{\max})$ 几何非均匀 2D 趋肤 + Kramers-Kronig 因果复趋肤阻抗**：按最高频点趋肤深度动态非均匀分层，并在 Dense（CUDA/OpenMP）、H-ACA 与 FMM 全部引擎中统一注入复趋肤内感抗 $X_{\text{eff}}(\omega)$ 与交流电阻 $R_{\text{eff}}(\omega)$；
+4. **统一 `--accuracy standard|high` 双档参数**：
+
+| 档位 | CLI 参数 | 适用场景 | 开源 IHP SG13G2 参考表现 |
+|---|---|---|---|
+| **标准档（默认）** | `--accuracy standard`（可省略） | **日常迭代、参数扫描、批量提取与常规全芯片提取** | 紧凑自由度下全量开启 v7.2 普适物理修复；70/70 全通过，Tier A 平均 S-RMS `1.23% → 0.99%`（`A01` 硅片电感 `0.98% → 0.33%`、`A14` 50 Ω GSG `1.59% → 0.69%`） |
+| **高精档（签核）** | `--accuracy high` | **流片签核（Tapeout Signoff）、毫米波/D-Band 巴伦、厚金属高 Q 电感精细验证** | 进一步加密网格与趋肤分层，压低超宽带/高频耦合误差（`A03` 140–170 GHz D-Band 巴伦 `2.15% → 1.33%`、`A12` 八角电感 `1.08% → 0.27%`），耗时约为标准档 `1.5×–2.5×` |
+
+---
+
+## 三、三步走实战示例（内置开源 IHP SG13G2 示例）
 
 查看内置 Apache-2.0 IHP SG13G2 示例路径与一键命令：
 
@@ -47,7 +64,7 @@ openpeec doctor
 openpeec examples
 ```
 
-### Step 1：版图快速体检（1–2 秒，强烈建议每次求解前先跑！）
+### Step 1：版图快速体检（1–2 秒，建议每次求解前先跑）
 
 ```bash
 openpeec check examples/inductor_50g.gds --proc examples/ihp_sg13g2.proc
@@ -71,28 +88,37 @@ openpeec run examples/inductor_50g.gds --proc examples/ihp_sg13g2.proc --dry-run
 ### Step 3：正式全波扫频求解（自动 AFS 加速 + 输出标准 `.sNp`）
 
 ```bash
-# 示例 1：50 GHz 螺旋电感 1–50 GHz（50 频点，自动开启严格无源 AFS + 自动对标参考 S 参数）
+# 示例 1：50 GHz 螺旋电感 1–50 GHz 日常迭代（默认 --accuracy standard）
 openpeec run examples/inductor_50g.gds \
   --proc examples/ihp_sg13g2.proc \
   --freq 1:50:1 \
-  --out ./inductor_50g.s2p \
+  --out ./inductor_50g_std.s2p \
   --emx-ref examples/inductor_50g_emx_ref.s2p
 
-# 示例 2：带显式多地参考端口的模块（兼容 EMX -p 语法）
+# 示例 2：流片签核高精档（--accuracy high）
+openpeec run examples/inductor_50g.gds \
+  --proc examples/ihp_sg13g2.proc \
+  --accuracy high \
+  --freq 1:50:1 \
+  --out ./inductor_50g_high.s2p \
+  --emx-ref examples/inductor_50g_emx_ref.s2p
+
+# 示例 3：带显式多地参考端口的模块（兼容 EMX -p 语法）
 openpeec run my_rf_block.gds \
   --proc /path/to/your_stackup.proc \
   --top my_top_cell \
   -p P1=RFIN:RFIN_GN,RFIN_GS \
   -p P2=RFOUT:RFOUT_GN,RFOUT_GS \
+  --accuracy high \
   --freq 0:90:1 \
   --out ./my_rf_block.s2p
 ```
 
-求解结束后会自动输出**质检汇总卡（QA Summary）**：端口顺序、输出 `.sNp` 路径、频点数、无源性 `sv_max`（`<= 1.0` PASS）、互易性 `rec_max`、峰值 RAM/VRAM 与总耗时。
+求解结束后会自动输出**质检汇总卡（QA Summary）**：端口顺序、输出 `.sNp` 路径、频点数、精度档位、无源性 `sv_max`（`<= 1.0` PASS）、互易性 `rec_max`、峰值 RAM/VRAM 与总耗时。
 
 ---
 
-## 三、常用参数与 EMX 对照速查表
+## 四、常用参数与 EMX 对照速查表
 
 | 需求 | OpenPEEC 参数 | EMX 等价概念 / 说明 |
 |---|---|---|
@@ -104,6 +130,7 @@ openpeec run my_rf_block.gds \
 | 显式端口映射 | `-p P1=IN:GND -p P2=OUT:GND` | 完全兼容 EMX `-p` 语法，支持多地引脚 `P1=IN:GN,GS` |
 | 输出 Touchstone | `-o out.s2p` / `--out out.s2p` | 等价 EMX `-s out.s2p` |
 | 端口阻抗 | `--z0 50` | 默认 `50` Ohm |
+| 精度档位（v7.2 新增） | `--accuracy standard\|high` | 默认 `standard`（日常迭代）；`high` 用于流片签核与高频耦合精细提取 |
 | 求解引擎 | `--mode auto\|dense\|haca\|fmm` | 默认 `auto` 自动切换；`fmm` 需要 NVIDIA CUDA GPU |
 | 计算设备 | `--device auto\|gpu\|cpu` | 默认 `auto`（有足够空闲显存自动用 GPU，否则平滑切 CPU） |
 | 线程数 | `--threads 8` | 默认内建礼貌限核保护（`<=32` 核主机默认 `4`，`>=64` 核默认 `8`） |
@@ -114,13 +141,13 @@ openpeec run my_rf_block.gds \
 
 ---
 
-## 四、端口标注规范与常见报错排查
+## 五、端口标注规范与常见报错排查
 
 ### 端口标注规范
 1. **自动识别规则**（省略 `-p` 时）：
    - 若版图标签成对命名为 `P1_S` / `P1_G`、`P2_S` / `P2_G`（或 `*_SIG` / `*_GND`），OpenPEEC 会**自动配对**为 `P1=P1_S:P1_G`、`P2=P2_S:P2_G`；
    - 其他命名会按自然排序识别为参考全局地的单端端口；
-   - **强烈建议**：射频/毫米波结构尽量使用 `-p P1=SIG:GND` 显式指定本地回流地参考，并在求解前核对打印出的**端口映射表**。
+   - **建议**：射频/毫米波结构尽量使用 `-p P1=SIG:GND` 显式指定本地回流地参考，并在求解前核对打印出的**端口映射表**。
 2. **端口标签放置**：标签原点必须落在对应金属图形内部或边缘上（且图层号匹配 `.proc` 金属层或标准 pin 层）。
 
 ### 常见报错与快速修复
@@ -137,19 +164,19 @@ openpeec run my_rf_block.gds \
 
 ---
 
-## 五、硬件选用建议与内建资源保护
+## 六、硬件选用建议与内建资源保护
 
 | 场景类型 | 推荐硬件 | 推荐模式 | 说明 |
 |---|---|---|---|
-| **单电感、变压器、Balun、MIM/MOM 电容、常规无源网络** | 多核 CPU 工作站 / 服务器，或任意 NVIDIA GPU | `--mode auto`（默认） | 纯 4 核 CPU 即可在 20 秒级完成真实 6.2 nH 硅片螺旋电感 28 点全波扫频 |
-| **超大规模版图、多端口射频前端、高密度旁路电容阵列** | NVIDIA CUDA GPU（推荐 `>= 12 GB` VRAM，如 RTX 4090） | `--mode auto` 或 `--mode fmm` | 启用 GPU 2.5D ML-bbFMM v2.0 + 宏基函数（MBF）+ 严格无源 AFS |
+| **单电感、变压器、Balun、MIM/MOM 电容、常规无源网络** | 多核 CPU 工作站 / 服务器，或任意 NVIDIA GPU | `--mode auto`（默认） | 纯 4 核 CPU 即可在 20 秒级完成 6.2 nH 硅片螺旋电感 28 点全波扫频 |
+| **超大规模版图、多端口射频前端、高密度旁路电容阵列、`--accuracy high` 大网格** | NVIDIA CUDA GPU（推荐 `>= 12 GB` VRAM） | `--mode auto` 或 `--mode fmm` | 启用 GPU 2.5D ML-bbFMM v2.0 + 宏基函数（MBF）+ 严格无源 AFS |
 | **共享服务器批量扫参** | 多核共享节点 | `--threads 4` ~ `8` | 避免与同机其他任务争抢内存带宽 |
 
 > **内建防呆保护**：OpenPEEC 启动时会自动锁定 `OPENBLAS_NUM_THREADS=1`、`MKL_NUM_THREADS=1`（防止 OpenMP + BLAS 嵌套线程爆炸），并在根分区 `/` 使用率 `>= 92%` 时自动将临时文件与 CUDA 编译缓存改道至 `/dev/shm`（退出自动清理），保护系统盘安全。
 
 ---
 
-## 六、已知限制（诚实告知）
+## 七、已知限制（诚实告知）
 
 1. **有源器件与高阻多晶硅电阻需手动扣除**：与同类无源 EM 提取器一致，仿真前需先在版图中扣掉 MOS/BJT/高阻 Poly 电阻并在切割处打端口标签（`openpeec check` 会主动定位未扣单元坐标）。
 2. **`--mode fmm`（ML-bbFMM v2.0）目前需要 NVIDIA CUDA GPU**：在纯 CPU 节点上，默认 `--mode auto` 会自动使用 OpenMP Dense / H-ACA，物理公式完全等价。
@@ -158,14 +185,14 @@ openpeec run my_rf_block.gds \
 
 ---
 
-## 七、问题反馈与贡献
+## 八、问题反馈与贡献
 
 欢迎在 GitHub [Issues](https://github.com/sylviagwen/OpenPEEC/issues) 提交 Bug 报告、精度对比案例或 Pull Request。提交 Issue 时建议附上以下信息（请勿上传任何受商业 NDA 保护的版图或 `.proc` 文件）：
 
 ```text
-1. 命令与参数：例如 openpeec run demo.gds --proc ihp_sg13g2.proc --freq 1:50:1 -o out.s2p
+1. 命令与参数：例如 openpeec run demo.gds --proc ihp_sg13g2.proc --accuracy standard --freq 1:50:1 -o out.s2p
 2. 现象描述：报错信息 / 精度差异（如 L 或 Q 偏差 X%，频段 XX–XX GHz）
-3. 环境自检输出：粘贴 `openpeec doctor` 和 `openpeec check ...` 输出
+3. 环境自检输出：粘贴 `openpeec version`、`openpeec doctor` 和 `openpeec check ...` 输出
 4. 最小开源复现：可公开的 GDS / .proc / 参考 .sNp（如基于 IHP SG13G2）
 5. 如遇程序异常退出：附加 `--debug` 重跑并附上最后 30 行日志
 ```
