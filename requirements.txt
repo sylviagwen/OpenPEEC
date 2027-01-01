@@ -4,9 +4,10 @@ scipy>=1.9
 gdstk>=0.9.40
 
 # Optional: NVIDIA CUDA GPU acceleration (required for --mode fmm and GPU Dense/H-ACA)
-# Install the wheel matching your host CUDA toolkit, e.g.:
+# Match CuPy to your CUDA toolkit. For CUDA 12.x, run `python -m pip install -e '.[gpu]'`.
 # cupy-cuda12x>=12.0
 
 # Optional: Regenerating 300 DPI showcase charts in demos/plot_social_showcase.py
+# Run `python -m pip install -e '.[plot]'` to install both plotting dependencies.
 # matplotlib>=3.6
 # fonttools>=4.38
