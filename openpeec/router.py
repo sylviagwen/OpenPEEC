@@ -1,5 +1,5 @@
 """
-Unified OpenPEEC Auto-Router (`inspect_gds` + `solve`) — v7.2.0.
+Unified OpenPEEC Auto-Router (`inspect_gds` + `solve`) — v0.7.3.
 
 Automatically inspects any GDSII layout (< 1 s) and dispatches to the optimal GPU engine
 without manual tuning, with optional universal strictly-passive Adaptive Frequency Sweep
@@ -178,13 +178,19 @@ def _wrap_afs_generic(
     afs_kw: Optional[Dict[str, Any]],
     verbose: bool,
 ) -> Tuple[np.ndarray, Dict[str, Any], Dict[str, Any]]:
-    """Run universal passive AFS over any solver returning a dict containing 'S'."""
+    """Run universal AFS over any solver returning a dict containing 'S' while preserving honest raw metrics."""
     last_meta: Dict[str, Any] = {}
+    max_rec_raw = 0.0
+    max_rec_abs = 0.0
+    max_sv_raw = 0.0
 
     def _batch_cb(f_b: np.ndarray) -> np.ndarray:
-        nonlocal last_meta
+        nonlocal last_meta, max_rec_raw, max_rec_abs, max_sv_raw
         r = solve_batch_fn(f_b)
         last_meta = {k: v for k, v in r.items() if k not in ("S", "freqs_hz")}
+        max_rec_raw = max(max_rec_raw, float(r.get("rec_raw_max", r.get("rec_max", 0.0)) or 0.0))
+        max_rec_abs = max(max_rec_abs, float(r.get("rec_raw_abs", 0.0) or 0.0))
+        max_sv_raw = max(max_sv_raw, float(r.get("sv_raw_max", r.get("sv_max", 0.0)) or 0.0))
         return r["S"]
 
     akw = dict(afs_kw or {})
@@ -200,6 +206,11 @@ def _wrap_afs_generic(
     )
     afs_info = {k: v for k, v in afs_res.items() if k not in ("S", "sampled_S", "est_err_curve", "poles_hz", "freqs_hz")}
     afs_info["sampled_freqs_ghz"] = [round(float(x / 1e9), 4) for x in afs_res["sampled_freqs_hz"]]
+    # Preserve raw solver metrics captured before any inner symmetrization
+    afs_info["rec_raw_max"] = max(float(afs_info.get("rec_raw_max", 0.0)), max_rec_raw)
+    afs_info["rec_raw_abs"] = max(float(afs_info.get("rec_raw_abs", 0.0)), max_rec_abs)
+    afs_info["rec_max"] = afs_info["rec_raw_max"]
+    afs_info["sv_raw_max"] = max(float(afs_info.get("sv_raw_max", 0.0)), max_sv_raw)
     return afs_res["S"], afs_info, last_meta
 
 
@@ -301,7 +312,12 @@ def solve(
             )
             res = {**meta_last, "S": S_afs, "freqs_hz": freqs_arr, "afs_info": afs_info}
             res["sv_max"] = afs_info["sv_max"]
-            res["rec_max"] = afs_info["rec_max"]
+            res["sv_raw_max"] = afs_info["sv_raw_max"]
+            res["sv_interp_raw_max"] = afs_info.get("sv_interp_raw_max", afs_info["sv_raw_max"])
+            res["rec_max"] = afs_info["rec_raw_max"]
+            res["rec_raw_max"] = afs_info["rec_raw_max"]
+            res["rec_raw_abs"] = afs_info.get("rec_raw_abs", 0.0)
+            res["n_clamped"] = int(afs_info.get("n_clamped", 0))
         else:
             res = solve_fullchip_haca(
                 gds_path, emx_ports, pp, freqs_arr,
@@ -335,20 +351,47 @@ def solve(
         disc = info.get("_disc") if info.get("_disc") is not None else discover_from_gds(gds_path, pp, force_flattened=True)
         t_disc = time.perf_counter() - t_d0
         arch = next(iter(disc.archetypes.values()))
-        _ = solve_unit_cell_gpu(arch, pp, freqs_arr[:1], n_seg_finger=4, add_m8_pads=True, n_lanes_pan=2)
-        cp.get_default_memory_pool().free_all_blocks()
+        # P0-16: Map GDS label coordinates into canonical archetype frame and forward emx_ports!
+        port_lbl_local: Dict[str, Tuple[float, float]] = {}
+        if disc.labels and disc.instances:
+            inst0 = disc.instances[0]
+            cx0, cy0 = inst0.center_um
+            for ltxt, _, (lx, ly) in disc.labels:
+                dx, dy = lx - cx0, ly - cy0
+                # Inverse of instance (mirror_x then rot_deg)
+                r_inv = (-int(inst0.rot_deg)) % 360
+                if r_inv == 90:
+                    dx, dy = -dy, dx
+                elif r_inv == 180:
+                    dx, dy = -dx, -dy
+                elif r_inv == 270:
+                    dx, dy = dy, -dx
+                if inst0.mirror_x:
+                    dx = -dx
+                port_lbl_local[ltxt] = (float(dx), float(dy))
         if afs and len(freqs_arr) > 6:
             S_arr, afs_info, ures = _wrap_afs_generic(
-                lambda fb: solve_unit_cell_gpu(arch, pp, fb, n_seg_finger=4, add_m8_pads=True, n_lanes_pan=2, z0=z0),
+                lambda fb: solve_unit_cell_gpu(
+                    arch, pp, fb, n_seg_finger=4, add_m8_pads=True, n_lanes_pan=2, z0=z0,
+                    emx_ports=emx_ports, port_label_coords=port_lbl_local or None,
+                ),
                 freqs_arr, afs_kw, verbose,
             )
             ures["S"] = S_arr
             ures["afs_info"] = afs_info
+            sv_raw_max = float(afs_info["sv_raw_max"])
+            rec_raw_max = float(afs_info["rec_raw_max"])
+            rec_raw_abs = float(afs_info.get("rec_raw_abs", 0.0))
         else:
-            ures = solve_unit_cell_gpu(arch, pp, freqs_arr, n_seg_finger=4, add_m8_pads=True, n_lanes_pan=2, z0=z0)
+            ures = solve_unit_cell_gpu(
+                arch, pp, freqs_arr, n_seg_finger=4, add_m8_pads=True, n_lanes_pan=2, z0=z0,
+                emx_ports=emx_ports, port_label_coords=port_lbl_local or None,
+            )
             S_arr = ures["S"]
+            sv_raw_max = float(ures.get("sv_raw_max", 0.0))
+            rec_raw_max = float(ures.get("rec_raw_max", 0.0))
+            rec_raw_abs = float(ures.get("rec_raw_abs", 0.0))
         sv_max = max(float(np.max(np.linalg.svd(S_arr[k], compute_uv=False))) for k in range(len(freqs_arr)))
-        rec_max = max(float(np.max(np.abs(S_arr[k] - S_arr[k].T))) for k in range(len(freqs_arr)))
         vram_gb = float(cp.get_default_memory_pool().total_bytes() / (1024.0 ** 3))
         cp.get_default_memory_pool().free_all_blocks()
         res = {
@@ -358,8 +401,11 @@ def solve(
             "inspect_info": {k: v for k, v in info.items() if k != "_disc"},
             "n_ports": S_arr.shape[1],
             "sv_max": round(sv_max, 6),
-            "rec_max": float(rec_max),
-            "max_reciprocity": float(rec_max),
+            "sv_raw_max": round(sv_raw_max, 6),
+            "rec_max": float(rec_raw_max),
+            "rec_raw_max": float(rec_raw_max),
+            "rec_raw_abs": float(rec_raw_abs),
+            "max_reciprocity": float(rec_raw_max),
             "peak_vram_gb": round(vram_gb, 4),
             "global_peak_vram_gb": round(vram_gb, 4),
             "time_discovery_s": round(t_disc, 3),
@@ -538,7 +584,14 @@ def solve(
                         "n_nodes": int(mesh["n_nodes"]), "n_filaments": nf, "n_panels": np_cnt,
                         "n_ports": afs_res["S"].shape[1],
                         "port_names": list(backend.port_names),
-                        "sv_max": afs_info["sv_max"], "rec_max": afs_info["rec_max"],
+                        "sv_max": afs_info["sv_max"],
+                        "sv_raw_max": afs_info["sv_raw_max"],
+                        "sv_interp_raw_max": afs_info.get("sv_interp_raw_max", afs_info["sv_raw_max"]),
+                        "rec_max": afs_info["rec_raw_max"],
+                        "rec_raw_max": afs_info["rec_raw_max"],
+                        "rec_raw_abs": afs_info.get("rec_raw_abs", 0.0),
+                        "max_reciprocity": afs_info["rec_raw_max"],
+                        "n_clamped": int(afs_info.get("n_clamped", 0)),
                         "peak_vram_gb": round(float(cp.get_default_memory_pool().total_bytes() / (1024.0 ** 3)), 4),
                         "afs_info": afs_info,
                     }
@@ -585,5 +638,11 @@ def _solve_mesh_haca_with_afs(
     )
     out = {**meta_last, "S": S_afs, "freqs_hz": freqs_arr, "afs_info": afs_info}
     out["sv_max"] = afs_info["sv_max"]
-    out["rec_max"] = afs_info["rec_max"]
+    out["sv_raw_max"] = afs_info["sv_raw_max"]
+    out["sv_interp_raw_max"] = afs_info.get("sv_interp_raw_max", afs_info["sv_raw_max"])
+    out["rec_max"] = afs_info["rec_raw_max"]
+    out["rec_raw_max"] = afs_info["rec_raw_max"]
+    out["rec_raw_abs"] = afs_info.get("rec_raw_abs", 0.0)
+    out["max_reciprocity"] = afs_info["rec_raw_max"]
+    out["n_clamped"] = int(afs_info.get("n_clamped", 0))
     return out

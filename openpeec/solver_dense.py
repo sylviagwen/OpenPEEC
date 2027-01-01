@@ -135,7 +135,61 @@ __device__ __forceinline__ double hl_mutual_scalar(
 }
 
 __device__ __forceinline__ double g_thin(double u, double d) {
-    return u * asinh(u / d) - sqrt(u * u + d * d);
+    return u * asinh(u / d) - hypot(u, d);
+}
+
+__device__ __forceinline__ double g_thin_collinear_safe(double u, double d) {
+    double au = fabs(u);
+    double r = hypot(au, d);
+    if (au == 0.0) return -d;
+    return au * log(au + r) - r;
+}
+
+__device__ __forceinline__ double eval_parallel_mutual_L(
+    double li, double wi, double ti,
+    double lj, double wj, double tj,
+    double t1j, double t2j, double saj, double sbj
+) {
+    double d_trans = hypot(t1j, t2j);
+    double s_gap = fmax(0.0, fmax(-sbj, saj - li));
+    double d_3d = hypot(d_trans, s_gap);
+    double xsec = fmax(wi + wj, ti + tj);
+
+    if (d_3d < 4.0 * xsec) {
+        return hl_mutual_scalar(
+            -0.5*wi, 0.5*wi, -0.5*ti, 0.5*ti, 0.0, li,
+            t1j - 0.5*wj, t1j + 0.5*wj, t2j - 0.5*tj, t2j + 0.5*tj, saj, sbj
+        );
+    }
+    double lmax = fmax(li, lj);
+    if (d_3d >= 1.5 * lmax) {
+        const double gl_x[4] = {0.06943184420297371, 0.33000947820757187, 0.6699905217924281, 0.9305681557970262};
+        const double gl_w[4] = {0.17392742256872693, 0.3260725774312731, 0.3260725774312731, 0.17392742256872693};
+        double d2 = d_trans * d_trans;
+        double acc = 0.0;
+        for (int a = 0; a < 4; ++a) {
+            double sa = gl_x[a] * li;
+            double wa = gl_w[a];
+            for (int b = 0; b < 4; ++b) {
+                double sb = saj + gl_x[b] * lj;
+                double ds = sa - sb;
+                acc += (wa * gl_w[b]) / sqrt(ds * ds + d2);
+            }
+        }
+        return INV_4PI_MU0 * li * lj * acc;
+    }
+    if (s_gap > 0.0) {
+        double I_far = g_thin_collinear_safe(li - saj, d_trans)
+                     - g_thin_collinear_safe(0.0 - saj, d_trans)
+                     - g_thin_collinear_safe(li - sbj, d_trans)
+                     + g_thin_collinear_safe(0.0 - sbj, d_trans);
+        return INV_4PI_MU0 * I_far;
+    }
+    double I_far = g_thin(li - saj, d_trans)
+                 - g_thin(0.0 - saj, d_trans)
+                 - g_thin(li - sbj, d_trans)
+                 + g_thin(0.0 - sbj, d_trans);
+    return INV_4PI_MU0 * I_far;
 }
 
 extern "C" __global__ void assemble_arbitrary_L_gpu(
@@ -213,39 +267,14 @@ extern "C" __global__ void assemble_arbitrary_L_gpu(
         double saj = fmin(s0j, s1j), sbj = fmax(s0j, s1j);
         double t1j = 0.5*((d0x + d1x)*vix + (d0y + d1y)*viy);
         double t2j = cjz - ciz;
-        double d_trans = hypot(t1j, t2j);
-        double s_gap = fmax(0.0, fmax(-sbj, saj - li));
-        double d_3d = hypot(d_trans, s_gap);
-        double xsec = fmax(wi + wj, ti + tj);
-
-        if (d_trans < 4.0 * xsec || d_3d < 4.0 * xsec) {
-            val = sgn * hl_mutual_scalar(
-                -0.5*wi, 0.5*wi, -0.5*ti, 0.5*ti, 0.0, li,
-                t1j - 0.5*wj, t1j + 0.5*wj, t2j - 0.5*tj, t2j + 0.5*tj, saj, sbj
-            );
-        } else {
-            double I_far = g_thin(li - saj, d_trans)
-                         - g_thin(0.0 - saj, d_trans)
-                         - g_thin(li - sbj, d_trans)
-                         + g_thin(0.0 - sbj, d_trans);
-            val = INV_4PI_MU0 * sgn * I_far;
-        }
+        val = sgn * eval_parallel_mutual_L(li, wi, ti, lj, wj, tj, t1j, t2j, saj, sbj);
     } else if (fabs(dot_u) > 0.999999 && fabs(uiz) > 0.99) {
         double sgn = (dot_u > 0.0) ? 1.0 : -1.0;
         double dx = cjx - cix, dy = cjy - ciy;
-        double d_trans = hypot(dx, dy);
-        double sai = fmin(p0iz, p1iz), sbi = fmax(p0iz, p1iz);
-        double saj = fmin(p0jz, p1jz), sbj = fmax(p0jz, p1jz);
-        if (d_trans < 4.0 * fmax(wi + wj, ti + tj)) {
-            val = sgn * hl_mutual_scalar(
-                -0.5*wi, 0.5*wi, -0.5*ti, 0.5*ti, sai, sbi,
-                dx - 0.5*wj, dx + 0.5*wj, dy - 0.5*tj, dy + 0.5*tj, saj, sbj
-            );
-        } else {
-            double I_far = g_thin(sbi - saj, d_trans) - g_thin(sai - saj, d_trans)
-                         - g_thin(sbi - sbj, d_trans) + g_thin(sai - sbj, d_trans);
-            val = INV_4PI_MU0 * sgn * I_far;
-        }
+        double sai = fmin(p0iz, p1iz);
+        double saj = fmin(p0jz, p1jz) - sai;
+        double sbj = fmax(p0jz, p1jz) - sai;
+        val = sgn * eval_parallel_mutual_L(li, wi, ti, lj, wj, tj, dx, dy, saj, sbj);
     } else {
         const double gl_x[4] = {0.06943184420297371, 0.33000947820757187, 0.6699905217924281, 0.9305681557970262};
         const double gl_w[4] = {0.17392742256872693, 0.3260725774312731, 0.3260725774312731, 0.17392742256872693};
@@ -1165,6 +1194,12 @@ def build_port_merge_and_excitation(
             else:
                 r_idx = node_map[port_nodes[ref_pins[0]]]
                 E_ports[r_idx, pi] -= 1.0
+        # P1-10 dead-port guard: pos and ref collapsing onto identical node(s) -> zero column
+        if float(np.linalg.norm(E_ports[:, pi])) < 1e-12:
+            raise ValueError(
+                f"Dead/shorted port '{port_names[pi]}': positive pins {pos_pins} and reference pins {ref_pins} "
+                f"resolved to identical node(s), producing a zero excitation column."
+            )
     return nn_eff, node_map, E_ports, port_names
 
 
@@ -1469,10 +1504,13 @@ class GPUFullWaveBackend:
             s_src = green.locate_layer(zp)
             s_obs = green.locate_layer(z)
             Z_s = Z_list[s_src]
-            Gd_src_bot = (Zd_bot[s_src] - Z_s) / (Zd_bot[s_src] + Z_s)
-            Gd_at_zp = Gd_src_bot * np.exp(-2j * kz_list[s_src] * (zp - layers[s_src].z_bot))
-            Z_down_zp = Z_s * (1.0 + Gd_at_zp) / (1.0 - Gd_at_zp)
-            if np.isfinite(layers[s_src].thick):
+            if np.isfinite(layers[s_src].z_bot):
+                Gd_src_bot = (Zd_bot[s_src] - Z_s) / (Zd_bot[s_src] + Z_s)
+                Gd_at_zp = Gd_src_bot * np.exp(-2j * kz_list[s_src] * (zp - layers[s_src].z_bot))
+                Z_down_zp = Z_s * (1.0 + Gd_at_zp) / (1.0 - Gd_at_zp)
+            else:
+                Z_down_zp = Z_s
+            if np.isfinite(layers[s_src].z_top):
                 Gu_at_zp = Gu_top[s_src] * np.exp(-2j * kz_list[s_src] * (layers[s_src].z_top - zp))
                 Z_up_zp = Z_s * (1.0 + Gu_at_zp) / (1.0 - Gu_at_zp)
             else:
@@ -1481,7 +1519,7 @@ class GPUFullWaveBackend:
             V = (Z_down_zp * Z_up_zp) / (Z_down_zp + Z_up_zp)
             if s_obs == s_src:
                 dz = z - zp
-                if np.isfinite(layers[s_src].thick):
+                if np.isfinite(layers[s_src].z_top):
                     Gu_at_z = Gu_top[s_src] * np.exp(-2j * kz_list[s_src] * (layers[s_src].z_top - z))
                     return V * np.exp(-1j * kz_list[s_src] * dz) * (1.0 + Gu_at_z) / (1.0 + Gu_at_zp)
                 return V * np.exp(-1j * kz_list[s_src] * dz)
@@ -1668,8 +1706,10 @@ class GPUFullWaveBackend:
         C_node = self.S_csr_c128 @ Q
         inv_z0 = 1.0 / self.z0
         Y_term = Y_L + (1j * w) * C_node + inv_z0 * (self.E_g @ self.E_g.T)
-        Y_term = 0.5 * (Y_term + Y_term.T)
-        return cp.linalg.solve(Y_term, (2.0 * inv_z0) * self.E_g)
+        V_g = cp.linalg.solve(Y_term, (2.0 * inv_z0) * self.E_g)
+        if not bool(cp.all(cp.isfinite(V_g))):
+            raise FloatingPointError(f"Dense FP64 linear solve produced non-finite node voltages at w={w:.3e} rad/s.")
+        return V_g
 
     def _solve_fp32(self, w: float) -> cp.ndarray:
         X = cp.linalg.solve(self.Z_f_g.astype(cp.complex64), self.AT_dense_c64)
@@ -1678,8 +1718,11 @@ class GPUFullWaveBackend:
         C_node = (self.S_csr_c64 @ Q).astype(cp.complex128)
         inv_z0 = 1.0 / self.z0
         Y_term = Y_L + (1j * w) * C_node + inv_z0 * (self.E_g @ self.E_g.T)
-        Y_term = 0.5 * (Y_term + Y_term.T)
-        return cp.linalg.solve(Y_term, (2.0 * inv_z0) * self.E_g)
+        V_g = cp.linalg.solve(Y_term, (2.0 * inv_z0) * self.E_g)
+        if not bool(cp.all(cp.isfinite(V_g))):
+            self.timings["n_fallbacks_fp64"] += 1
+            return self._solve_fp64(w)
+        return V_g
 
     def _solve_mixed_gmres(self, f_eff: float, w: float) -> cp.ndarray:
         """
@@ -1724,10 +1767,18 @@ class GPUFullWaveBackend:
         inv_z0 = 1.0 / self.z0
         Y_tot = YL32 + (1j * w) * C32 + inv_z0 * (self.E_g @ self.E_g.T)
         Y_tot = 0.5 * (Y_tot + Y_tot.T)
+        # P0-6: Immediate FP64 fallback if FP32 LU preconditioner overflowed / went singular (NaN/Inf)
+        if not (bool(cp.all(cp.isfinite(YL32))) and bool(cp.all(cp.isfinite(C32))) and bool(cp.all(cp.isfinite(Y_tot)))):
+            self.timings["n_fallbacks_fp64"] += 1
+            return self._solve_fp64(w)
 
         # Always factor Y_tot in FP64 (nn << nf, takes ~3-30 ms and slashes GMRES iters by 2-3x!)
         use_y_fp32 = False
-        luY, pivY = lu_factor(Y_tot)
+        try:
+            luY, pivY = lu_factor(Y_tot)
+        except Exception:
+            self.timings["n_fallbacks_fp64"] += 1
+            return self._solve_fp64(w)
 
         sZ = float(cp.median(dZ))
         sP = float(cp.median(dP))
@@ -1822,35 +1873,57 @@ class GPUFullWaveBackend:
                 total_iters += 1
 
                 max_res = 0.0
-                for p in range(n_ports):
-                    Hp = H[p, :k + 2, :k + 1]
-                    yp, _, _, _ = np.linalg.lstsq(Hp, e1[p, :k + 2], rcond=None)
-                    y_ls_all[p] = yp
-                    rp = float(np.linalg.norm(Hp @ yp - e1[p, :k + 2]) / max(bnorms_orig_h[p], 1e-30))
-                    if rp > max_res:
-                        max_res = rp
+                nonfinite_gmres = (
+                    (not bool(np.all(np.isfinite(H[:, :k + 2, :k + 1]))))
+                    or (not bool(np.all(np.isfinite(e1[:, :k + 2]))))
+                )
+                if not nonfinite_gmres:
+                    for p in range(n_ports):
+                        Hp = H[p, :k + 2, :k + 1]
+                        yp, _, _, _ = np.linalg.lstsq(Hp, e1[p, :k + 2], rcond=None)
+                        if not bool(np.all(np.isfinite(yp))):
+                            nonfinite_gmres = True
+                            break
+                        y_ls_all[p] = yp
+                        rp = float(np.linalg.norm(Hp @ yp - e1[p, :k + 2]) / max(bnorms_orig_h[p], 1e-30))
+                        if not np.isfinite(rp):
+                            nonfinite_gmres = True
+                            break
+                        if rp > max_res:
+                            max_res = rp
+                if nonfinite_gmres:
+                    max_res = float("inf")
+                    break
 
                 if max_res < self.gmres_tol:
                     break
                 safe_h = cp.maximum(h_next_g, 1e-30)
                 V_list.append(Wk / safe_h[None, :])
 
+            if not np.isfinite(max_res):
+                break
             for j in range(k_done):
                 yj_g = cp.asarray(np.array([y_ls_all[p][j] for p in range(n_ports)], dtype=np.complex128))
                 X_sol += Z_list[j] * yj_g[None, :]
 
+            if not bool(cp.all(cp.isfinite(X_sol))):
+                max_res = float("inf")
+                break
             if max_res < self.gmres_tol:
                 break
             R_cur = B - matvec_block(X_sol)
             true_res_h = cp.asnumpy(cp.linalg.norm(R_cur, axis=0)) / np.maximum(bnorms_orig_h, 1e-30)
+            if not bool(np.all(np.isfinite(true_res_h))):
+                max_res = float("inf")
+                break
             max_res = float(np.max(true_res_h))
             if max_res < self.gmres_tol:
                 break
 
         self.timings["gmres_iters"].append(total_iters)
 
-        # Safety net: guarantee accuracy red line!
-        if max_res > 1e-7:
+        # P0-6 safety net: guarantee finiteness and accuracy red line — NaN/Inf ALWAYS forces FP64!
+        if (not np.isfinite(max_res)) or (max_res > 1e-7) or (not bool(cp.all(cp.isfinite(X_sol)))):
             self.timings["n_fallbacks_fp64"] += 1
             return self._solve_fp64(w)
 
@@ -2195,9 +2268,12 @@ class GPUFullWaveBackend:
                 V_g = self._solve_fp32(w)
             Sp = cp.asnumpy(self.E_g.T @ V_g) - self.I_p
             cp.cuda.Stream.null.synchronize()
+            if not bool(np.all(np.isfinite(Sp))):
+                raise FloatingPointError(f"Dense solve produced non-finite S-matrix at f={f_eff:.3e} Hz.")
             self.timings["solve_gpu"] += time.perf_counter() - t0
             self.timings["n_freqs_solved"] += 1
-            S_out[fi] = 0.5 * (Sp + Sp.T)
+            # P0-13: Return raw unsymmetrized Sp so callers/AFS/doctor see genuine raw reciprocity!
+            S_out[fi] = Sp
 
         return S_out
 
@@ -2427,6 +2503,7 @@ def solve_mesh_dense_gpu(
             cp.get_default_memory_pool().free_all_blocks()
             hres = solve_mesh_haca_gpu(
                 mesh, pp, freqs_hz, emx_ports=emx_ports,
+                z0=z0,
                 n_threads=max(1, int(green_workers)),
                 use_half_skin=use_half_skin,
             )
@@ -2447,6 +2524,7 @@ def solve_mesh_dense_gpu(
         from .solver_haca import solve_mesh_haca_gpu
         hres = solve_mesh_haca_gpu(
             mesh, pp, freqs_hz, emx_ports=emx_ports,
+            z0=z0,
             n_threads=max(1, int(green_workers)),
             use_half_skin=use_half_skin,
         )
@@ -2470,12 +2548,16 @@ def solve_mesh_dense_gpu(
         from .solver_haca import solve_mesh_haca_gpu
         hres = solve_mesh_haca_gpu(
             mesh, pp, freqs_hz, emx_ports=emx_ports,
+            z0=z0,
             n_threads=max(1, int(green_workers)),
             use_half_skin=use_half_skin,
         )
         hres["fallback_from_dense"] = "CUDA OOM in Dense solve -> FP64 H-ACA"
         return hres
 
+    # P0-13: Compute honest raw pre-symmetrization reciprocity & passivity BEFORE symmetrizing!
+    from .postprocess import compute_raw_sparam_metrics
+    raw_m = compute_raw_sparam_metrics(S_arr)
     for fi in range(n_freq):
         S_arr[fi] = 0.5 * (S_arr[fi] + S_arr[fi].T)
 
@@ -2483,7 +2565,6 @@ def solve_mesh_dense_gpu(
     cp.get_default_memory_pool().free_all_blocks()
     wall_s = time.perf_counter() - t0
     sv_max = max(float(np.max(np.linalg.svd(S_arr[k], compute_uv=False))) for k in range(n_freq))
-    rec_max = max(float(np.max(np.abs(S_arr[k] - S_arr[k].T))) for k in range(n_freq))
     return {
         "S": S_arr,
         "freqs_hz": freqs_hz,
@@ -2493,7 +2574,11 @@ def solve_mesh_dense_gpu(
         "n_panels": backend.np_cnt,
         "n_ports": S_arr.shape[1],
         "sv_max": round(sv_max, 6),
-        "rec_max": float(rec_max),
+        "sv_raw_max": raw_m["sv_raw_max"],
+        "rec_max": raw_m["rec_raw_max"],
+        "rec_raw_max": raw_m["rec_raw_max"],
+        "rec_raw_abs": raw_m["rec_raw_abs"],
+        "max_reciprocity": raw_m["rec_raw_max"],
         "peak_vram_gb": round(vram_gb, 4),
         "wall_s": round(wall_s, 3),
         "sweep_info": sw_info,

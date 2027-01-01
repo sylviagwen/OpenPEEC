@@ -6,9 +6,10 @@ cold-start archetype extraction from ~145 s (CPU) down to ~1.5 s (RTX 4090, ~90x
 """
 from __future__ import annotations
 
+import math
 import os
 import time
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 import numpy as np
 from ._xp import cp, cpsp as _xp_cpsp, lu_factor as cp_lu_factor, lu_solve as cp_lu_solve, HAS_CUPY
 
@@ -523,6 +524,8 @@ def solve_unit_cell_gpu(
     n_lanes_pan: int = 2,
     custom_mesh=None,
     z0: float = 50.0,
+    emx_ports: Optional[List[str]] = None,
+    port_label_coords: Optional[Dict[str, Tuple[float, float]]] = None,
 ) -> Dict:
     """
     GPU-accelerated exact 3D MOM archetype solver & Galerkin MBF extractor on RTX 4090.
@@ -674,7 +677,50 @@ def solve_unit_cell_gpu(
     r_e = max(1, int(np.sum(s_e > 1e-10 * s_e[0])))
     U_eddy = np.ascontiguousarray(u_e[:, :r_e], dtype=np.float64)
 
-    p_idx = np.array([mesh.port_nodes["VDD"], mesh.port_nodes["VSS"]], dtype=np.int32)
+    # P0-16: Honor user emx_ports identity and ordering (instead of blindly hardcoding VDD/VSS!)
+    nid_vdd = int(mesh.port_nodes["VDD"])
+    nid_vss = int(mesh.port_nodes["VSS"])
+    tap_pos_um = tuple(getattr(arch, "tap_pos_local", (0.0, 0.0)))
+    tap_neg_um = tuple(getattr(arch, "tap_neg_local", (0.0, 0.0)))
+    port_names = ["VDD", "VSS"]
+    p_idx = np.array([nid_vdd, nid_vss], dtype=np.int32)
+    if emx_ports:
+        def _parse_lbls(spec: str) -> Tuple[str, str]:
+            if "=" in spec:
+                pn, rhs = spec.split("=", 1)
+                return pn.strip(), rhs.split(":", 1)[0].split(",", 1)[0].strip()
+            s = spec.strip()
+            return s.split(":", 1)[0].strip(), s.split(":", 1)[0].strip()
+
+        parsed_u = [_parse_lbls(s) for s in emx_ports]
+        if len(parsed_u) == 2:
+            resolved_nids: List[int] = []
+            resolved_names: List[str] = []
+            used_slots = set()
+            for pn, lbl in parsed_u:
+                if lbl in mesh.port_nodes:
+                    resolved_nids.append(int(mesh.port_nodes[lbl]))
+                    resolved_names.append(pn)
+                    used_slots.add(int(mesh.port_nodes[lbl]))
+                elif port_label_coords and lbl in port_label_coords:
+                    lx, ly = port_label_coords[lbl]
+                    d_pos = math.hypot(lx - tap_pos_um[0], ly - tap_pos_um[1])
+                    d_neg = math.hypot(lx - tap_neg_um[0], ly - tap_neg_um[1])
+                    cand = nid_vdd if d_pos <= d_neg else nid_vss
+                    if cand in used_slots:
+                        cand = nid_vss if cand == nid_vdd else nid_vdd
+                    resolved_nids.append(cand)
+                    resolved_names.append(pn)
+                    used_slots.add(cand)
+                elif lbl.upper() in ("VDD", "P1", "IN", "POS", "PLUS", "A"):
+                    cand = nid_vdd if nid_vdd not in used_slots else nid_vss
+                    resolved_nids.append(cand); resolved_names.append(pn); used_slots.add(cand)
+                elif lbl.upper() in ("VSS", "GND", "P2", "OUT", "NEG", "MINUS", "B"):
+                    cand = nid_vss if nid_vss not in used_slots else nid_vdd
+                    resolved_nids.append(cand); resolved_names.append(pn); used_slots.add(cand)
+            if len(resolved_nids) == 2 and resolved_nids[0] != resolved_nids[1]:
+                p_idx = np.array(resolved_nids, dtype=np.int32)
+                port_names = resolved_names
     int_idx = np.array([i for i in range(nn) if i not in p_idx], dtype=np.int32)
     p_idx_g = cp.asarray(p_idx)
     int_idx_g = cp.asarray(int_idx)
@@ -725,6 +771,9 @@ def solve_unit_cell_gpu(
 
     S_out = np.zeros((n_f, 2, 2), dtype=np.complex128)
     Y_schur_out = np.zeros((n_f, 2, 2), dtype=np.complex128)
+    raw_rec_rel_list: List[float] = []
+    raw_rec_abs_list: List[float] = []
+    raw_sv_list: List[float] = []
     mbf_list: List[Optional[Dict]] = []
     z_q = float(c_xyz[2])
     z_m = float(np.mean(fil_mid[:, 2]))
@@ -766,7 +815,6 @@ def solve_unit_cell_gpu(
         Z_sol_g = cp.linalg.solve(Zf_g, Z_rhs_g)
         X_g = Z_sol_g[:, :nn]
         Y_L_g = A_mat_g @ X_g
-        Y_L_g = 0.5 * (Y_L_g + Y_L_g.T)
 
         gp_re_g = cp.asarray(np.ascontiguousarray(gtabs["dgp_re"][fi]))
         gp_im_g = cp.asarray(np.ascontiguousarray(gtabs["dgp_im"][fi]))
@@ -837,14 +885,19 @@ def solve_unit_cell_gpu(
                 C_node_g[:, c0:c1] = S_inc_csr_g @ Xc
                 del Xc
             del lu_p, piv_p
-        C_node_g = 0.5 * (C_node_g + C_node_g.T)
-
         Y_tot_g = Y_L_g + 1j * w * C_node_g
         Y_term_g = Y_tot_g + (1.0 / z0) * (E_ports_g @ E_ports_g.T)
         V_term_g = cp.linalg.solve(Y_term_g, (2.0 / z0) * E_ports_g)
-        Sp_g = E_ports_g.T @ V_term_g - I2_g
-        Sp_g = 0.5 * (Sp_g + Sp_g.T)
-        S_out[fi] = cp.asnumpy(Sp_g)
+        Sp_raw = cp.asnumpy(E_ports_g.T @ V_term_g - I2_g)
+        from .postprocess import compute_raw_sparam_metrics
+        rm_f = compute_raw_sparam_metrics(Sp_raw)
+        raw_rec_rel_list.append(rm_f["rec_raw_max"])
+        raw_rec_abs_list.append(rm_f["rec_raw_abs"])
+        raw_sv_list.append(rm_f["sv_raw_max"])
+        S_out[fi] = 0.5 * (Sp_raw + Sp_raw.T)
+
+        # Symmetrize Y_tot_g only AFTER measuring honest pre-symmetrization reciprocity on Sp_raw
+        Y_tot_g = 0.5 * (Y_tot_g + Y_tot_g.T)
 
         Y_pp_g = Y_tot_g[cp.ix_(p_idx_g, p_idx_g)]
         Y_pi_g = Y_tot_g[cp.ix_(p_idx_g, int_idx_g)]
@@ -913,15 +966,26 @@ def solve_unit_cell_gpu(
 
     cp.cuda.Stream.null.synchronize()
     t_tot = time.perf_counter() - t0
+    sv_max = max(float(np.max(np.linalg.svd(S_out[k], compute_uv=False))) for k in range(n_f)) if n_f > 0 else 0.0
+    sv_raw_max = max(raw_sv_list) if raw_sv_list else sv_max
+    rec_raw_max = max(raw_rec_rel_list) if raw_rec_rel_list else 0.0
+    rec_raw_abs = max(raw_rec_abs_list) if raw_rec_abs_list else 0.0
     return {
         "arch_id": arch.arch_id,
         "freqs_hz": freqs_hz,
         "S": S_out,
+        "port_names": port_names,
         "Y_schur": Y_schur_out,
         "mbf": mbf_list,
         "n_nodes": nn,
         "n_filaments": nf,
         "n_panels": np_cnt,
+        "sv_max": round(sv_max, 6),
+        "sv_raw_max": round(sv_raw_max, 6),
+        "rec_max": float(rec_raw_max),
+        "rec_raw_max": float(rec_raw_max),
+        "rec_raw_abs": float(rec_raw_abs),
+        "max_reciprocity": float(rec_raw_max),
         "fil_mid": fil_mid.astype(np.float64),
         "fil_lvec": fil_lvec.astype(np.float64),
         "U_eddy": U_eddy,
@@ -962,8 +1026,9 @@ def solve_rf_mom_substructure_gpu(
     )
     S_arr = res["S"]
     Y_schur = res["Y_schur"]
-    sv_max = max(float(np.max(np.linalg.svd(S_arr[k], compute_uv=False))) for k in range(len(freqs_arr)))
-    rec_max = max(float(np.max(np.abs(S_arr[k] - S_arr[k].T))) for k in range(len(freqs_arr)))
+    sv_max = float(res.get("sv_max", max(float(np.max(np.linalg.svd(S_arr[k], compute_uv=False))) for k in range(len(freqs_arr)))))
+    sv_raw_max = float(res.get("sv_raw_max", sv_max))
+    rec_raw_max = float(res.get("rec_raw_max", 0.0))
     # Extracted effective series capacitance C_eff(f) = Im(-Y12) / (2*pi*f) in fF
     c_eff_ff = np.zeros(len(freqs_arr), dtype=np.float64)
     for k, f in enumerate(freqs_arr):
@@ -973,9 +1038,11 @@ def solve_rf_mom_substructure_gpu(
     res["cell_name"] = getattr(arch, "cell_name", arch.arch_id)
     res["C_eff_fF"] = c_eff_ff
     res["sv_max"] = round(sv_max, 6)
-    res["rec_max"] = float(rec_max)
-    res["passive_ok"] = bool(sv_max <= 1.0005)
-    res["reciprocal_ok"] = bool(rec_max <= 1e-12)
+    res["sv_raw_max"] = round(sv_raw_max, 6)
+    res["rec_max"] = float(rec_raw_max)
+    res["rec_raw_max"] = float(rec_raw_max)
+    res["passive_ok"] = bool(sv_raw_max <= 1.005)
+    res["reciprocal_ok"] = bool(rec_raw_max <= 1e-4)
     # 2 terminal port DOFs + 1 charge monopole MBF + n_eddy magnetic eddy basis DOFs
     res["n_compressed_dofs"] = 2 + 1 + n_eddy
     return res

@@ -4,7 +4,7 @@ OpenPEEC GPU 2.5D ML-bbFMM v2.0 Solver Integration (`solve_mesh_fmm_gpu` & `solv
 FMM v2.0 Upgrades over v1.0:
   1. Two-Level Cell-Schur + Near-Field P2P Inner Smoother + Flexible Shared-Subspace
      Block-GMRES (`_batched_block_gmres_fp64` with `flexible=True`), solving tightly
-     coupled multi-scale full-chip layouts and multi-port mmWave circuits (6p..30p+)
+     coupled multi-scale full-chip layouts (`X1`) and multi-port mmWave LNAs (6p..30p+)
      in a fraction of the iterations with strict passivity & reciprocity.
   2. 2-Stage Cross-Layer Tucker + Canonical Half-Plane M2L SVD (`m2l_svd_tol=1e-5`),
      compressing 9-layer M2L VRAM & compute by 10x-60x while preserving ||A - A^T|| ~ 1e-15.
@@ -611,6 +611,9 @@ def solve_mesh_fmm_gpu(
     # Mutable metrics accumulated across all solved frequency batches
     gmres_iters: List[int] = []
     gmres_res: List[float] = []
+    raw_rec_rel_list: List[float] = []
+    raw_rec_abs_list: List[float] = []
+    raw_sv_list: List[float] = []
     gmres_histories: Dict[float, List[float]] = {}
     fmm_vram_peak = 0
     p2p_vram_peak = 0
@@ -925,7 +928,13 @@ def solve_mesh_fmm_gpu(
                 if len(warm_cache) > 4:
                     warm_cache.pop(0)
             Sp = E_ports.T @ sol_V - I_p
-            S_batch[fi] = 0.5 * (Sp + Sp.T)
+            from .postprocess import compute_raw_sparam_metrics
+            rm_f = compute_raw_sparam_metrics(Sp)
+            raw_rec_rel_list.append(rm_f["rec_raw_max"])
+            raw_rec_abs_list.append(rm_f["rec_raw_abs"])
+            raw_sv_list.append(rm_f["sv_raw_max"])
+            # P0-13: Pass unmodified raw Sp into AFS; symmetrize at output when direct
+            S_batch[fi] = Sp if (afs and n_f > 6) else (0.5 * (Sp + Sp.T))
             gmres_iters.append(int(nit)); gmres_res.append(float(frel))
             _poll()
             if verbose:
@@ -962,7 +971,13 @@ def solve_mesh_fmm_gpu(
         S_out = _solve_freq_batch(freqs_hz)
 
     sv_max = max(float(np.max(np.linalg.svd(S_out[k], compute_uv=False))) for k in range(n_f))
-    rec_max = max(float(np.max(np.abs(S_out[k] - S_out[k].T))) for k in range(n_f))
+    sv_raw_max = max(raw_sv_list) if raw_sv_list else sv_max
+    rec_raw_max = max(raw_rec_rel_list) if raw_rec_rel_list else 0.0
+    rec_raw_abs = max(raw_rec_abs_list) if raw_rec_abs_list else 0.0
+    if afs_info is not None:
+        sv_raw_max = float(afs_info.get("sv_raw_max", sv_raw_max))
+        rec_raw_max = max(rec_raw_max, float(afs_info.get("rec_raw_max", 0.0)))
+        rec_raw_abs = max(rec_raw_abs, float(afs_info.get("rec_raw_abs", 0.0)))
     out: Dict[str, Any] = {
         "S": S_out, "freqs_hz": freqs_hz, "port_names": port_names,
         "n_nodes": nn_eff, "n_filaments": nf, "n_panels": np_g, "n_ports": n_ports,
@@ -991,11 +1006,17 @@ def solve_mesh_fmm_gpu(
         "bypass_mom_summary": bypass_mom_stamps_meta[0] if bypass_mom_stamps_meta else None,
         "time_bypass_mom_s": round(t_bypass_mom, 3),
         "mom_afs_max_err": float(mom_afs_max_err),
-        "sv_max": round(sv_max, 6), "rec_max": float(rec_max),
-        "max_reciprocity": float(rec_max),
+        "sv_max": round(sv_max, 6),
+        "sv_raw_max": round(float(sv_raw_max), 6),
+        "rec_max": float(rec_raw_max),
+        "rec_raw_max": float(rec_raw_max),
+        "rec_raw_abs": float(rec_raw_abs),
+        "max_reciprocity": float(rec_raw_max),
+        "n_clamped": int(afs_info.get("n_clamped", 0)) if afs_info else 0,
         "wall_s": round(time.perf_counter() - t_tot0, 3),
     }
     if afs_info is not None:
+        out["sv_interp_raw_max"] = float(afs_info.get("sv_interp_raw_max", sv_raw_max))
         out["afs_info"] = afs_info
     if record_convergence:
         out["gmres_res_history"] = gmres_histories
@@ -1317,16 +1338,25 @@ def solve_fullchip_fmm(
         U_mag_gpu = UT_mag_gpu = None
 
     # Stage 3: Static FMM Quadtrees & Near-Leaf Caches
+    # P0-3: Use mutually disjoint ("H", "Z") partition whenever oblique (e.g. 45-deg) horizontal
+    # filaments exist, matching single-device FMM and eliminating X/Y overlap overwrite!
     t0 = time.perf_counter()
-    ix = np.where((~is_via_arr) & (np.abs(u_arr[:, 0]) > 0.5))[0].astype(np.int32)
-    iy = np.where((~is_via_arr) & (np.abs(u_arr[:, 1]) > 0.5))[0].astype(np.int32)
-    iz = np.where(is_via_arr | (np.abs(u_arr[:, 2]) > 0.5))[0].astype(np.int32)
+    ix = np.where((~is_via_arr) & (np.abs(u_arr[:, 0]) > 0.99))[0].astype(np.int32)
+    iy = np.where((~is_via_arr) & (np.abs(u_arr[:, 1]) > 0.99))[0].astype(np.int32)
+    iz = np.where(is_via_arr | (np.abs(u_arr[:, 2]) > 0.99))[0].astype(np.int32)
+    used_fc = np.zeros(nf, dtype=bool); used_fc[ix] = True; used_fc[iy] = True; used_fc[iz] = True
+    i_rem_fc = np.where(~used_fc)[0].astype(np.int32)
     eff_z_leaf = 64 if z_leaf_size is None else int(z_leaf_size)
     eff_p_leaf = 96 if p_leaf_size is None else int(p_leaf_size)
     build_slot = not (m2l_svd_tol is not None and float(m2l_svd_tol) > 0.0)
     fil_bundle_id = np.array([min(f.n0, f.n1) * (nn + 1) + max(f.n0, f.n1) for f in fils], dtype=np.int64)
     z_groups: List[StaticZGroupFMM] = []
-    for name, idx_grp in (("X", ix), ("Y", iy), ("Z", iz)):
+    if len(i_rem_fc) > 0:
+        i_horiz_fc = np.where((~is_via_arr) & (np.abs(u_arr[:, 2]) <= 0.99))[0].astype(np.int32)
+        fc_group_specs = (("H", i_horiz_fc), ("Z", iz))
+    else:
+        fc_group_specs = (("X", ix), ("Y", iy), ("Z", iz))
+    for name, idx_grp in fc_group_specs:
         if len(idx_grp) > 0:
             z_groups.append(StaticZGroupFMM(
                 name, idx_grp, p0_arr, p1_arr, u_arr, v_arr, l_arr, w_arr, t_arr,
@@ -1384,6 +1414,9 @@ def solve_fullchip_fmm(
     ones2 = np.ones((2, 2), dtype=np.complex128)
     gmres_iters_list: List[int] = []
     gmres_res_list: List[float] = []
+    raw_rec_rel_list: List[float] = []
+    raw_rec_abs_list: List[float] = []
+    raw_sv_list: List[float] = []
     gmres_histories: Dict[float, List[float]] = {}
     t_green = t_fmm_tot = t_precond_tot = t_gmres_tot = 0.0
     fmm_vram_peak = 0
@@ -1430,7 +1463,12 @@ def solve_fullchip_fmm(
                     Y_dc = Y_dc + sp.csc_matrix((yv, (yr, yc)), shape=(nn, nn))
                 V_dc = _fast_splu(Y_dc.tocsc()).solve((2.0 / z0) * E_ports)
                 Sp = E_ports.T @ V_dc - I_p
-                S_batch[fi] = 0.5 * (Sp + Sp.T)
+                from .postprocess import compute_raw_sparam_metrics
+                rm_dc = compute_raw_sparam_metrics(Sp)
+                raw_rec_rel_list.append(rm_dc["rec_raw_max"])
+                raw_rec_abs_list.append(rm_dc["rec_raw_abs"])
+                raw_sv_list.append(rm_dc["sv_raw_max"])
+                S_batch[fi] = Sp if (afs and n_f > 6) else (0.5 * (Sp + Sp.T))
                 gmres_iters_list.append(0); gmres_res_list.append(0.0)
                 continue
 
@@ -1645,7 +1683,7 @@ def solve_fullchip_fmm(
             def _apply_Zf_batch(I_g: cp.ndarray) -> cp.ndarray:
                 out = cp.zeros_like(I_g)
                 for _, fz, idx_g in Fz_list:
-                    out[idx_g] = fz.matvec_orig(cp.ascontiguousarray(I_g[idx_g]))
+                    out[idx_g] += fz.matvec_orig(cp.ascontiguousarray(I_g[idx_g]))
                 if K_blk_gpu is not None and U_mag_gpu is not None:
                     out += U_mag_gpu @ (K_blk_gpu @ (UT_mag_gpu @ I_g))
                 if M_blks_g is not None and B_eddy_all is not None:
@@ -1658,7 +1696,7 @@ def solve_fullchip_fmm(
             def _apply_Zf_near_batch(I_g: cp.ndarray) -> cp.ndarray:
                 out = cp.zeros_like(I_g)
                 for _, fz, idx_g in Fz_list:
-                    out[idx_g] = fz.near_matvec_orig(cp.ascontiguousarray(I_g[idx_g]))
+                    out[idx_g] += fz.near_matvec_orig(cp.ascontiguousarray(I_g[idx_g]))
                 return out
 
             def _apply_Paug_batch(Q_g: cp.ndarray) -> cp.ndarray:
@@ -1809,7 +1847,12 @@ def solve_fullchip_fmm(
                 if len(warm_cache) > 4:
                     warm_cache.pop(0)
             Sp = E_ports.T @ sol_V - I_p
-            S_batch[fi] = 0.5 * (Sp + Sp.T)
+            from .postprocess import compute_raw_sparam_metrics
+            rm_f = compute_raw_sparam_metrics(Sp)
+            raw_rec_rel_list.append(rm_f["rec_raw_max"])
+            raw_rec_abs_list.append(rm_f["rec_raw_abs"])
+            raw_sv_list.append(rm_f["sv_raw_max"])
+            S_batch[fi] = Sp if (afs and n_f > 6) else (0.5 * (Sp + Sp.T))
 
             _poll_vram()
             global_peak_vram_bytes = max(global_peak_vram_bytes, int(mempool.used_bytes()), int(mempool.total_bytes()))
@@ -1846,7 +1889,13 @@ def solve_fullchip_fmm(
         S_out = _solve_fc_batch(freqs_hz)
 
     sv_max = max(float(np.max(np.linalg.svd(S_out[k], compute_uv=False))) for k in range(n_f))
-    rec_max = max(float(np.max(np.abs(S_out[k] - S_out[k].T))) for k in range(n_f))
+    sv_raw_max = max(raw_sv_list) if raw_sv_list else sv_max
+    rec_raw_max = max(raw_rec_rel_list) if raw_rec_rel_list else 0.0
+    rec_raw_abs = max(raw_rec_abs_list) if raw_rec_abs_list else 0.0
+    if afs_info is not None:
+        sv_raw_max = float(afs_info.get("sv_raw_max", sv_raw_max))
+        rec_raw_max = max(rec_raw_max, float(afs_info.get("rec_raw_max", 0.0)))
+        rec_raw_abs = max(rec_raw_abs, float(afs_info.get("rec_raw_abs", 0.0)))
     t_all = time.perf_counter() - t_total
     out: Dict[str, Any] = {
         "S": S_out, "freqs_hz": freqs_hz,
@@ -1865,7 +1914,13 @@ def solve_fullchip_fmm(
         "fmm_vram_mb": round(fmm_vram_peak / 1e6, 2),
         "peak_vram_gb": round(peak_vram_bytes / (1024.0 ** 3), 4),
         "global_peak_vram_gb": round(global_peak_vram_bytes / (1024.0 ** 3), 4),
-        "sv_max": round(sv_max, 6), "rec_max": float(rec_max), "max_reciprocity": float(rec_max),
+        "sv_max": round(sv_max, 6),
+        "sv_raw_max": round(float(sv_raw_max), 6),
+        "rec_max": float(rec_raw_max),
+        "rec_raw_max": float(rec_raw_max),
+        "rec_raw_abs": float(rec_raw_abs),
+        "max_reciprocity": float(rec_raw_max),
+        "n_clamped": int(afs_info.get("n_clamped", 0)) if afs_info else 0,
         "time_unit_extract_s": round(t_unit, 3),
         "time_gmesh_s": round(t_gmesh, 3),
         "time_fmm_static_s": round(t_fstatic, 3),
@@ -1877,6 +1932,7 @@ def solve_fullchip_fmm(
         "wall_s": round(t_all, 3),
     }
     if afs_info is not None:
+        out["sv_interp_raw_max"] = float(afs_info.get("sv_interp_raw_max", sv_raw_max))
         out["afs_info"] = afs_info
     if record_convergence:
         out["gmres_res_history"] = gmres_histories

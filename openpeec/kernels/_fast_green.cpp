@@ -139,34 +139,38 @@ static inline void eval_V_pair(
     double z  = (z_a <= z_b) ? z_b : z_a;
     int s_src = locate_layer_cpp(zp, n_ly, z_bot, z_top, thick);
     int s_obs = locate_layer_cpp(z, n_ly, z_bot, z_top, thick);
-    bool fin_src = std::isfinite(thick[s_src]);
+    bool fin_bot_src = std::isfinite(z_bot[s_src]);
+    bool fin_top_src = std::isfinite(z_top[s_src]);
     bool fin_obs = std::isfinite(thick[s_obs]);
-    double dz_down = zp - z_bot[s_src];
-    double dz_up_src = z_top[s_src] - zp;
+    double dz_down = fin_bot_src ? (zp - z_bot[s_src]) : 0.0;
+    double dz_up_src = fin_top_src ? (z_top[s_src] - zp) : 0.0;
     double dz_same = z - zp;
-    double dz_obs_top = z_top[s_obs] - z;
-    double dz_last = z - z_bot[s_obs];
+    double dz_obs_top = fin_obs ? (z_top[s_obs] - z) : 0.0;
+    double dz_last = std::isfinite(z_bot[s_obs]) ? (z - z_bot[s_obs]) : 0.0;
     const cd j2(0.0, -2.0);
     const cd j1(0.0, -1.0);
 
     for (int k = 0; k < n_kr; ++k) {
         cd kz_s = kz_all[s_src * n_kr + k];
         cd Z_s  = Z_all[s_src * n_kr + k];
-        cd Zdb  = Zd_bot[s_src * n_kr + k];
-        cd Gd_src_bot = (Zdb - Z_s) / (Zdb + Z_s);
-        cd Gd_at_zp = Gd_src_bot * std::exp(j2 * kz_s * dz_down);
-        cd Z_down_zp = Z_s * (1.0 + Gd_at_zp) / (1.0 - Gd_at_zp);
+        cd Z_down_zp = Z_s;
+        if (fin_bot_src) {
+            cd Zdb  = Zd_bot[s_src * n_kr + k];
+            cd Gd_src_bot = (Zdb - Z_s) / (Zdb + Z_s);
+            cd Gd_at_zp = Gd_src_bot * std::exp(j2 * kz_s * dz_down);
+            Z_down_zp = Z_s * (1.0 + Gd_at_zp) / (1.0 - Gd_at_zp);
+        }
 
         cd Gu_at_zp(0.0, 0.0);
         cd Z_up_zp = Z_s;
         cd Gu_s_top = Gu_top[s_src * n_kr + k];
-        if (fin_src) {
+        if (fin_top_src) {
             Gu_at_zp = Gu_s_top * std::exp(j2 * kz_s * dz_up_src);
             Z_up_zp = Z_s * (1.0 + Gu_at_zp) / (1.0 - Gu_at_zp);
         }
         cd V = (Z_down_zp * Z_up_zp) / (Z_down_zp + Z_up_zp);
         if (s_obs == s_src) {
-            if (fin_src) {
+            if (fin_top_src) {
                 cd Gu_at_z = Gu_s_top * std::exp(j2 * kz_s * (z_top[s_src] - z));
                 V = V * std::exp(j1 * kz_s * dz_same) * (1.0 + Gu_at_z) / (1.0 + Gu_at_zp);
             } else {

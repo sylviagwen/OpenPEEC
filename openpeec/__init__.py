@@ -1,19 +1,19 @@
 """
-OpenPEEC v7.2.0 — Unified Full-Wave PEEC/MPIE EM Engine (GPU CUDA + CPU OpenMP).
+OpenPEEC v0.7.3 — Unified Full-Wave PEEC/MPIE EM Engine (GPU CUDA + CPU OpenMP).
 
 Single unified entry point covering both single passive devices and full-chip multi-device
 layouts via automatic engine selection across:
   - GPU CUDA / CPU OpenMP Dense PEEC/MPIE (`solver_dense.py`)
   - Zero-Dense Orientation-Decoupled H-ACA + Block-LDU GMRES (`solver_haca.py`)
   - 2.5D GPU Multilevel Black-Box FMM v2.0 (`fmm.py` + `solver_fmm.py`)
-  - Strictly-Passive Adaptive Frequency Sweep (`afs.py`)
+  - Adaptive Frequency Sweep with Read-Only Exact Samples (`afs.py`)
 """
 from __future__ import annotations
 
 import importlib
 from typing import Any
 
-__version__ = "7.2.0"
+__version__ = "0.7.3"
 
 _LAZY_EXPORTS = {
     "load_process": (".stackup", "load_process"),
@@ -27,6 +27,7 @@ _LAZY_EXPORTS = {
     "read_touchstone_snp": (".postprocess", "read_touchstone_snp"),
     "write_touchstone_snp": (".postprocess", "write_touchstone_snp"),
     "audit_sparams": (".postprocess", "audit_sparams"),
+    "compute_raw_sparam_metrics": (".postprocess", "compute_raw_sparam_metrics"),
     "adaptive_frequency_sweep": (".afs", "adaptive_frequency_sweep"),
     "HAS_CUPY": ("._xp", "HAS_CUPY"),
     "device_summary": ("._xp", "device_summary"),
@@ -51,6 +52,7 @@ __all__ = [
     "read_touchstone_snp",
     "write_touchstone_snp",
     "audit_sparams",
+    "compute_raw_sparam_metrics",
     "adaptive_frequency_sweep",
 ]
 

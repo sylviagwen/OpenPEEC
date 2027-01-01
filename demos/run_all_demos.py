@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-One-click runner for the OpenPEEC v7.1 open-source IHP SG13G2 Demo Suite.
+One-click runner for the OpenPEEC v0.7.3 open-source IHP SG13G2 Demo Suite.
 Runs all 4 benchmarks sequentially, prints a summary table, and regenerates social showcase figures.
 """
 from __future__ import annotations

@@ -153,11 +153,14 @@ class NLayerGreen:
                 Z_in = Zm.copy()
         # Now Z_in is the impedance looking DOWN at the bottom boundary of s_src (z_bot[s_src])
         Z_s = Z_list[s_src]
-        Gd_src_bot = (Z_in - Z_s) / (Z_in + Z_s)
-        # Reflection looking DOWN from zp inside s_src
-        dz_down = zp - self.layers[s_src].z_bot
-        Gd_at_zp = Gd_src_bot * np.exp(-2j * kz_list[s_src] * dz_down)
-        Z_down_zp = Z_s * (1.0 + Gd_at_zp) / (1.0 - Gd_at_zp)
+        if np.isfinite(self.layers[s_src].z_bot):
+            Gd_src_bot = (Z_in - Z_s) / (Z_in + Z_s)
+            # Reflection looking DOWN from zp inside s_src
+            dz_down = zp - self.layers[s_src].z_bot
+            Gd_at_zp = Gd_src_bot * np.exp(-2j * kz_list[s_src] * dz_down)
+            Z_down_zp = Z_s * (1.0 + Gd_at_zp) / (1.0 - Gd_at_zp)
+        else:
+            Z_down_zp = Z_s.copy()
 
         # 2. Cascade input impedance Z_up looking UP from top (layer n_ly - 1, infinite air) down to s_src
         # Store reflection coefficient Gu_top[m] looking UP at the TOP boundary of layer m (for m >= s_src)
@@ -169,11 +172,14 @@ class NLayerGreen:
             Gu_top[m] = Gu_m
             dm = self.layers[m].thick
             if m > s_src:
-                Gu_bot = Gu_m * np.exp(-2j * kz_list[m] * dm)
-                Z_up = Zm * (1.0 + Gu_bot) / (1.0 - Gu_bot)
+                if np.isfinite(dm):
+                    Gu_bot = Gu_m * np.exp(-2j * kz_list[m] * dm)
+                    Z_up = Zm * (1.0 + Gu_bot) / (1.0 - Gu_bot)
+                else:
+                    Z_up = Zm.copy()
 
         # Impedance looking UP from zp inside s_src
-        if np.isfinite(self.layers[s_src].thick):
+        if np.isfinite(self.layers[s_src].z_top):
             dz_up = self.layers[s_src].z_top - zp
             Gu_at_zp = Gu_top[s_src] * np.exp(-2j * kz_list[s_src] * dz_up)
             Z_up_zp = Z_s * (1.0 + Gu_at_zp) / (1.0 - Gu_at_zp)
@@ -189,7 +195,7 @@ class NLayerGreen:
         #   V(z_hi) / V(z_lo) = exp(-j*kz*(z_hi - z_lo)) * (1 + Gu(z_hi)) / (1 + Gu(z_lo))
         if s_obs == s_src:
             dz = z - zp
-            if np.isfinite(self.layers[s_src].thick):
+            if np.isfinite(self.layers[s_src].z_top):
                 Gu_at_z = Gu_top[s_src] * np.exp(-2j * kz_list[s_src] * (self.layers[s_src].z_top - z))
                 V_cur = V_cur * np.exp(-1j * kz_list[s_src] * dz) * (1.0 + Gu_at_z) / (1.0 + Gu_at_zp)
             else:

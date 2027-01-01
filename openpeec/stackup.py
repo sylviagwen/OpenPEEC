@@ -1,5 +1,5 @@
 """
-General plain-text EMX .proc parser for OpenPEEC (zero external dependencies).
+General plain-text EMX .proc parser for OpenPEEC (runs strictly locally on lab server).
 Parses arbitrary N-layer dielectric/substrate stacks, conductors, vias, GDS layer/datatype
 mappings, and companion definition files (layers_gds/geom/elect.txt).
 """
@@ -517,6 +517,10 @@ def parse_proc_file(pdk_name: str, proc_path: str, def_files: Optional[List[str]
 
             if is_inf and len(dielectric_layers) == 0:
                 bottom_bc = "INF"
+                # P0-12: Preserve true bottom infinite substrate permittivity, conductivity & tan_delta!
+                dielectric_layers.append(DielectricLayer(-np.inf, 0.0, np.inf, eps_r, sigma, tan_d))
+                z_last_bot = 0.0
+                z_cursor = 0.0
                 continue
 
             if is_inf:

@@ -119,9 +119,9 @@ if not HAS_CUPY:
 FMM_GPU_REQUIRED_MSG = (
     "OpenPEEC FMM v2.0 引擎当前需要 NVIDIA CUDA GPU 环境；"
     "检测到当前处于纯 CPU 环境。请改用 `--mode haca` 或 `--mode auto`（纯 CPU OpenMP 加速），"
-    "或切换到支持 NVIDIA CUDA 的 GPU 节点运行。\n"
+    "或切换到 GPU 节点运行。\n"
     "[EN] FMM v2.0 currently requires an NVIDIA CUDA GPU host. "
-    "CPU-only mode detected: please switch to `--mode haca` or `--mode auto`, or run on a CUDA GPU node."
+    "CPU-only mode detected: please switch to `--mode haca` or `--mode auto`, or run on a GPU node."
 )
 
 

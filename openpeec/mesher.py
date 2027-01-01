@@ -1234,21 +1234,26 @@ def _heal_cmp_slots_layer(
     return_filled: bool = False,
 ):
     """
-    Electrically-small CMP density slot healing (P1-4).
+    Electrically-small CMP density slot healing (P1-4 / P0-7 safe).
 
     Uses exact topological interior-hole extraction (`padded_bbox NOT poly`) so ONLY
     strictly-interior enclosed holes inside large metal planes (area >= 400 um^2,
     min span >= 8 um) with narrow side <= max_slot_um and long side <= 2*max_slot_um
     and hole area <= 10% of parent polygon area are closed.
+    P0-7 guard: any hole that contains or intersects ANY other polygon on the same
+    layer (e.g. an isolated pad, via landing island, or signal trace inside a ground
+    cutout) is NEVER healed, eliminating catastrophic short circuits.
     Exterior routing gaps, CPW gaps, inductor turns/inner openings, and MOM finger gaps
     are NEVER touched (zero false positives).
     """
     if not polys or max_slot_um is None or max_slot_um <= 0.0:
-        return polys, 0
+        return (polys, 0, []) if return_filled else (polys, 0)
     out: List[gdstk.Polygon] = []
     filled_all: List[gdstk.Polygon] = []
     n_healed = 0
-    for p in polys:
+    # Precompute bounding boxes of all same-layer polygons for P0-7 occupied-aperture guard
+    all_bbs = [q.bounding_box() for q in polys]
+    for pi, p in enumerate(polys):
         if len(p.points) < 16:
             out.append(p)
             continue
@@ -1256,7 +1261,7 @@ def _heal_cmp_slots_layer(
         if area_p < 400.0:
             out.append(p)
             continue
-        bb = p.bounding_box()
+        bb = all_bbs[pi]
         if bb is None:
             out.append(p)
             continue
@@ -1281,6 +1286,23 @@ def _heal_cmp_slots_layer(
             hh = float(hbb[1][1] - hbb[0][1])
             ha = abs(float(hp.area()))
             if min(hw, hh) <= max_slot_um and max(hw, hh) <= 2.0 * max_slot_um and ha <= 0.10 * area_p:
+                # P0-7: Refuse to heal any hole containing or overlapping another same-layer polygon
+                hx0, hy0 = float(hbb[0][0]) - 2e-3, float(hbb[0][1]) - 2e-3
+                hx1, hy1 = float(hbb[1][0]) + 2e-3, float(hbb[1][1]) + 2e-3
+                occupied = False
+                cand_others: List[gdstk.Polygon] = []
+                for qi, qbb in enumerate(all_bbs):
+                    if qi == pi or qbb is None:
+                        continue
+                    if qbb[1][0] < hx0 or qbb[0][0] > hx1 or qbb[1][1] < hy0 or qbb[0][1] > hy1:
+                        continue
+                    cand_others.append(polys[qi])
+                if cand_others:
+                    hp_chk = gdstk.offset([hp], 2e-3, join="miter", precision=1e-4) or [hp]
+                    if gdstk.boolean(hp_chk, cand_others, "and", precision=1e-4):
+                        occupied = True
+                if occupied:
+                    continue
                 off = gdstk.offset([hp], 1e-3, join="miter", precision=1e-4)
                 to_fill.extend(off if off else [hp])
                 n_healed += 1
@@ -1293,6 +1315,30 @@ def _heal_cmp_slots_layer(
     if return_filled:
         return out, n_healed, filled_all
     return out, n_healed
+
+
+def _lookup_via_area_table(
+    vat: Optional[List[Tuple[float, float]]],
+    area_um2: float,
+    rel_tol: float = 0.15,
+) -> Optional[float]:
+    """
+    P0-8 unified via area-table lookup: strictly compares polygon area (um^2)
+    against stackup.py `via_area_table` entries `[(area_um2, r_ohm), ...]`.
+    """
+    if not vat or area_um2 <= 0.0:
+        return None
+    best_r: Optional[float] = None
+    best_rel = float(rel_tol)
+    a_val = float(area_um2)
+    for a_tbl, r_tbl in vat:
+        if a_tbl <= 0.0:
+            continue
+        rel = abs(a_val - float(a_tbl)) / float(a_tbl)
+        if rel <= best_rel:
+            best_rel = rel
+            best_r = float(r_tbl)
+    return best_r
 
 
 
@@ -2390,8 +2436,10 @@ def build_gds_mesh(
 
         did_morph_merge = False
         raw_cx = raw_cy = raw_ar = None
-        if d_merge > 0.0:
-            # Record raw via centers & areas so merged via blocks preserve exact parallel DC resistance!
+        # P0-9: Always record raw via polygon centers & areas whenever >=2 raw vias exist
+        # (even for touching boolean-"or" merges without morphological offset) so exact
+        # parallel via count k_eff is preserved without heuristic density guessing!
+        if len(vplist) >= 2:
             n_rv = len(vplist)
             raw_cx = np.empty(n_rv, dtype=np.float64)
             raw_cy = np.empty(n_rv, dtype=np.float64)
@@ -2404,6 +2452,7 @@ def build_gds_mesh(
                     raw_ar[idx_r] = abs(float(rp.area()))
                 else:
                     raw_cx[idx_r] = raw_cy[idx_r] = raw_ar[idx_r] = 0.0
+        if d_merge > 0.0:
             r_off = 0.52 * d_merge
             v_exp = gdstk.offset(vplist, r_off, join="miter", precision=1e-4)
             v_uni = gdstk.boolean(v_exp, [], "or", precision=1e-4) if v_exp else []
@@ -2457,7 +2506,7 @@ def build_gds_mesh(
 
         # Helper to compute exact equivalent parallel resistance & raw area for a merged via block
         def _merged_via_equiv(ov_poly: gdstk.Polygon, ov_area_um2: float) -> Tuple[float, Optional[float], int]:
-            if not did_morph_merge or raw_cx is None:
+            if raw_cx is None or len(raw_cx) < 2:
                 return ov_area_um2, None, 1
             obb = ov_poly.bounding_box()
             if obb is None:
@@ -2493,14 +2542,10 @@ def build_gds_mesh(
             if via_spec.r_ohm_per_via is not None:
                 r_eq = float(via_spec.r_ohm_per_via) / max(k_eff, 1)
             elif vat:
-                d_arr = np.sqrt(np.maximum(sub_ar, 0.0))
+                # P0-8: Match raw via area (um^2) directly against via_area_table (NOT sqrt(area))
                 g_tot = 0.0
-                for d_i, a_i in zip(d_arr, sub_ar):
-                    r_i = None
-                    for d_tbl, r_tbl in vat:
-                        if abs(float(d_i) - d_tbl) <= 0.10 * d_tbl:
-                            r_i = float(r_tbl)
-                            break
+                for a_i in sub_ar:
+                    r_i = _lookup_via_area_table(vat, float(a_i), rel_tol=0.15)
                     if r_i is None:
                         r_i = dz_v_m / (sig_bulk * max(float(a_i) * 1e-12, 1e-15))
                     g_tot += 1.0 / max(r_i, 1e-15)
@@ -2621,7 +2666,20 @@ def build_gds_mesh(
         thick = cond.thickness_um * 1e-6
         z_top = z_bot + thick
         z_mid = 0.5 * (z_bot + z_top)
-        nt = int(nt_override) if nt_override is not None else (nt_thick if cond.thickness_um >= 0.85 else nt_thin)
+        if nt_override is not None:
+            nt = int(nt_override)
+        elif cond.thickness_um >= 0.85:
+            nt = int(nt_thick)
+        else:
+            # v7.3 first-principles skin-depth gate for thin metals: only enable nt_thin > 1
+            # when t / delta(f_max) > 1.2 (avoids over-splitting electrically thin lower metals
+            # where Z current density is already uniform, e.g. ST_C28_FDSOI_balun12 high tier).
+            nt = int(nt_thin)
+            if nt > 1 and f_max_hz is not None and f_max_hz > 0.0:
+                sig_c = max(float(cond.sigma_S_m), 1e4)
+                delta_um = math.sqrt(1.0 / (math.pi * float(f_max_hz) * (4e-7 * math.pi) * sig_c)) * 1e6
+                if cond.thickness_um <= 1.2 * delta_um:
+                    nt = 1
         eff_zr = _skin_z_ratio(cond, nt, z_ratio)
         t_fracs = _nonuniform_partition(nt, ratio=eff_zr)
         t_edges = z_bot + np.concatenate([[0.0], np.cumsum(t_fracs)]) * thick
@@ -3965,6 +4023,10 @@ def build_gds_mesh(
     # ========================================================================
     # Same-Layer T-Junction / End-Pad Cut Seam Stitching (Tier 2A Pre-Split)
     # ========================================================================
+    n_seam_total = 0
+    n_seam_stitched = 0
+    n_seam_failed = 0
+    seam_failures: List[dict] = []
     if same_layer_cuts:
         # 1. Remove phantom interior vertical sidewall panels lying directly on cut seams
         keep_panels: List[SurfacePanel] = []
@@ -3998,10 +4060,10 @@ def build_gds_mesh(
             L_cut_um = float(np.linalg.norm(d_seg))
             if L_cut_um < 1e-4:
                 continue
+            n_seam_total += 1
             u_cut = d_seg / L_cut_um
             n_cut = np.array([-u_cut[1], u_cut[0]], dtype=np.float64)
 
-            # Slightly buffered parent poly (+0.25 um) tolerates 45-deg mitered corner grazing while blocking >=1.5 um air gaps!
             parent_chk_polys = gdstk.offset([parent_poly_c], 1e-3, join="miter", precision=1e-4) or [parent_poly_c]
             def _cell_reaches_seam_inside(c_xy: np.ndarray, t_p: float) -> bool:
                 tc = max(0.05, min(0.95, t_p))
@@ -4090,6 +4152,20 @@ def build_gds_mesh(
                 if not cand_neg and fb_neg:
                     cand_neg.extend(fb_neg)
             if not cand_pos or not cand_neg:
+                # P0-10: Do not silently drop failed cut-seam stitches! Record & warn explicitly.
+                n_seam_failed += 1
+                seam_failures.append({
+                    "layer": cname_c,
+                    "sa_um": [round(float(sa[0]), 3), round(float(sa[1]), 3)],
+                    "sb_um": [round(float(sb[0]), 3), round(float(sb[1]), 3)],
+                    "reason": "missing_opposing_cells",
+                    "n_pos": len(cand_pos),
+                    "n_neg": len(cand_neg),
+                })
+                warnings.append(
+                    f"SEAM_STITCH_FAILED: layer='{cname_c}' cut {sa.round(3).tolist()}->{sb.round(3).tolist()} "
+                    f"has no opposing cells (n_pos={len(cand_pos)}, n_neg={len(cand_neg)})"
+                )
                 continue
 
             # Keep only the closest boundary row on each side of the cut seam
@@ -4125,7 +4201,39 @@ def build_gds_mesh(
                     seam_pairs.append((best_p[2], cn_c, isl_n))
 
             if not seam_pairs:
+                # P0-10 recovery: retry with tight 0.05 um miter-grazing tolerance before failing
+                parent_chk_fb = gdstk.offset([parent_poly_c], 0.05, join="miter", precision=1e-4) or parent_chk_polys
+                max_fb_dist = max(L_cut_um * 2.5, 10.0)
+                for tp, _, cp_c, isl_p in row_pos:
+                    valid_n = [
+                        x for x in row_neg
+                        if float(np.linalg.norm(x[2].xy_um - cp_c.xy_um)) <= max_fb_dist
+                        and _segment_inside_polys(cp_c.xy_um, x[2].xy_um, parent_chk_fb, 7)
+                    ]
+                    if not valid_n:
+                        continue
+                    best_n = min(valid_n, key=lambda x: abs(x[0] - tp) * L_cut_um + 0.25 * x[1])
+                    key = (id(cp_c), id(best_n[2]))
+                    if key not in pairs_seen:
+                        pairs_seen.add(key)
+                        seam_pairs.append((cp_c, best_n[2], isl_p))
+
+            if not seam_pairs:
+                n_seam_failed += 1
+                seam_failures.append({
+                    "layer": cname_c,
+                    "sa_um": [round(float(sa[0]), 3), round(float(sa[1]), 3)],
+                    "sb_um": [round(float(sb[0]), 3), round(float(sb[1]), 3)],
+                    "reason": "no_valid_interior_pairs",
+                    "n_pos": len(row_pos),
+                    "n_neg": len(row_neg),
+                })
+                warnings.append(
+                    f"SEAM_STITCH_FAILED: layer='{cname_c}' cut {sa.round(3).tolist()}->{sb.round(3).tolist()} "
+                    f"produced 0 valid interior stitch pairs (row_pos={len(row_pos)}, row_neg={len(row_neg)})"
+                )
                 continue
+            n_seam_stitched += 1
             dw_eff = (L_cut_um * 1e-6) / max(len(seam_pairs), 1)
             for c_a, c_b, isl_ref in seam_pairs:
                 dp_m = (c_b.xy_um - c_a.xy_um) * 1e-6
@@ -4196,10 +4304,11 @@ def build_gds_mesh(
         if dz_m < 1e-11:
             dz_m = max(via_spec.thickness_um * 1e-6, 0.05e-6)
 
-        # Exact EMX via resistance (V6 unified rule):
-        # 1) Direct ohms/via (when not uses_count, OR when merge_dist_um is set): each via polygon has exact R = r_ohm_per_via!
-        # 2) Braced piecewise-area via table { area => R_via, ..., default_sigma S/m }: match within 10% else default_sigma!
-        # 3) Bulk volumetric conductivity: R = dz / (sigma * area)
+        # Exact EMX via resistance (v7.3 P0-8 & P0-9 unified rule):
+        # 1) Merged block from k_merged >= 2 raw via polygons: exact preserved parallel R = r_override_ohm!
+        # 2) Direct ohms/via for a single raw polygon: exact R = r_ohm_per_via (NO fabricated density guess!)
+        # 3) Braced piecewise-area via table { area_um2 => R_via, ..., default_sigma S/m }: match AREA directly!
+        # 4) Bulk volumetric conductivity: R = dz / (sigma * area)
         vat = getattr(via_spec, "via_area_table", None)
         is_lumped_via = False
         r_via_tot = None
@@ -4209,21 +4318,21 @@ def build_gds_mesh(
             r_via_tot = float(r_override_ohm)
             is_lumped_via = (k_merged <= 1)
         elif via_spec.r_ohm_per_via is not None:
+            # P0-9: Never fabricate via count from a hardcoded density heuristic!
+            # A single raw via polygon with ohms/via gets exact R = r_ohm_per_via.
+            r_via_tot = float(via_spec.r_ohm_per_via)
+            is_lumped_via = (a_um2 <= 4.0)
             if a_um2 > 4.0:
-                _dens = 12.0 if float(via_spec.r_ohm_per_via) >= 1.0 else (0.5 if float(via_spec.r_ohm_per_via) >= 0.15 else 1.0)
-                _k_est = max(1, int(round(a_um2 * _dens)))
-                r_via_tot = float(via_spec.r_ohm_per_via) / _k_est
-                is_lumped_via = False
-            else:
-                r_via_tot = float(via_spec.r_ohm_per_via)
-                is_lumped_via = True
+                warnings.append(
+                    f"Single large via polygon on '{via_spec.name}' (area={a_um2:.2f} um^2) with ohms/via={r_via_tot:g}; "
+                    f"using exact single-via R={r_via_tot:g} Ohm (no synthetic density scaling)"
+                )
         elif vat:
-            d_eq_um = math.sqrt(max(a_um2, 0.0))
-            for d_tbl, r_tbl in vat:
-                if abs(d_eq_um - d_tbl) <= 0.10 * d_tbl:
-                    r_via_tot = float(r_tbl)
-                    is_lumped_via = True
-                    break
+            # P0-8: Strictly compare via area (um^2) against via_area_table (NOT sqrt(area))!
+            r_tbl_hit = _lookup_via_area_table(vat, a_um2, rel_tol=0.15)
+            if r_tbl_hit is not None:
+                r_via_tot = float(r_tbl_hit)
+                is_lumped_via = (a_um2 <= 4.0)
         if r_via_tot is not None:
             sig_v = dz_m / max(r_via_tot * area_m2, 1e-18)
         else:
@@ -4460,24 +4569,32 @@ def build_gds_mesh(
         if best_e is None:
             return None, 1e9, xy_pt.copy(), 1e9, False, False
         ea, eb = best_e
+        e_vec = eb - ea
+        e_len = float(np.linalg.norm(e_vec))
+        u_e1 = e_vec / max(e_len, 1e-12)
         is_v = abs(ea[0] - eb[0]) < 1e-3
         is_h = abs(ea[1] - eb[1]) < 1e-3
         d_unb = max(0.0, best_d - bias_pos_um)
-        # Prevent snapping trace/bar-centered labels sideways onto one sidewall
+        # P0-11: Prevent snapping trace/bar-centered labels sideways onto one sidewall
+        # (generalized to both narrow >=0.4 um and wide traces, orthogonal and oblique!)
         is_centered = False
-        if best_d >= 1.0 and (is_v or is_h):
+        if best_d >= 0.2:
             v_best = best_p - xy_pt
             nb = float(np.linalg.norm(v_best))
             if nb > 1e-6:
                 u_best = v_best / nb
+                sym_tol = min(0.45, 0.35 * best_d)
                 for d2, ea2, eb2, p2 in edges_info:
-                    if is_v and abs(ea2[0] - eb2[0]) >= 1e-3:
+                    e2_vec = eb2 - ea2
+                    e2_len = float(np.linalg.norm(e2_vec))
+                    if e2_len < 1e-4:
                         continue
-                    if is_h and abs(ea2[1] - eb2[1]) >= 1e-3:
+                    u_e2 = e2_vec / e2_len
+                    if abs(float(np.dot(u_e1, u_e2))) < 0.98:
                         continue
                     v2 = p2 - xy_pt
                     n2 = float(np.linalg.norm(v2))
-                    if n2 > 1e-6 and float(np.dot(u_best, v2 / n2)) < -0.9 and abs(d2 - best_d) <= 0.45:
+                    if n2 > 1e-6 and float(np.dot(u_best, v2 / n2)) < -0.9 and abs(d2 - best_d) <= sym_tol:
                         is_centered = True
                         break
         outer_tol = 1.2 + bias_pos_um
@@ -4490,41 +4607,74 @@ def build_gds_mesh(
             is_outer = (abs(ye - _g_y0) <= outer_tol) or (abs(ye - _g_y1) <= outer_tol)
         return best_e, best_d, best_p, d_unb, is_centered, is_outer
 
-    port_weights: Dict[str, List[Tuple[int, float]]] = {}
-    n_labels_matched = 0
+    # P1-9: Group all resolved labels by port name, deduplicating only near-identical pin text
+    # (< 0.5 um apart on the same layer) so legitimate multi-pad same-name labels are all attached!
+    labels_by_name: Dict[str, List[Tuple[np.ndarray, str]]] = {}
     for txt, xy_um, lname in resolved_labels:
         if needed_labels is not None and txt not in needed_labels:
             continue
-        if txt in port_nodes:
+        prev_list = labels_by_name.setdefault(txt, [])
+        if any(pl == lname and float(np.linalg.norm(xy_um - pxy)) < 0.5 for pxy, pl in prev_list):
             continue
+        prev_list.append((xy_um, lname))
 
-        # Find the island on `lname` closest to `xy_um`
+    def _find_best_island_for_label(xy_um: np.ndarray, lname: str) -> Optional[_IslandData]:
         cand_islands = [isl for isl in islands if isl.layer == lname]
         if not cand_islands:
-            continue
+            return None
         best_isl, best_d = None, 1e9
         for isl in cand_islands:
             if gdstk.inside(xy_um.reshape(1, 2), [isl.poly])[0]:
-                best_isl, best_d = isl, 0.0
-                break
+                return isl
             pts = np.asarray(isl.poly.points, dtype=np.float64)
             for k in range(len(pts)):
                 d, _, _ = _point_to_segment_dist(xy_um, pts[k], pts[(k + 1) % len(pts)])
                 if d < best_d:
                     best_d = d
                     best_isl = isl
-        if best_isl is None:
-            continue
+        return best_isl
 
+    def _edge_shared_by_other_port(cur_txt: str, cur_layer: str, ea: np.ndarray, eb: np.ndarray) -> bool:
+        """True if another distinct port label on the same layer sits within 1.5 um of segment (ea, eb)."""
+        for o_txt, o_locs in labels_by_name.items():
+            if o_txt == cur_txt:
+                continue
+            for o_xy, o_lay in o_locs:
+                if o_lay != cur_layer:
+                    continue
+                od, _, _ = _point_to_segment_dist(o_xy, ea, eb)
+                if od <= 1.5:
+                    return True
+        return False
+
+    def _attach_label_location(
+        cur_txt: str,
+        xy_um: np.ndarray,
+        best_isl: _IslandData,
+        shared_pidx: Optional[int] = None,
+    ) -> Tuple[int, Optional[List[Tuple[int, float]]], float]:
+        """
+        Attach one physical label location to `best_isl`.
+        Returns `(rep_node_id, port_weights_or_None, eff_span_um)`.
+        When `shared_pidx` is provided and the attachment is a compact single-node terminal,
+        local half-cell filaments attach directly to `shared_pidx` (zero orphan nodes, zero
+        spatial bridge filaments, exact multi-pad equipotential KCL for P1-9).
+        """
         cond = best_isl.cond
         z_mid = (cond.z_bot_um + 0.5 * cond.thickness_um) * 1e-6
         t_centers = best_isl.t_centers
         t_edges = best_isl.t_edges
         nt = len(t_centers)
-        nz_nodes = nt if best_isl.use_3d_z else 1
         sigma = best_isl.sigma
 
-        # Case 1: Tier 2A Angled Strip — snap to nearest strip endpoint ONLY when near an end (interior taps fall through to Case 3!)
+        def _get_pidx(pos_xyz: np.ndarray) -> int:
+            if shared_pidx is not None:
+                return int(shared_pidx)
+            pid_new = len(nodes_xyz)
+            nodes_xyz.append(pos_xyz)
+            return pid_new
+
+        # Case 1: Tier 2A Angled Strip — snap to nearest strip endpoint ONLY when near an end
         if best_isl.tier == "angled_strip" and best_isl.strip_ends:
             d0 = float(np.linalg.norm(xy_um - best_isl.strip_ends[0]["xy_um"]))
             d1 = float(np.linalg.norm(xy_um - best_isl.strip_ends[1]["xy_um"]))
@@ -4537,21 +4687,18 @@ def build_gds_mesh(
             end_rec = None
         if end_rec is not None:
             exy = end_rec["xy_um"]
-            pidx = len(nodes_xyz)
-            nodes_xyz.append(np.array([exy[0] * 1e-6, exy[1] * 1e-6, z_mid]))
-            port_nodes[txt] = pidx
-            # Connect pidx to all (lane, kz) nodes at this end via very low-R ideal terminal ties
+            pidx = _get_pidx(np.array([exy[0] * 1e-6, exy[1] * 1e-6, z_mid]))
             nodes_2d = end_rec["nodes_2d"]
             n_ln, n_kz = nodes_2d.shape
             for j in range(n_ln):
                 for kz in range(n_kz):
                     nid = int(nodes_2d[j, kz])
                     p_t = nodes_xyz[nid]
-                    dp = p_t - nodes_xyz[pidx]
+                    dp = p_t - np.array([exy[0] * 1e-6, exy[1] * 1e-6, z_mid])
                     dl = max(float(np.linalg.norm(dp)), 1e-9)
                     u_v = dp / dl if float(np.linalg.norm(dp)) > 1e-12 else ux
                     v_v = np.array([-u_v[1], u_v[0], 0.0]) if abs(u_v[2]) < 0.9 else ux
-                    mid_pt = 0.5 * (nodes_xyz[pidx] + p_t)
+                    mid_pt = 0.5 * (np.array([exy[0] * 1e-6, exy[1] * 1e-6, z_mid]) + p_t)
                     filaments.append(ArbFilament(
                         n0=pidx, n1=nid,
                         p0=mid_pt.copy(), p1=mid_pt.copy(),
@@ -4560,26 +4707,48 @@ def build_gds_mesh(
                         resistance=1e-5, sigma=1e9,
                         is_via=True, is_tb_surf=False, is_side_surf=False,
                     ))
-            n_labels_matched += 1
-            continue
+            return pidx, None, max(_estimate_island_width_um(best_isl.poly), 1.0)
+
+        bias_pos_um = max(0.0, float(getattr(cond, "bias_um", 0.0)))
+        pts_c = _clean_ring(np.asarray(best_isl.poly.points, dtype=np.float64), tol=1e-4)
+        best_edge, best_edist, best_proj, d_unb, is_centered, is_outer = _analyze_nearest_edge(xy_um, pts_c, bias_pos_um)
+        edge_dist_lim = 2.65
+
+        def _is_narrow_sidewall_edge(ea_e: np.ndarray, eb_e: np.ndarray, proj_e: np.ndarray, d_unb_e: float, poly_e) -> bool:
+            """True if a wide edge (>16 um) is a long sidewall of a narrow strip/bus rather than a wide-edge wave port."""
+            ev = eb_e - ea_e
+            el = float(np.linalg.norm(ev))
+            if el <= 16.0:
+                return False
+            if d_unb_e > 1.35:
+                return True
+            ue = ev / el
+            nc = np.array([-ue[1], ue[0]], dtype=np.float64)
+            if bool(gdstk.inside([proj_e + 0.05 * nc], [poly_e])[0]):
+                nin = nc
+            elif bool(gdstk.inside([proj_e - 0.05 * nc], [poly_e])[0]):
+                nin = -nc
+            else:
+                return True
+            req_d = 0.25 * el
+            s_steps = np.linspace(0.05, req_d, 8)
+            tan_off = min(2.5, 0.15 * el)
+            for du in (0.0, -tan_off, tan_off):
+                base = proj_e + du * ue
+                if all(gdstk.inside([base + float(s) * nin for s in s_steps], [poly_e])):
+                    return False
+            return True
 
         # Case 1B: Tier 1B Block-Structured Local-Arm Manhattan — EXACT half-cell boundary-edge filaments!
-        # Wide edges (> 16 um) use exact power-conjugate uniform-current excitation (EMX --uniform-sources)
-        # with un-shorted outer-edge nodes so wide ground rings/pads are never artificially shorted!
-        bias_pos_um = max(0.0, float(getattr(cond, "bias_um", 0.0)))
+        # P0-11: Enforces `not is_centered` so trace-centered labels never snap sideways onto one sidewall.
         if best_isl.tier == "manhattan_blocks" and best_isl.blocks:
-            pts_c = _clean_ring(np.asarray(best_isl.poly.points, dtype=np.float64), tol=1e-4)
-            best_edge, best_edist, best_proj, d_unb, is_centered, is_outer = _analyze_nearest_edge(xy_um, pts_c, bias_pos_um)
-            attached_b = False
-            edge_dist_lim = 2.65
-            if best_edge is not None and d_unb <= edge_dist_lim:
+            if best_edge is not None and d_unb <= edge_dist_lim and not is_centered and not _is_narrow_sidewall_edge(best_edge[0], best_edge[1], best_proj, d_unb, best_isl.poly):
                 ea, eb = best_edge
                 is_vert_edge = abs(ea[0] - eb[0]) < 1e-3
                 edge_recs = []
                 if is_vert_edge:
                     x_e_um = 0.5 * (ea[0] + eb[0])
                     y_lo_e, y_hi_e = min(ea[1], eb[1]), max(ea[1], eb[1])
-                    edge_span = y_hi_e - y_lo_e
                     cand_recs = []
                     for B in best_isl.blocks:
                         if B["y1"] < y_lo_e - 0.05 or B["y0"] > y_hi_e + 0.05:
@@ -4592,10 +4761,9 @@ def build_gds_mesh(
                                 cand_recs.append((B, len(B["xm"]) - 1, iy, "R", x_e_um))
                     if cand_recs:
                         edge_recs = cand_recs
-                else:
+                elif abs(ea[1] - eb[1]) < 1e-3:
                     y_e_um = 0.5 * (ea[1] + eb[1])
                     x_lo_e, x_hi_e = min(ea[0], eb[0]), max(ea[0], eb[0])
-                    edge_span = x_hi_e - x_lo_e
                     cand_recs = []
                     for B in best_isl.blocks:
                         if B["x1"] < x_lo_e - 0.05 or B["x0"] > x_hi_e + 0.05:
@@ -4612,10 +4780,9 @@ def build_gds_mesh(
                 if edge_recs:
                     tot_span_um = sum(float(r[0]["dy"][r[2]] if r[3] in ("L", "R") else r[0]["dx"][r[1]]) for r in edge_recs)
                     use_unif = (tot_span_um > 16.0 and len(edge_recs) > 1)
+                    pidx = -1
                     if not use_unif:
-                        pidx = len(nodes_xyz)
-                        nodes_xyz.append(np.array([best_proj[0] * 1e-6, best_proj[1] * 1e-6, z_mid]))
-                        port_nodes[txt] = pidx
+                        pidx = _get_pidx(np.array([best_proj[0] * 1e-6, best_proj[1] * 1e-6, z_mid]))
                     pw_list = []
                     best_enid = -1
                     best_ed_p = 1e30
@@ -4686,14 +4853,11 @@ def build_gds_mesh(
                                     is_via=False, is_tb_surf=(it == 0 or it == nt - 1), is_side_surf=is_side,
                                 ))
                     if use_unif:
-                        port_nodes[txt] = best_enid
-                        port_weights[txt] = pw_list
-                    attached_b = True
-                    n_labels_matched += 1
-            if attached_b:
-                continue
+                        return best_enid, pw_list, tot_span_um
+                    return pidx, None, tot_span_um
 
         # Case 2: Tier 1 Manhattan Grid — EXACT half-cell boundary-edge filaments!
+        # P0-11: Enforces `not is_centered` so trace-centered labels never snap sideways onto one sidewall.
         if best_isl.tier == "manhattan" and best_isl.active is not None and best_isl.node_grid is not None:
             xs, ys, active, ngrid = best_isl.xs, best_isl.ys, best_isl.active, best_isl.node_grid
             nx, ny = active.shape
@@ -4702,11 +4866,7 @@ def build_gds_mesh(
             dx_arr = xs[1:] - xs[:-1]
             dy_arr = ys[1:] - ys[:-1]
 
-            pts_c = _clean_ring(np.asarray(best_isl.poly.points, dtype=np.float64), tol=1e-4)
-            best_edge, best_edist, best_proj, d_unb, is_centered, is_outer = _analyze_nearest_edge(xy_um, pts_c, bias_pos_um)
-            attached = False
-            edge_dist_lim = 2.65
-            if best_edge is not None and d_unb <= edge_dist_lim:
+            if best_edge is not None and d_unb <= edge_dist_lim and not is_centered and not _is_narrow_sidewall_edge(best_edge[0], best_edge[1], best_proj, d_unb, best_isl.poly):
                 ea, eb = best_edge
                 is_vert_edge = abs(ea[0] - eb[0]) < 1e-3
                 edge_cells = []
@@ -4731,11 +4891,14 @@ def build_gds_mesh(
                         run_span = float(ys[run[-1][1] + 1] - ys[run[0][1]])
                         _t_edge_v = (float(best_proj[1]) - float(ys[run[0][1]])) / max(run_span, 1e-6)
                         _d_end_v = min(float(best_proj[1]) - float(ys[run[0][1]]), float(ys[run[-1][1] + 1]) - float(best_proj[1]))
-                        if run_span > 26.0 and (_t_edge_v < 0.12 or _t_edge_v > 0.88) and not (is_outer and _d_end_v >= 1.5 and best_edist <= 0.8):
+                        _shared_v = (run_span > 16.0) and _edge_shared_by_other_port(cur_txt, best_isl.layer, ea, eb)
+                        _vtx_v = (run_span > 16.0) and (_d_end_v < 0.8)
+                        _corner_v = (run_span > 26.0 and (_t_edge_v < 0.12 or _t_edge_v > 0.88) and (run_span > 50.0 or _d_end_v < 1.2 or best_edist > 1.2) and not (is_outer and _d_end_v >= 1.5 and best_edist <= 0.8))
+                        if _shared_v or _vtx_v or _corner_v:
                             edge_cells = [c for c in run if abs(ym[c[1]] - best_proj[1]) <= 2.5] or [cands[near_k]]
                         else:
                             edge_cells = run
-                else:
+                elif abs(ea[1] - eb[1]) < 1e-3:
                     y_edge = 0.5 * (ea[1] + eb[1])
                     iy_line = int(np.argmin(np.abs(ys - y_edge)))
                     cands = []
@@ -4756,7 +4919,10 @@ def build_gds_mesh(
                         run_span = float(xs[run[-1][0] + 1] - xs[run[0][0]])
                         _t_edge_h = (float(best_proj[0]) - float(xs[run[0][0]])) / max(run_span, 1e-6)
                         _d_end_h = min(float(best_proj[0]) - float(xs[run[0][0]]), float(xs[run[-1][0] + 1]) - float(best_proj[0]))
-                        if run_span > 26.0 and (_t_edge_h < 0.12 or _t_edge_h > 0.88) and not (is_outer and _d_end_h >= 1.5 and best_edist <= 0.8):
+                        _shared_h = (run_span > 16.0) and _edge_shared_by_other_port(cur_txt, best_isl.layer, ea, eb)
+                        _vtx_h = (run_span > 16.0) and (_d_end_h < 0.8)
+                        _corner_h = (run_span > 26.0 and (_t_edge_h < 0.12 or _t_edge_h > 0.88) and (run_span > 50.0 or _d_end_h < 1.2 or best_edist > 1.2) and not (is_outer and _d_end_h >= 1.5 and best_edist <= 0.8))
+                        if _shared_h or _vtx_h or _corner_h:
                             edge_cells = [c for c in run if abs(xm[c[0]] - best_proj[0]) <= 2.5] or [cands[near_k]]
                         else:
                             edge_cells = run
@@ -4772,10 +4938,9 @@ def build_gds_mesh(
                 if valid_edge_cells:
                     tot_span_um = sum(float(dy_arr[c[1]] if c[2] in ("L", "R") else dx_arr[c[0]]) for c in valid_edge_cells)
                     use_unif = (tot_span_um > 16.0 and len(valid_edge_cells) > 1)
+                    pidx = -1
                     if not use_unif:
-                        pidx = len(nodes_xyz)
-                        nodes_xyz.append(np.array([best_proj[0] * 1e-6, best_proj[1] * 1e-6, z_mid]))
-                        port_nodes[txt] = pidx
+                        pidx = _get_pidx(np.array([best_proj[0] * 1e-6, best_proj[1] * 1e-6, z_mid]))
                     pw_list = []
                     best_enid = -1
                     best_ed_p = 1e30
@@ -4847,25 +5012,198 @@ def build_gds_mesh(
                                     is_via=False, is_tb_surf=(it == 0 or it == nt - 1), is_side_surf=is_side,
                                 ))
                     if use_unif:
-                        port_nodes[txt] = best_enid
-                        port_weights[txt] = pw_list
-                    attached = True
-                    n_labels_matched += 1
+                        return best_enid, pw_list, tot_span_um
+                    return pidx, None, tot_span_um
 
-            if attached:
-                continue
+        # Case 2B (v7.3 breakthrough): Tier 2B Cut-Cell & Oblique Boundary-Edge Ports!
+        # Attaches labels near vertical, horizontal, OR 45-deg/oblique edges on cut-cell islands
+        # via exact half-cell boundary filaments and power-conjugate uniform-current excitation
+        # (wide edges > 16 um), eliminating single-node spreading resistance & inductance (+6-15 pH / +0.6 Ohm).
+        if best_isl.tier == "cutcell" and best_isl.cells and best_edge is not None and d_unb <= edge_dist_lim and not is_centered and not _is_narrow_sidewall_edge(best_edge[0], best_edge[1], best_proj, d_unb, best_isl.poly):
+            ea, eb = best_edge
+            e_vec = eb - ea
+            e_len = float(np.linalg.norm(e_vec))
+            if e_len >= 0.25:
+                u_e = e_vec / e_len
+                n_cand = np.array([-u_e[1], u_e[0]], dtype=np.float64)
+                if bool(gdstk.inside([best_proj + 0.05 * n_cand], [best_isl.poly])[0]):
+                    n_in = n_cand
+                elif bool(gdstk.inside([best_proj - 0.05 * n_cand], [best_isl.poly])[0]):
+                    n_in = -n_cand
+                else:
+                    n_in = n_cand if float(np.dot(xy_um - best_proj, n_cand)) >= 0.0 else -n_cand
 
-        # Case 3: General / Centered Interior Tap (Tier 2B cut-cell or interior label)
-        # Uses power-conjugate local centered cell cluster (no sideways wall snapping, no metal shorting!)
+                raw_bcells = []
+                for c in best_isl.cells:
+                    rel = c.xy_um - ea
+                    t_u = float(np.dot(rel, u_e))
+                    s_in = float(np.dot(rel, n_in))
+                    w_t = max(abs(u_e[0]) * c.dx_um + abs(u_e[1]) * c.dy_um, 0.1)
+                    h_n = max(0.5 * (abs(n_in[0]) * c.dx_um + abs(n_in[1]) * c.dy_um), 0.1)
+                    if t_u < -0.25 * w_t or t_u > e_len + 0.25 * w_t:
+                        continue
+                    if s_in < -0.05 or s_in > max(1.85 * h_n, h_n + 1.0):
+                        continue
+                    tc = max(0.0, min(e_len, t_u))
+                    p_e = ea + tc * u_e
+                    if not _segment_inside_polys(0.95 * p_e + 0.05 * c.xy_um, c.xy_um, [best_isl.poly], 5):
+                        continue
+                    raw_bcells.append((tc, max(s_in, 0.0), w_t, p_e, c))
+
+                if raw_bcells:
+                    # Retain strictly the outermost boundary row along the edge (no second-row duplicates)
+                    raw_bcells.sort(key=lambda item: item[0])
+                    min_s = min(item[1] for item in raw_bcells)
+                    dedup_bc: List[Tuple[float, float, float, np.ndarray, _CellNodeRecord]] = []
+                    for item in raw_bcells:
+                        tc, s_in, w_t, p_e, c = item
+                        h_n = max(0.5 * (abs(n_in[0]) * c.dx_um + abs(n_in[1]) * c.dy_um), 0.1)
+                        if s_in > max(1.55 * h_n, min_s + 0.65):
+                            continue
+                        if dedup_bc and abs(tc - dedup_bc[-1][0]) < 0.45 * min(w_t, dedup_bc[-1][2]):
+                            if s_in < dedup_bc[-1][1]:
+                                dedup_bc[-1] = item
+                        else:
+                            dedup_bc.append(item)
+
+                    if dedup_bc:
+                        t_proj_lbl = float(np.dot(best_proj - ea, u_e))
+                        _t_frac = t_proj_lbl / max(e_len, 1e-6)
+                        _d_end = min(t_proj_lbl, e_len - t_proj_lbl)
+                        _shared_b = (e_len > 16.0) and _edge_shared_by_other_port(cur_txt, best_isl.layer, ea, eb)
+                        _vtx_b = (e_len > 16.0) and (_d_end < 0.8)
+                        _corner_b = (e_len > 26.0 and (_t_frac < 0.12 or _t_frac > 0.88) and (e_len > 50.0 or _d_end < 1.2 or best_edist > 1.2) and not (is_outer and _d_end >= 1.5 and best_edist <= 0.8))
+                        if _shared_b or _vtx_b or _corner_b:
+                            loc_bc = [it for it in dedup_bc if abs(it[0] - t_proj_lbl) <= 2.5]
+                            dedup_bc = loc_bc if loc_bc else [min(dedup_bc, key=lambda it: abs(it[0] - t_proj_lbl))]
+
+                        # Partition edge tangent span cleanly via Voronoi midpoints along u_e
+                        n_bc = len(dedup_bc)
+                        t_arr = [it[0] for it in dedup_bc]
+                        dw_list_um = []
+                        for idx_b in range(n_bc):
+                            wt_i = dedup_bc[idx_b][2]
+                            lo_t = max(0.0, t_arr[idx_b] - 0.5 * wt_i) if idx_b == 0 else 0.5 * (t_arr[idx_b - 1] + t_arr[idx_b])
+                            hi_t = min(e_len, t_arr[idx_b] + 0.5 * wt_i) if idx_b == n_bc - 1 else 0.5 * (t_arr[idx_b] + t_arr[idx_b + 1])
+                            dw_i = max(min(hi_t - lo_t, 1.5 * wt_i), 0.35 * wt_i, 0.1)
+                            dw_list_um.append(dw_i)
+
+                        tot_span_um = float(sum(dw_list_um))
+                        use_unif = (tot_span_um > 16.0 and n_bc > 1)
+                        pidx = -1
+                        if not use_unif:
+                            pidx = _get_pidx(np.array([best_proj[0] * 1e-6, best_proj[1] * 1e-6, z_mid]))
+                        pw_list = []
+                        best_enid = -1
+                        best_ed_p = 1e30
+                        for idx_b, (tc, _, _, p_e_um, c_b) in enumerate(dedup_bc):
+                            dw_um = dw_list_um[idx_b]
+                            dw_m = dw_um * 1e-6
+                            p0_2d = p_e_um * 1e-6
+                            p1_2d = c_b.xy_um * 1e-6
+                            dp_2d = p1_2d - p0_2d
+                            seg_l = max(float(np.linalg.norm(dp_2d)), 0.05e-6)
+                            if float(np.linalg.norm(dp_2d)) > 1e-12:
+                                u_2d = dp_2d / float(np.linalg.norm(dp_2d))
+                            else:
+                                u_2d = n_in
+                            u_3d = np.array([u_2d[0], u_2d[1], 0.0], dtype=np.float64)
+                            v_3d = np.array([-u_2d[1], u_2d[0], 0.0], dtype=np.float64)
+                            is_side = (idx_b == 0 or idx_b == n_bc - 1)
+                            if use_unif:
+                                enid = len(nodes_xyz)
+                                nodes_xyz.append(np.array([p0_2d[0], p0_2d[1], z_mid]))
+                                pw_list.append((enid, dw_um / tot_span_um))
+                                d_p = abs(tc - t_proj_lbl)
+                                if d_p < best_ed_p:
+                                    best_ed_p = d_p; best_enid = enid
+                            else:
+                                enid = pidx
+                            nz_c = len(c_b.z_nodes)
+                            for it in range(nt):
+                                kz = min(it if best_isl.use_3d_z else 0, nz_c - 1)
+                                nid = int(c_b.z_nodes[kz])
+                                ct = float(t_centers[it])
+                                dt = float(t_edges[it + 1] - t_edges[it])
+                                filaments.append(ArbFilament(
+                                    n0=enid, n1=nid,
+                                    p0=np.array([p0_2d[0], p0_2d[1], ct]),
+                                    p1=np.array([p1_2d[0], p1_2d[1], ct]),
+                                    u_vec=u_3d, v_vec=v_3d,
+                                    length=seg_l, width=dw_m, thickness=dt,
+                                    resistance=seg_l / (sigma * dw_m * dt), sigma=sigma,
+                                    is_via=False, is_tb_surf=(it == 0 or it == nt - 1), is_side_surf=is_side,
+                                ))
+                        if use_unif:
+                            return best_enid, pw_list, tot_span_um
+                        return pidx, None, tot_span_um
+
+        # Case 3 (P1-10): General / Centered Interior Distributed Tap
+        # - Sub-case 3A (`is_centered`): power-conjugate transverse cross-section across all lanes!
+        # - Sub-case 3B (interior plate tap): compact power-conjugate local pad cluster (no pinhole constriction, no horizontal shorting)!
         c_xys = np.array([c.xy_um for c in best_isl.cells], dtype=np.float64)
         c_dists = np.linalg.norm(c_xys - xy_um[None, :], axis=1)
         i_near = int(np.argmin(c_dists))
         c_near = best_isl.cells[i_near]
-        pidx = len(nodes_xyz)
-        nodes_xyz.append(np.array([c_near.xy_um[0] * 1e-6, c_near.xy_um[1] * 1e-6, z_mid]))
-        port_nodes[txt] = pidx
+
+        cluster_items: List[Tuple[_CellNodeRecord, float]] = []
+        if is_centered and best_edge is not None and len(best_isl.cells) > 1:
+            # Sub-case 3A: Centered on a finite-width trace/bar — tap full transverse cross-section
+            ea_c, eb_c = best_edge
+            ev_c = eb_c - ea_c
+            el_c = max(float(np.linalg.norm(ev_c)), 1e-9)
+            u_along = ev_c / el_c
+            n_trans = np.array([-u_along[1], u_along[0]], dtype=np.float64)
+            step_along = max(abs(u_along[0]) * c_near.dx_um + abs(u_along[1]) * c_near.dy_um, 0.5)
+            half_w_lim = best_edist + 0.5
+            for c_cand in best_isl.cells:
+                rel_c = c_cand.xy_um - c_near.xy_um
+                d_along = abs(float(np.dot(rel_c, u_along)))
+                d_trans = abs(float(np.dot(rel_c, n_trans)))
+                if d_along <= 0.55 * step_along and d_trans <= half_w_lim:
+                    if c_cand is c_near or _segment_inside_polys(c_near.xy_um, c_cand.xy_um, [best_isl.poly], 5):
+                        w_trans = max(abs(n_trans[0]) * c_cand.dx_um + abs(n_trans[1]) * c_cand.dy_um, 0.1)
+                        cluster_items.append((c_cand, w_trans))
+        elif best_edist > edge_dist_lim and max(c_near.dx_um, c_near.dy_um) <= 3.0 and len(best_isl.cells) > 1:
+            # Sub-case 3B: Deep interior tap ONLY on a genuinely small pinhole cell (<= 3 um in both axes)
+            # — compact <= 2.5 um pad cluster prevents pinhole constriction without over-grabbing wide pad cells
+            # or breaking multi-pin GSG equipotential ground merging.
+            r_tap = min(2.5, max(1.15 * max(c_near.dx_um, c_near.dy_um), min(2.0, 0.75 * best_edist)))
+            cand_idx = np.where(c_dists <= r_tap)[0]
+            cand_idx = cand_idx[np.argsort(c_dists[cand_idx])][:9]
+            for ci in cand_idx:
+                c_cand = best_isl.cells[int(ci)]
+                if c_cand is c_near or _segment_inside_polys(c_near.xy_um, c_cand.xy_um, [best_isl.poly], 5):
+                    cluster_items.append((c_cand, max(c_cand.dx_um * c_cand.dy_um, 0.05)))
+
+        if len(cluster_items) > 1:
+            tot_w = sum(w for _, w in cluster_items)
+            pw_list: List[Tuple[int, float]] = []
+            rep_enid = -1
+            for c_item, w_item in cluster_items:
+                enid = len(nodes_xyz)
+                nodes_xyz.append(np.array([c_item.xy_um[0] * 1e-6, c_item.xy_um[1] * 1e-6, z_mid]))
+                for nid in c_item.z_nodes:
+                    mid_pt = 0.5 * (nodes_xyz[enid] + nodes_xyz[nid])
+                    filaments.append(ArbFilament(
+                        n0=enid, n1=nid,
+                        p0=mid_pt.copy(), p1=mid_pt.copy(),
+                        u_vec=uz, v_vec=ux,
+                        length=1e-9, width=1e-6, thickness=1e-6,
+                        resistance=1e-5, sigma=1e9,
+                        is_via=True, is_tb_surf=False, is_side_surf=False,
+                    ))
+                pw_list.append((enid, float(w_item) / max(tot_w, 1e-12)))
+                if c_item is c_near:
+                    rep_enid = enid
+            if rep_enid < 0:
+                rep_enid = pw_list[0][0]
+            eff_span = max(math.sqrt(tot_w) if not is_centered else tot_w, 1.0)
+            return rep_enid, pw_list, eff_span
+
+        pidx = _get_pidx(np.array([c_near.xy_um[0] * 1e-6, c_near.xy_um[1] * 1e-6, z_mid]))
         for nid in c_near.z_nodes:
-            mid_pt = 0.5 * (nodes_xyz[pidx] + nodes_xyz[nid])
+            mid_pt = 0.5 * (np.array([c_near.xy_um[0] * 1e-6, c_near.xy_um[1] * 1e-6, z_mid]) + nodes_xyz[nid])
             filaments.append(ArbFilament(
                 n0=pidx, n1=nid,
                 p0=mid_pt.copy(), p1=mid_pt.copy(),
@@ -4874,7 +5212,57 @@ def build_gds_mesh(
                 resistance=1e-5, sigma=1e9,
                 is_via=True, is_tb_surf=False, is_side_surf=False,
             ))
-        n_labels_matched += 1
+        return pidx, None, max(c_near.dx_um, c_near.dy_um, 1.0)
+
+    port_weights: Dict[str, List[Tuple[int, float]]] = {}
+    n_labels_matched = 0
+    for txt, locs in labels_by_name.items():
+        valid_locs = []
+        for xy_um, lname in locs:
+            isl_m = _find_best_island_for_label(xy_um, lname)
+            if isl_m is not None:
+                valid_locs.append((xy_um, isl_m))
+        if not valid_locs:
+            continue
+
+        if len(valid_locs) == 1:
+            rep_nid, pw_list, _ = _attach_label_location(txt, valid_locs[0][0], valid_locs[0][1])
+            port_nodes[txt] = rep_nid
+            if pw_list is not None:
+                port_weights[txt] = pw_list
+            n_labels_matched += 1
+        else:
+            # P1-9: Attach ALL distinct pads sharing port name `txt`!
+            # First location establishes whether this port is distributed or compact;
+            # if all pads are compact single-node terminals, share one equipotential pidx
+            # (exact KCL without spatial bridge filaments). If any pad is distributed,
+            # merge all pads via span-proportional power-conjugate port_weights.
+            atts: List[Tuple[int, Optional[List[Tuple[int, float]]], float]] = []
+            # Attach first pad to inspect
+            r0, pw0, sp0 = _attach_label_location(txt, valid_locs[0][0], valid_locs[0][1], shared_pidx=None)
+            atts.append((r0, pw0, sp0))
+            use_shared = (pw0 is None)
+            for xy_m, isl_m in valid_locs[1:]:
+                rm, pwm, spm = _attach_label_location(
+                    txt, xy_m, isl_m, shared_pidx=(r0 if use_shared else None)
+                )
+                atts.append((rm, pwm, spm))
+                if pwm is not None:
+                    use_shared = False
+            port_nodes[txt] = r0
+            if any(pw is not None for _, pw, _ in atts):
+                tot_sp = sum(max(sp, 1e-6) for _, _, sp in atts)
+                merged_pw: Dict[int, float] = {}
+                for r_i, pw_i, sp_i in atts:
+                    pad_frac = max(sp_i, 1e-6) / max(tot_sp, 1e-12)
+                    if pw_i is not None:
+                        wsum_i = sum(w for _, w in pw_i)
+                        for nid_k, w_k in pw_i:
+                            merged_pw[nid_k] = merged_pw.get(nid_k, 0.0) + pad_frac * (w_k / max(wsum_i, 1e-12))
+                    else:
+                        merged_pw[r_i] = merged_pw.get(r_i, 0.0) + pad_frac
+                port_weights[txt] = list(merged_pw.items())
+            n_labels_matched += len(valid_locs)
 
     # Optional lossless long-panel subdivision (splits horizontal & sidewall panels > max_panel_um
     # into sub-panels bound to the exact same potential nodes — zero extra filaments or nodes!)
@@ -4915,6 +5303,20 @@ def build_gds_mesh(
         "healed_slots_by_layer": healed_slots_by_layer,
     }
 
+    # P0-10: Run mandatory mesh topological & port-connectivity integrity check at build completion!
+    mesh_validation = validate_peec_mesh(mesh_out)
+    missing_emx_ports = sorted(lbl for lbl in (needed_labels or set()) if lbl not in port_nodes)
+    mesh_validation["missing_emx_ports"] = missing_emx_ports
+    if not mesh_validation["valid"] or missing_emx_ports:
+        warnings.append(
+            f"MESH_VALIDATION_ISSUE: valid={mesh_validation['valid']} "
+            f"disconnected_ports={mesh_validation['disconnected_ports']} "
+            f"open_ports={mesh_validation['open_ports']} "
+            f"missing_emx_ports={missing_emx_ports} "
+            f"isolated_nodes={mesh_validation['isolated_nodes']} "
+            f"oob={mesh_validation['oob']} bad_r={mesh_validation['bad_r_fils']}"
+        )
+
     topo_audit = audit_mesh_topology(
         mesh_out, merged_cond_polys, parsed_proc,
         emx_ports=emx_ports, tol_um=1e-3, max_detour_ratio=2.5,
@@ -4951,6 +5353,13 @@ def build_gds_mesh(
         "total_area_gds_um2": round(total_area_gds_um2, 3),
         "total_area_mesh_um2": round(total_area_mesh_um2, 3),
         "area_rel_err": round(area_rel_err, 5),
+        "seam_stitch_stats": {
+            "n_total": n_seam_total,
+            "n_stitched": n_seam_stitched,
+            "n_failed": n_seam_failed,
+            "failures": seam_failures,
+        },
+        "mesh_validation": mesh_validation,
         "topology_audit": topo_audit,
         "warnings": warnings,
     }
@@ -4958,11 +5367,12 @@ def build_gds_mesh(
 
 
 def validate_peec_mesh(mesh: dict) -> dict:
-    """Topology & numerical integrity check on a PEEC mesh dict."""
+    """Topology & numerical integrity check on a PEEC mesh dict (P0-10)."""
     nn = int(mesh["n_nodes"])
     fils = mesh["filaments"]
     pans = mesh["panels"]
     pnodes = mesh["port_nodes"]
+    pweights = mesh.get("port_weights", {}) or {}
 
     deg = np.zeros(nn, dtype=np.int32)
     zero_len = 0
@@ -4986,7 +5396,19 @@ def validate_peec_mesh(mesh: dict) -> dict:
         if not (math.isfinite(p.area) and p.area > 1e-18 and p.len_u > 0.0 and p.len_v > 0.0):
             bad_pan += 1
 
-    disconnected_ports = [k for k, v in pnodes.items() if not (0 <= v < nn and deg[v] >= 1)]
+    disconnected_ports = []
+    open_ports = []
+    for k, v in pnodes.items():
+        wlist = pweights.get(k)
+        if wlist:
+            wsum = sum(float(w) for _, w in wlist)
+            bad_w = any(not (0 <= int(nid) < nn and deg[int(nid)] >= 1) for nid, _ in wlist)
+            if bad_w or not (math.isfinite(wsum) and abs(wsum) > 1e-12):
+                disconnected_ports.append(k)
+                open_ports.append(k)
+        elif not (0 <= v < nn and deg[v] >= 1):
+            disconnected_ports.append(k)
+            open_ports.append(k)
     isolated_nodes = int(np.sum(deg == 0))
 
     # Count connected components via union-find
@@ -5017,6 +5439,7 @@ def validate_peec_mesh(mesh: dict) -> dict:
         "bad_panels": bad_pan,
         "isolated_nodes": isolated_nodes,
         "disconnected_ports": disconnected_ports,
+        "open_ports": open_ports,
     }
 
 # ============================================================================
@@ -5401,10 +5824,7 @@ def build_mom_archetype_mesh(
             if r_opv is not None and not vinfo.get("uses_count", False):
                 r_v = float(r_opv)
             elif vat:
-                for a_t, r_t in vat:
-                    if abs(v_area_um2 - a_t) <= 0.15 * a_t:
-                        r_v = float(r_t)
-                        break
+                r_v = _lookup_via_area_table(vat, v_area_um2, rel_tol=0.15)
             if r_v is None:
                 r_v = v_h / (v_sig * v_area)
 
@@ -5618,6 +6038,8 @@ def build_rf_mom_unit_mesh(
 
     # rect_idx -> list of (x_m, y_m, nid)
     rect_nodes: Dict[int, List[Tuple[float, float, int]]] = {}
+    # P0-15: rect_idx -> (w_eff_m, thick_m, sigma_S_m) for physically accurate same-layer junctions
+    rect_geom: Dict[int, Tuple[float, float, float]] = {}
     # (layer_name, net_id) -> list of (x_m, y_m, nid)
     layer_net_nodes: Dict[Tuple[str, int], List[Tuple[float, float, int]]] = defaultdict(list)
     layer_net_bus_nodes: Dict[Tuple[str, int], List[Tuple[float, float, int]]] = defaultdict(list)
@@ -5706,6 +6128,7 @@ def build_rf_mom_unit_mesh(
                 rpts = [(sv * 1e-6, c_minor_m, nid) for sv, nid in zip(clean_sp, nids)]
 
             rect_nodes[i] = rpts
+            rect_geom[i] = (w_eff, thick, sig)
             layer_net_nodes[(mname, net_id)].extend(rpts)
             if w_um > 0.35 or len(touch_adj.get(i, ())) >= 3:
                 layer_net_bus_nodes[(mname, net_id)].extend(rpts)
@@ -5773,13 +6196,25 @@ def build_rf_mom_unit_mesh(
                 dl_j = float(np.linalg.norm(dvec))
                 u_j = (dvec / dl_j) if dl_j > 1e-10 else np.array([1.0, 0.0, 0.0])
                 v_j = np.array([-u_j[1], u_j[0], 0.0])
+                # P0-15: Use true physical layer thickness, overlap contact width, and conductivity
+                # instead of a synthetic 0.15x0.20 um via filament that injects ~0.3-1.1 Ohm fake ESR!
+                ri_r, rj_r = raw_mrects[i], raw_mrects[j]
+                wi_m, ti_m, sig_i = rect_geom[i]
+                wj_m, tj_m, sig_j = rect_geom[j]
+                ov_x = max(0.0, min(ri_r.x1, rj_r.x1) - max(ri_r.x0, rj_r.x0)) * gs * 1e-6
+                ov_y = max(0.0, min(ri_r.y1, rj_r.y1) - max(ri_r.y0, rj_r.y0)) * gs * 1e-6
+                w_contact = max(ov_x, ov_y)
+                w_j = max(min(max(w_contact, min(wi_m, wj_m)), max(wi_m, wj_m)), 0.05e-6)
+                t_j = max(0.5 * (ti_m + tj_m), 0.05e-6)
+                sig_j_eff = max(0.5 * (sig_i + sig_j), 1e5)
+                r_j = max(dl_j / (sig_j_eff * w_j * t_j), 1e-5)
                 filaments.append(ArbFilament(
                     n0=best_pair[0], n1=best_pair[1],
                     p0=p0_v.copy(), p1=p1_v.copy(),
                     u_vec=u_j, v_vec=v_j,
-                    length=max(dl_j, 1e-9), width=0.15e-6, thickness=0.20e-6,
-                    resistance=max(dl_j / (3.0e7 * 0.15e-6 * 0.20e-6), 1e-4),
-                    sigma=3.0e7, is_via=True, is_tb_surf=False, is_side_surf=False,
+                    length=max(dl_j, 1e-9), width=w_j, thickness=t_j,
+                    resistance=r_j, sigma=sig_j_eff,
+                    is_via=False, is_tb_surf=True, is_side_surf=False,
                 ))
 
     # 5. Connect distributed inter-layer via bars (strictly same-net nodes!)
@@ -6607,7 +7042,7 @@ def build_global_background_mesh(
     z_top_v8 = layers_info["metal9"]["z_bot_um"] * 1e-6
     v8_len = max(abs(z_top_v8 - z_bot_v8), 0.1e-6)
 
-    # Cluster nearby via8 rects (e.g. tiled arrays on standard multi-metal CMOS BEOL) sharing same (metal8, metal9) landing pad
+    # Cluster nearby via8 rects (e.g. tiled arrays on commercial foundry_65GP) sharing same (metal8, metal9) landing pad
     via_clusters: List[List[RectPoly]] = []
     used_v = [False] * len(via_rects)
     for i, vr in enumerate(via_rects):

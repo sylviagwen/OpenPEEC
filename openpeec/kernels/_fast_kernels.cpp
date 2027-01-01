@@ -66,7 +66,70 @@ static inline double hl_mutual_scalar(
 }
 
 static inline double g_thin(double u, double d) {
-    return u * std::asinh(u / d) - std::sqrt(u * u + d * d);
+    return u * std::asinh(u / d) - std::hypot(u, d);
+}
+
+static inline double g_thin_collinear_safe(double u, double d) {
+    double au = std::fabs(u);
+    double r = std::hypot(au, d);
+    if (au == 0.0) return -d;
+    return au * std::log(au + r) - r;
+}
+
+// P0-1: Cancellation-free parallel mutual inductance (exact Hoer-Love near field
+// strictly for d_3d < 4*xsec, strictly-positive 4x4 Gauss-Legendre far field for
+// d_3d >= 1.5*max(li,lj), and collinear-safe analytic Neumann for intermediate gaps).
+static inline double eval_parallel_mutual_L(
+    double li, double wi, double ti,
+    double lj, double wj, double tj,
+    double t1j, double t2j, double saj, double sbj
+) {
+    double d_trans = std::hypot(t1j, t2j);
+    double s_gap = std::max(0.0, std::max(-sbj, saj - li));
+    double d_3d = std::hypot(d_trans, s_gap);
+    double xsec = std::max(wi + wj, ti + tj);
+
+    if (d_3d < 4.0 * xsec) {
+        return hl_mutual_scalar(
+            -0.5*wi, 0.5*wi, -0.5*ti, 0.5*ti, 0.0, li,
+            t1j - 0.5*wj, t1j + 0.5*wj, t2j - 0.5*tj, t2j + 0.5*tj, saj, sbj
+        );
+    }
+    double lmax = std::max(li, lj);
+    if (d_3d >= 1.5 * lmax) {
+        static constexpr double gl_x[4] = {
+            0.06943184420297371, 0.33000947820757187,
+            0.6699905217924281,  0.9305681557970262
+        };
+        static constexpr double gl_w[4] = {
+            0.17392742256872693, 0.3260725774312731,
+            0.3260725774312731,  0.17392742256872693
+        };
+        double d2 = d_trans * d_trans;
+        double acc = 0.0;
+        for (int a = 0; a < 4; ++a) {
+            double sa = gl_x[a] * li;
+            double wa = gl_w[a];
+            for (int b = 0; b < 4; ++b) {
+                double sb = saj + gl_x[b] * lj;
+                double ds = sa - sb;
+                acc += (wa * gl_w[b]) / std::sqrt(ds * ds + d2);
+            }
+        }
+        return INV_4PI_MU0 * li * lj * acc;
+    }
+    if (s_gap > 0.0) {
+        double I_far = g_thin_collinear_safe(li - saj, d_trans)
+                     - g_thin_collinear_safe(0.0 - saj, d_trans)
+                     - g_thin_collinear_safe(li - sbj, d_trans)
+                     + g_thin_collinear_safe(0.0 - sbj, d_trans);
+        return INV_4PI_MU0 * I_far;
+    }
+    double I_far = g_thin(li - saj, d_trans)
+                 - g_thin(0.0 - saj, d_trans)
+                 - g_thin(li - sbj, d_trans)
+                 + g_thin(0.0 - sbj, d_trans);
+    return INV_4PI_MU0 * I_far;
 }
 
 
@@ -155,8 +218,6 @@ extern "C" void assemble_arbitrary_L_cpp(
             // and use EXACT Hoer & Love (1965) for close pairs and exact parallel Neumann for far pairs!
             if (std::fabs(dot_u) > 0.999999 && std::fabs(uiz) < 0.01 && std::fabs(ujz) < 0.01) {
                 double sgn = (dot_u > 0.0) ? 1.0 : -1.0;
-                // Local coordinates of bar i: s in [0, li], t1 in [-wi/2, wi/2], t2 in [ciz - ti/2, ciz + ti/2]
-                // Project bar j endpoints onto u_i and v_i relative to p0_i
                 double d0x = p0jx - p0ix, d0y = p0jy - p0iy;
                 double d1x = p1jx - p0ix, d1y = p1jy - p0iy;
                 double s0j = d0x*uix + d0y*uiy;
@@ -164,40 +225,15 @@ extern "C" void assemble_arbitrary_L_cpp(
                 double saj = std::min(s0j, s1j), sbj = std::max(s0j, s1j);
                 double t1j = 0.5*((d0x + d1x)*vix + (d0y + d1y)*viy);
                 double t2j = cjz - ciz;
-                double d_trans = std::hypot(t1j, t2j);
-                double s_gap = std::max(0.0, std::max(-sbj, saj - li));
-                double d_3d = std::hypot(d_trans, s_gap);
-                double xsec = std::max(wi + wj, ti + tj);
-
-                if (d_trans < 4.0 * xsec || d_3d < 4.0 * xsec) {
-                    val = sgn * hl_mutual_scalar(
-                        -0.5*wi, 0.5*wi, -0.5*ti, 0.5*ti, 0.0, li,
-                        t1j - 0.5*wj, t1j + 0.5*wj, t2j - 0.5*tj, t2j + 0.5*tj, saj, sbj
-                    );
-                } else {
-                    double I_far = g_thin(li - saj, d_trans)
-                                 - g_thin(0.0 - saj, d_trans)
-                                 - g_thin(li - sbj, d_trans)
-                                 + g_thin(0.0 - sbj, d_trans);
-                    val = INV_4PI_MU0 * sgn * I_far;
-                }
+                val = sgn * eval_parallel_mutual_L(li, wi, ti, lj, wj, tj, t1j, t2j, saj, sbj);
             } else if (std::fabs(dot_u) > 0.999999 && std::fabs(uiz) > 0.99) {
-                // Parallel vertical vias
+                // Parallel vertical vias (shift axis origin to sai so bar i is [0, li])
                 double sgn = (dot_u > 0.0) ? 1.0 : -1.0;
                 double dx = cjx - cix, dy = cjy - ciy;
-                double d_trans = std::hypot(dx, dy);
-                double sai = std::min(p0iz, p1iz), sbi = std::max(p0iz, p1iz);
-                double saj = std::min(p0jz, p1jz), sbj = std::max(p0jz, p1jz);
-                if (d_trans < 4.0 * std::max(wi + wj, ti + tj)) {
-                    val = sgn * hl_mutual_scalar(
-                        -0.5*wi, 0.5*wi, -0.5*ti, 0.5*ti, sai, sbi,
-                        dx - 0.5*wj, dx + 0.5*wj, dy - 0.5*tj, dy + 0.5*tj, saj, sbj
-                    );
-                } else {
-                    double I_far = g_thin(sbi - saj, d_trans) - g_thin(sai - saj, d_trans)
-                                 - g_thin(sbi - sbj, d_trans) + g_thin(sai - sbj, d_trans);
-                    val = INV_4PI_MU0 * sgn * I_far;
-                }
+                double sai = std::min(p0iz, p1iz);
+                double saj = std::min(p0jz, p1jz) - sai;
+                double sbj = std::max(p0jz, p1jz) - sai;
+                val = sgn * eval_parallel_mutual_L(li, wi, ti, lj, wj, tj, dx, dy, saj, sbj);
             } else {
                 // Case 2: Oblique (e.g. 45-degree) filaments: 4x4 Gauss-Legendre Neumann integral
                 // with cross-section GMD floor for touching miter joints

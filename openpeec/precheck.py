@@ -1,12 +1,12 @@
 """
-OpenPEEC v7.2.0 Pre-Simulation Layout Health Check (`precheck`).
+OpenPEEC v0.7.3 Pre-Simulation Layout Health Check (`precheck`).
 
 Performs a fast (< 2-3 s even on 44 MB / 13.7M-polygon tape-out GDSII) non-destructive audit:
   1. Dummy Fill (`FMET/FODPO/fill_m*`, dummy datatypes) & Seal Ring / CDU detection + one-click filtering.
   2. Unstripped Active Devices (`OD/PO/CO` transistors, `NMOS/PMOS/nch/pch`) & Suspected High-R Poly
      Resistors (`RPO/RH/PO`, `res_*`, `rppoly*`) detection with exact cell/bbox locations.
   3. 3D Port & Pin Connectivity Audit against `.proc` metal/via stack, actively catching
-     floating/open ports (e.g. top pad metal missing connecting vias, recommending sink to lower metal).
+     floating/open ports (e.g. RF GSG pads on `AP` missing `RV(85,0)` vias, recommending sink to `M9`).
 
 Python API:
   rep = openpeec.precheck(gds_path, proc_path, ports=...)
@@ -143,7 +143,7 @@ class PrecheckReport:
 
     def summary_text(self) -> str:
         lines = [
-            f"=== OpenPEEC v7.2.0 Layout Precheck Report [{self.status}] ({self.elapsed_s:.3f} s) ===",
+            f"=== OpenPEEC v0.7.3 Layout Precheck Report [{self.status}] ({self.elapsed_s:.3f} s) ===",
             f"  GDS      : {self.gds_path} (top={self.top_cell}, cells={self.n_cells}, depth={self.max_depth}, polys={self.n_polygons_expanded:,})",
             f"  Process  : {self.proc_path}",
             f"  [1] Dummy Fill   : {self.dummy_fill['n_polygons']:,} polys across {self.dummy_fill['n_unique_cells']} cells ({self.dummy_fill['n_instances']:,} refs) | dummy_datatypes={self.dummy_fill['dummy_datatypes'][:6]}",
@@ -527,7 +527,7 @@ def precheck(
                 rf_mom_cells[rn] += tot_m
                 continue
 
-            # Detect compact active device cells (e.g. NMOS_*, PMOS_*, nfet_*) or resistor cells (res_15k, res_20)
+            # Detect compact active device cells (e.g. NMOS_M1_M7_48UM_LNA*) or resistor cells (res_15k, res_20)
             rc_bb = rc.bounding_box()
             is_compact = (
                 rc_bb is not None
@@ -1073,7 +1073,7 @@ def precheck(
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
         prog="openpeec-precheck",
-        description="OpenPEEC v6.30 Tape-Out Pre-Simulation Layout Health Check",
+        description="OpenPEEC v0.7.3 Pre-Simulation Layout Health Check",
     )
     ap.add_argument("gds", help="Input GDSII file path")
     ap.add_argument("topcell", help="Top cell name (or 'AUTO')")

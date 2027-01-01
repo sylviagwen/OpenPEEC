@@ -1,15 +1,21 @@
-# OpenPEEC v7.1 — Open-Source IHP SG13G2 Demo Suite
+# OpenPEEC v0.7.3 — Open-Source IHP SG13G2 Demo Suite
 
 100% open-source, zero-NDA, one-click reproducible electromagnetic verification suite built on the **IHP SG13G2 130 nm SiGe BiCMOS Open-PDK** (Apache-2.0 stackup) and published open-source silicon / 3D FEM benchmarks.
 
-> Every accuracy, wall-clock runtime, and peak memory metric reported in `results/benchmark_summary.json` and rendered in the 300 DPI showcase figures is measured on the **exact same GDSII layout, exact same `.proc` stackup, and exact same frequency grid** comparing **OpenPEEC v7.1** against **Cadence EMX (8-core CPU)**, **AWS Palace 3D FEM**, and **real fabricated silicon wafer VNA measurements**.
+> Every accuracy, wall-clock runtime, and peak memory metric reported in `results/benchmark_summary.json` and rendered in the 300 DPI showcase figures is measured on the **exact same GDSII layout, exact same `.proc` stackup, and exact same frequency grid** comparing **OpenPEEC** against **Cadence EMX (8-core CPU)**, **AWS Palace 3D FEM**, and **real fabricated silicon wafer VNA measurements**.
 
 ---
 
-## Visual Showcase
+## Visual Showcase (300 DPI, English & Chinese)
 
-- **16:9 Hero Poster** (Zhihu / WeChat / X / Keynote): [`results/openpeec_ihp_social_hero.png`](results/openpeec_ihp_social_hero.png)
-- **3:4 Mobile Portrait Poster** (Xiaohongshu / WeChat Moments): [`results/openpeec_ihp_social_xhs_portrait.png`](results/openpeec_ihp_social_xhs_portrait.png)
+**English Edition**:
+- **16:9 Hero Poster** (GitHub / X / LinkedIn / Keynote): [`results/openpeec_ihp_social_hero_en.png`](results/openpeec_ihp_social_hero_en.png)
+- **3:4 Portrait Card** (Mobile / Social Feed): [`results/openpeec_ihp_social_portrait_en.png`](results/openpeec_ihp_social_portrait_en.png)
+- **16:9 Sub-THz & 40 nm MIM Card**: [`results/openpeec_ihp_social_mmwave_card_en.png`](results/openpeec_ihp_social_mmwave_card_en.png)
+
+**Chinese Edition (中文版)**:
+- **16:9 Hero Poster**: [`results/openpeec_ihp_social_hero.png`](results/openpeec_ihp_social_hero.png)
+- **3:4 Portrait Card**: [`results/openpeec_ihp_social_xhs_portrait.png`](results/openpeec_ihp_social_xhs_portrait.png)
 - **16:9 Sub-THz & 70/70 Validation Card**: [`results/openpeec_ihp_social_mmwave_card.png`](results/openpeec_ihp_social_mmwave_card.png)
 
 ---
@@ -48,8 +54,8 @@ python3 demos/demo_03_mim_balun_40nm/run.py
 # Demo 04: 64-bypass (3,840-finger) chip-scale RF frontend
 python3 demos/demo_04_high_bypass_chip_scale/run.py
 
-# Re-render all three 300 DPI showcase posters from benchmark_summary.json
-python3 demos/plot_social_showcase.py
+# Re-render all 6 bilingual (EN + ZH) 300 DPI showcase posters from benchmark_summary.json
+python3 demos/plot_social_showcase.py --lang both
 ```
 
 To regenerate the Demo 04 open-source GDSII layout from scratch:

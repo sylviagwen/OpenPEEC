@@ -1,5 +1,5 @@
 """
-Unified EMX-Friendly Command-Line Interface for OpenPEEC v7.2.0.
+Unified EMX-Friendly Command-Line Interface for OpenPEEC v0.7.3.
 
 Subcommands:
   openpeec doctor              Environment, kernel ABI, GPU/CPU, and 1-second physics self-test
@@ -26,7 +26,7 @@ import time
 import traceback
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-__VERSION__ = "7.2.0"
+__VERSION__ = "0.7.3"
 
 
 class OpenPEECUserError(Exception):
@@ -990,9 +990,9 @@ def cmd_run(args: argparse.Namespace) -> int:
     except RuntimeError as exc:
         raise OpenPEECUserError(str(exc), exit_code=2)
 
-    # Post-mesh topology summary & Post-solve QA card
+    # Post-mesh topology summary & Post-solve QA card (P0-13 honest pre-symmetrization & unclamped QC)
     topo = res.get("gds_stats", {}).get("topology_audit", {})
-    qa = audit_sparams(freqs_hz, res["S"], emx_snp_path=args.emx_ref)
+    qa = audit_sparams(freqs_hz, res["S"], emx_snp_path=args.emx_ref, solver_res=res)
     n_p = int(res["S"].shape[1])
     port_names = res.get("port_names") or [f"P{i+1}" for i in range(n_p)]
     peak_ram = float(res.get("peak_ram_gb") or (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024.0 * 1024.0)))
@@ -1009,6 +1009,22 @@ def cmd_run(args: argparse.Namespace) -> int:
             flush=True,
         )
 
+    has_explicit_ref = bool(emx_ports) and all(":" in str(p) for p in emx_ports)
+    sv_raw_max = float(qa.get("sv_raw_max", qa["sv_max"]))
+    rec_raw_max = float(qa.get("rec_raw_max", qa["rec_max"]))
+    rec_raw_abs = float(qa.get("rec_raw_abs", 0.0))
+    n_clamped = int(qa.get("n_clamped", 0))
+    afs_conv = bool(qa.get("afs_converged", True))
+    qa_failures: List[str] = []
+    if not qa.get("all_finite", True):
+        qa_failures.append("NON-FINITE S-parameters (NaN/Inf detected)")
+    if afs_info and not afs_conv:
+        qa_failures.append(f"AFS did NOT converge (est_max_srms={afs_info.get('est_max_srms')})")
+    if has_explicit_ref and (not math.isfinite(sv_raw_max) or sv_raw_max > 1.005):
+        qa_failures.append(f"Exact-sample passivity violation on explicit-ref ports: sv_raw_max={sv_raw_max:.6f} > 1.005")
+    if (not math.isfinite(rec_raw_max)) or rec_raw_max > 1e-2:
+        qa_failures.append(f"Raw reciprocity violation before symmetrization: rec_raw_max={rec_raw_max:.3e} > 1e-2")
+
     print("", flush=True)
     print(f"================ OpenPEEC {__version__} 质检汇总卡 / QA Summary ================", flush=True)
     print(f"  输出文件    : {res.get('out_snp', os.path.abspath(args.out))}", flush=True)
@@ -1016,7 +1032,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     freq_line = f"{len(freqs_hz)} pts ({freqs_hz[0]/1e9:g}–{freqs_hz[-1]/1e9:g} GHz)"
     if afs_info:
         n_samp = len(afs_info.get("sampled_freqs_ghz", []))
-        freq_line += f" [AFS: {n_samp} exact solves]"
+        freq_line += f" [AFS: {n_samp} exact solves, converged={afs_conv}, n_clamped={n_clamped}]"
     print(f"  频点网格    : {freq_line} | Z0 = {args.z0:g} Ohm", flush=True)
     print(f"  求解引擎    : {res.get('route_selected', '?')} ({res.get('sub_route', '?')}) | accuracy={res.get('accuracy', 'standard')} | device={res.get('device_used', 'cpu')}", flush=True)
     if topo:
@@ -1025,15 +1041,26 @@ def cmd_run(args: argparse.Namespace) -> int:
             f"broken_bridges={len(topo.get('gnd_detour_warnings', []))} | open_ports={topo.get('n_open_ports', 0)}",
             flush=True,
         )
-    sv_tag = "PASS" if qa["sv_max"] <= 1.001 else "CHECK"
+    sv_tag = "PASS" if (math.isfinite(sv_raw_max) and sv_raw_max <= 1.005) else "CHECK"
     res_str = f" | max_res={float(gmres_res):.2e}" if gmres_res is not None else ""
-    print(f"  物理质检    : sv_max={qa['sv_max']:.6f} ({sv_tag}) | rec_max={qa['rec_max']:.2e}{res_str}", flush=True)
+    interp_str = (
+        f" | sv_interp_raw={qa['sv_interp_raw_max']:.6f} (n_clamped={n_clamped})"
+        if "sv_interp_raw_max" in qa else ""
+    )
+    print(
+        f"  物理质检    : sv_raw_max={sv_raw_max:.6f} ({sv_tag}) | rec_raw_max={rec_raw_max:.2e} "
+        f"(abs={rec_raw_abs:.2e}){interp_str}{res_str}",
+        flush=True,
+    )
     if "rms_all" in qa:
         ov_s = f" ({qa['n_overlap_freqs']} overlap pts)" if "n_overlap_freqs" in qa else ""
         print(f"  参考对标    : S-RMS={qa['rms_all']*100:.2f}% | max|dS|={qa['max_all']*100:.2f}%{ov_s}", flush=True)
     print(f"  资源与耗时  : peak_RAM={peak_ram:.2f} GB | peak_VRAM={peak_vram:.2f} GB | wall={total_wall:.2f} s", flush=True)
+    if qa_failures:
+        for msg in qa_failures:
+            print(f"  [QA FAIL]   : {msg}", flush=True)
     print("===========================================================================", flush=True)
-    return 0
+    return 3 if qa_failures else 0
 
 
 # ---------------------------------------------------------------------------

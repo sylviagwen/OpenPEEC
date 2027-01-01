@@ -5,7 +5,7 @@ Demo 04: Open-Source IHP SG13G2 Chip-Scale High-Bypass RF Frontend (0.3-15.0 GHz
   - Dual-stage TopMetal2 RF spiral matching inductors + shunt bias-feed to decoupled VDD bus
   - Grounded 7-layer perimeter sealring (480 x 507 um die)
 
-Demonstrates OpenPEEC v7.1 GPU Archetype MBF Bypass Compression + 2.5D ML-bbFMM v2.0 +
+Demonstrates OpenPEEC v0.7.3 GPU Archetype MBF Bypass Compression + 2.5D ML-bbFMM v2.0 +
 Strictly-Passive AFS against same-GDS, same-grid 8-core Cadence EMX.
 """
 from __future__ import annotations

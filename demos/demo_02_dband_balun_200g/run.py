@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Demo 02: IHP SG13G2 100-200 GHz Sub-THz D-Band Edge-Coupled Balun (26 pts)
-Compares OpenPEEC v7.1 against Cadence EMX and AWS Palace 3D FEM (AMR5).
+Compares OpenPEEC v0.7.3 against Cadence EMX and AWS Palace 3D FEM (AMR5).
 """
 from __future__ import annotations
 

@@ -31,4 +31,4 @@ for k in _fast_green _fast_kernels _haca_core _fmm_p2p; do
     echo "[build] Compiling ${k}.so -> $OUT_DIR/${k}.so"
     $CXX $FLAGS "$DIR/${k}.cpp" -o "$OUT_DIR/${k}.so"
 done
-echo "[build] All 4 OpenPEEC v7.2.0 C++/OpenMP kernels compiled successfully."
+echo "[build] All 4 OpenPEEC v0.7.3 C++/OpenMP kernels compiled successfully."

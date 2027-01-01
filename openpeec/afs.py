@@ -59,14 +59,16 @@ def enforce_strict_passivity_reciprocity(
     max_sv: float = 1.0,
     enforce_reciprocity: bool = True,
     enforce_passivity: bool = True,
+    protected_indices: Optional[Sequence[int]] = None,
 ) -> Tuple[np.ndarray, int, float, float]:
     """
-    Enforce exact reciprocity S = 0.5*(S + S.T) and strict passivity sigma_max(S) <= max_sv.
-    Theorem: if ||S_tilde||_2 <= max_sv, then ||0.5*(S_tilde + S_tilde.T)||_2 <= max_sv AND
-    the result is exactly complex-symmetric (rec_max == 0.0).
+    Symmetrize and optionally clamp interpolated frequencies to sigma_max(S) <= max_sv.
+    P0-13 rule: frequencies listed in `protected_indices` (exact EM solved samples) are
+    NEVER singular-value clamped so genuine solver passivity violations are never masked!
     """
     S = np.asarray(S, dtype=np.complex128)
     nf = S.shape[0]
+    prot = set(int(i) for i in (protected_indices or ()))
     S_out = np.empty_like(S)
     n_clamped = 0
     sv_max_out = 0.0
@@ -75,7 +77,7 @@ def enforce_strict_passivity_reciprocity(
         Sk = 0.5 * (S[k] + S[k].T) if enforce_reciprocity else S[k].copy()
         U, sv, Vh = np.linalg.svd(Sk, full_matrices=False)
         sv0 = float(sv[0]) if len(sv) > 0 else 0.0
-        if enforce_passivity and sv0 > max_sv:
+        if enforce_passivity and (k not in prot) and sv0 > max_sv:
             n_clamped += 1
             sv_c = np.minimum(sv, max_sv)
             Sk = (U * sv_c[None, :]) @ Vh
@@ -413,20 +415,23 @@ def adaptive_frequency_sweep(
             return res
         return np.stack([np.asarray(solve_one_freq(float(f)), dtype=np.complex128) for f in f_batch], axis=0)
 
-    # Trivial short sweep: solve directly
-    if nf <= max(min_samples, 4) or nf <= max_samples and nf <= 6:
+    # Trivial short sweep: solve directly (ALL frequencies are exact EM samples -> NEVER clamp!)
+    from .postprocess import compute_raw_sparam_metrics
+    if nf <= max(min_samples, 4) or (nf <= max_samples and nf <= 6):
         t_s0 = time.perf_counter()
         S_raw = _eval_batch(freqs_sorted)
         t_solver = time.perf_counter() - t_s0
-        S_clean, n_clamp, sv_max, rec_max = enforce_strict_passivity_reciprocity(
-            S_raw, max_sv=max_sv, enforce_reciprocity=enforce_reciprocity, enforce_passivity=enforce_passivity
+        raw_m = compute_raw_sparam_metrics(S_raw)
+        S_clean, n_clamp, sv_max, _ = enforce_strict_passivity_reciprocity(
+            S_raw, max_sv=max_sv, enforce_reciprocity=enforce_reciprocity,
+            enforce_passivity=False, protected_indices=range(nf),
         )
         return {
             "S": S_clean[inv_sort],
             "freqs_hz": freqs_arr,
             "sampled_freqs_hz": freqs_sorted.copy(),
             "sampled_indices": sort_order.copy(),
-            "sampled_S": S_clean.copy(),
+            "sampled_S": S_raw.copy(),
             "n_samples": nf,
             "n_freqs_out": nf,
             "converged": True,
@@ -437,7 +442,13 @@ def adaptive_frequency_sweep(
             "poles_hz": np.zeros(0, dtype=np.complex128),
             "order": nf,
             "sv_max": round(sv_max, 6),
-            "rec_max": float(rec_max),
+            "sv_raw_max": raw_m["sv_raw_max"],
+            "sv_interp_raw_max": raw_m["sv_raw_max"],
+            "rec_max": raw_m["rec_raw_max"],
+            "rec_raw_max": raw_m["rec_raw_max"],
+            "rec_raw_abs": raw_m["rec_raw_abs"],
+            "max_reciprocity": raw_m["rec_raw_max"],
+            "n_clamped": int(n_clamp),
             "passivity_clamped_freqs": int(n_clamp),
             "time_solver_s": round(t_solver, 3),
             "time_afs_s": round(max(time.perf_counter() - t_wall0 - t_solver, 0.0), 4),
@@ -449,6 +460,7 @@ def adaptive_frequency_sweep(
 
     t_solver = 0.0
     t_afs = 0.0
+    sampled_raw_map: Dict[int, np.ndarray] = {}
     sampled_map: Dict[int, np.ndarray] = {}
 
     t_s0 = time.perf_counter()
@@ -456,7 +468,8 @@ def adaptive_frequency_sweep(
     t_solver += time.perf_counter() - t_s0
     P = int(S_init.shape[1])
     for loc_i, idx in enumerate(seed_idxs):
-        Sk = S_init[loc_i]
+        Sk = S_init[loc_i].copy()
+        sampled_raw_map[idx] = Sk
         sampled_map[idx] = 0.5 * (Sk + Sk.T) if enforce_reciprocity else Sk.copy()
 
     est_history: List[Dict[str, Any]] = []
@@ -476,6 +489,7 @@ def adaptive_frequency_sweep(
 
         models = _fit_conjsym_vector_aaa(f_s, V_s, f_scale)
         best, second = _select_dual_models(models, freqs_sorted, P, w_pack, f_scale)
+        best_bad = bool(best[1])
         best_mod = best[5]
         best_V = best[6]
         V2 = second[6]
@@ -500,6 +514,7 @@ def adaptive_frequency_sweep(
             "fit_srms": round(fit_srms, 6),
             "order": int(best_mod["q_sup"]),
             "next_freq_ghz": round(nxt_freq / 1e9, 4) if math.isfinite(nxt_freq) else None,
+            "model_bad": best_bad,
         })
         if verbose:
             print(
@@ -509,25 +524,40 @@ def adaptive_frequency_sweep(
                 flush=True,
             )
 
-        if len(s_idxs) >= min_samples and max_est < tol and fit_srms < tol:
+        if len(s_idxs) >= min_samples and (not best_bad) and max_est < tol and fit_srms < tol:
             converged = True
             break
         if len(s_idxs) >= max_samples or len(s_idxs) >= nf or score[nxt_idx] < 0.0:
             break
 
         t_s0 = time.perf_counter()
-        S_new = _eval_batch(np.array([freqs_sorted[nxt_idx]], dtype=np.float64))[0]
+        S_new = _eval_batch(np.array([freqs_sorted[nxt_idx]], dtype=np.float64))[0].copy()
         t_solver += time.perf_counter() - t_s0
+        sampled_raw_map[nxt_idx] = S_new
         sampled_map[nxt_idx] = 0.5 * (S_new + S_new.T) if enforce_reciprocity else S_new.copy()
 
-    # Final reconstruction + exact overwrite at sampled nodes + strict passivity/reciprocity guard
+    # Final reconstruction:
+    # 1) Measure honest pre-symmetrization & unclamped metrics on exact EM samples
+    # 2) Measure unclamped interpolated sv_interp_raw_max BEFORE any passivity clamp
+    # 3) Clamp ONLY non-sampled interpolated frequencies — NEVER modify/clamp exact EM samples!
     t_a0 = time.perf_counter()
     s_idxs = sorted(sampled_map.keys())
-    S_rec = _unpack_sym_s(best_V, P, iu, ju, w_pack)
+    S_exact_raw = np.stack([sampled_raw_map[i] for i in s_idxs], axis=0)
+    exact_m = compute_raw_sparam_metrics(S_exact_raw)
+
+    S_interp_raw = _unpack_sym_s(best_V, P, iu, ju, w_pack)
+    interp_idxs = [k for k in range(nf) if k not in sampled_raw_map]
+    if interp_idxs:
+        sv_interp_raw_max = compute_raw_sparam_metrics(S_interp_raw[interp_idxs])["sv_raw_max"]
+    else:
+        sv_interp_raw_max = exact_m["sv_raw_max"]
+
+    S_rec = S_interp_raw.copy()
     for idx in s_idxs:
         S_rec[idx] = sampled_map[idx]
-    S_rec, n_clamp, sv_max, rec_max = enforce_strict_passivity_reciprocity(
-        S_rec, max_sv=max_sv, enforce_reciprocity=enforce_reciprocity, enforce_passivity=enforce_passivity
+    S_rec, n_clamp, sv_max_out, _ = enforce_strict_passivity_reciprocity(
+        S_rec, max_sv=max_sv, enforce_reciprocity=enforce_reciprocity,
+        enforce_passivity=enforce_passivity, protected_indices=s_idxs,
     )
     poles_hz = best_mod["poles"] * f_scale if best_mod is not None else np.zeros(0, dtype=np.complex128)
     t_afs += time.perf_counter() - t_a0
@@ -537,7 +567,7 @@ def adaptive_frequency_sweep(
         "freqs_hz": freqs_arr,
         "sampled_freqs_hz": freqs_sorted[s_idxs].copy(),
         "sampled_indices": sort_order[s_idxs].copy(),
-        "sampled_S": np.stack([sampled_map[i] for i in s_idxs], axis=0),
+        "sampled_S": S_exact_raw.copy(),
         "n_samples": len(s_idxs),
         "n_freqs_out": nf,
         "converged": bool(converged),
@@ -547,9 +577,14 @@ def adaptive_frequency_sweep(
         "est_err_history": est_history,
         "poles_hz": poles_hz,
         "order": int(best_mod["q_sup"]) if best_mod is not None else 0,
-        "sv_max": round(sv_max, 6),
-        "rec_max": float(rec_max),
-        "max_reciprocity": float(rec_max),
+        "sv_max": round(sv_max_out, 6),
+        "sv_raw_max": exact_m["sv_raw_max"],
+        "sv_interp_raw_max": float(sv_interp_raw_max),
+        "rec_max": exact_m["rec_raw_max"],
+        "rec_raw_max": exact_m["rec_raw_max"],
+        "rec_raw_abs": exact_m["rec_raw_abs"],
+        "max_reciprocity": exact_m["rec_raw_max"],
+        "n_clamped": int(n_clamp),
         "passivity_clamped_freqs": int(n_clamp),
         "time_solver_s": round(t_solver, 3),
         "time_afs_s": round(t_afs, 4),
