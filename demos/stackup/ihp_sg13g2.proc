@@ -1,0 +1,68 @@
+assume microns
+# IHP SG13G2 Open-Source BiCMOS Stackup (Apache-2.0, exact match to SG13G2_FEM_200um.xml)
+# Official Cadence EMX & OpenPEEC v7.00 compatible .proc
+
+define Metal1     = L8T0
+define Via1       = L19T0
+define Metal2     = L10T0
+define Via2       = L29T0
+define Metal3     = L30T0
+define Via3       = L49T0
+define Metal4     = L50T0
+define Via4       = L66T0
+define Metal5     = L67T0
+define MIM        = L36T0
+define TopVia1    = L125T0
+define Vmim       = L129T0
+define TopMetal1  = L126T0
+define TopVia2    = L133T0
+define TopMetal2  = L134T0
+define SUBGND     = L250T0
+
+# Bulk Silicon Substrate (50 ohm-cm => sigma = 2.0 S/m, eps_r = 11.9)
+layer 180.12 11.9 1 50.0 ohm-cm
+# EPI Silicon (20 ohm-cm => sigma = 5.0 S/m, eps_r = 11.9)
+layer 3.75 11.9 1 20.0 ohm-cm
+# BEOL SiO2 (eps_r = 4.1, total thickness 15.7303 um above EPI)
+layer 15.7303 4.1
+
+position 0.0000
+conductor 0.0500 1e10 S/m SUBGND
+
+position 1.0400
+conductor 0.4200 21640000.0 S/m Metal1
+
+position 2.0000
+conductor 0.4900 23190000.0 S/m Metal2
+
+position 3.0300
+conductor 0.4900 23190000.0 S/m Metal3
+
+position 4.0600
+conductor 0.4900 23190000.0 S/m Metal4
+
+position 5.0900
+conductor 0.4900 23190000.0 S/m Metal5
+
+# MIM plate: 24.3 nm SiO2 (eps_r=4.1) == 40 nm Si3N4 (eps_r=6.75, 1.5 fF/um^2)
+position 5.6043
+conductor 0.1497 500000.0 S/m MIM
+
+position 6.4303
+conductor 2.0000 27800000.0 S/m TopMetal1
+
+position 11.2303
+conductor 3.0000 30300000.0 S/m TopMetal2
+
+via Metal1 Metal2 1660000.0 S/m Via1
+via Metal2 Metal3 1660000.0 S/m Via2
+via Metal3 Metal4 1660000.0 S/m Via3
+via Metal4 Metal5 1660000.0 S/m Via4
+via Metal5 TopMetal1 2191000.0 S/m TopVia1
+via MIM TopMetal1 2191000.0 S/m Vmim
+via TopMetal1 TopMetal2 3143000.0 S/m TopVia2
+
+# Si3N4 Passivation (eps_r = 6.6, thickness 0.40 um)
+layer 0.4000 6.6
+# Air above die
+layer infinity 1

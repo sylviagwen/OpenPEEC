@@ -1,0 +1,14 @@
+! Touchstone simulation data from EMX version 2024.1.0
+! Fri Jan  1 06:59:32 2027
+[Version] 2.0
+# Hz S RI R 50
+[Number of Ports] 1
+[Number of Frequencies] 5
+[Matrix Format] Lower
+[Network Data]
+1.000000e+08 9.998431e-01 -1.768744e-02
+1.000000e+09 9.843992e-01 -1.755603e-01
+5.000000e+09 6.701787e-01 -7.397419e-01
+1.000000e+10 1.124436e-01 -9.883946e-01
+2.000000e+10 -5.359474e-01 -8.318968e-01
+[End]
