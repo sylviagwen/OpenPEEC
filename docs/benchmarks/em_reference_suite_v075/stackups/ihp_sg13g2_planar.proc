@@ -1,0 +1,68 @@
+assume microns
+# Open-Source IHP SG13G2 BEOL + 200 um Silicon Stackup (Planarized Passivation, Open Bottom/Top)
+# Transcribed directly from milanofthe/em-reference-suite stacks/ihp_sg13g2.yaml and ihp_sg13g2_transformer.yaml
+# Boundaries: bottom open (air), top open (air).
+
+define Metal1     = L8T0
+define Via1       = L19T0
+define Metal2     = L10T0
+define Via2       = L29T0
+define Metal3     = L30T0
+define Via3       = L49T0
+define Metal4     = L50T0
+define Via4       = L66T0
+define Metal5     = L67T0
+define TopVia1    = L125T0
+define TopMetal1  = L126T0
+define TopVia2    = L133T0
+define TopMetal2  = L134T0
+define SUBGND     = L250T0
+
+# Open bottom boundary (air below die backside z=0)
+layer infinity 1
+
+# Bulk Silicon Substrate (180.0 um, eps_r=11.9, sigma=2.0 S/m == 50 ohm-cm)
+layer 180.0 11.9 1 50.0 ohm-cm
+
+# EPI Silicon (3.75 um, eps_r=11.9, sigma=5.0 S/m == 20 ohm-cm, z=180.0..183.75 um)
+layer 3.75 11.9 1 20.0 ohm-cm
+
+# SUBGND ideal local ground reference (fills EPI z=180.0..183.75 um per stacks/ihp_sg13g2.yaml)
+position 0.0000
+conductor 3.7500 1e10 S/m SUBGND
+
+# BEOL SiO2 (15.7303 um above EPI, z=183.75..199.4803 um, eps_r=4.1)
+layer 15.7303 4.1
+
+position 1.0400
+conductor 0.4200 21640000.0 S/m Metal1
+
+position 2.0000
+conductor 0.4900 23190000.0 S/m Metal2
+
+position 3.0300
+conductor 0.4900 23190000.0 S/m Metal3
+
+position 4.0600
+conductor 0.4900 23190000.0 S/m Metal4
+
+position 5.0900
+conductor 0.4900 23190000.0 S/m Metal5
+
+position 6.4303
+conductor 2.0000 27800000.0 S/m TopMetal1
+
+position 11.2303
+conductor 3.0000 30300000.0 S/m TopMetal2
+
+via Metal1 Metal2 1660000.0 S/m Via1
+via Metal2 Metal3 1660000.0 S/m Via2
+via Metal3 Metal4 1660000.0 S/m Via3
+via Metal4 Metal5 1660000.0 S/m Via4
+via Metal5 TopMetal1 2191000.0 S/m TopVia1
+via TopMetal1 TopMetal2 3143000.0 S/m TopVia2
+
+# Si3N4 Passivation (0.40 um, z=199.4803..199.8803 um, eps_r=6.6)
+layer 0.4000 6.6
+# Open top boundary (air above passivation)
+layer infinity 1

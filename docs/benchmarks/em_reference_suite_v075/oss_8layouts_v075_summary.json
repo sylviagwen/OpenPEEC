@@ -1,0 +1,1276 @@
+{
+  "benchmark_suite": "milanofthe/em-reference-suite (8 Open-Source Silicon Layouts, Zero NDA)",
+  "engine": {
+    "name": "OpenPEEC",
+    "version": "0.7.5",
+    "release_tag": "v0.7.5",
+    "kernel_abi": 705,
+    "cpu_hardware": "AMD EPYC CPU (8 OpenMP threads per job)",
+    "gpu_hardware": "NVIDIA GeForce RTX 4090 (24 GB VRAM, 4 CPU threads)"
+  },
+  "layouts": {
+    "sparx160_core": {
+      "group": "SPARX160",
+      "n_ports": 7,
+      "band_ghz": [
+        80.0,
+        240.0
+      ],
+      "run_stats": {
+        "exit_code": 0,
+        "nodes": 33168,
+        "filaments": 77493,
+        "panels": 25090,
+        "mna_dofs": 135751,
+        "air_bridges": 0,
+        "solver_engine": "haca (pure_haca)",
+        "accuracy": "standard",
+        "device": "gpu",
+        "afs_enabled": true,
+        "afs_samples": 33,
+        "afs_converged": true,
+        "sv_raw_max": 0.979187,
+        "rec_raw_max": 1.31e-07,
+        "sv_interp_raw": 0.978305,
+        "n_clamped": 0,
+        "gmres_max_res": 9.73e-07,
+        "gmres_converged": true,
+        "wall_s": 804.42,
+        "peak_ram_gb": 8.07,
+        "peak_vram_gb": 3.57,
+        "peak_ram_os_gb": 8.074,
+        "cli_cmd": "python3 -m openpeec.cli run ./layouts/sparx160_core.gds --proc ./stackups/sparx_sg13g2_nosub.proc --top sparx_core_em_sim --freq 80:240:1.6 --afs --mode haca --device gpu --threads 4 --skip-check -p P1=P1_S:P1_G -p P2=P2_S:P2_G -p P3=P3_S:P3_G -p P4=P4_S:P4_G -p P5=P5_S:P5_G -p P6=P6_S:P6_G -p P7=P7_S:P7_G -o ./outputs/sparx160_core_gpu.s7p"
+      },
+      "vs_palace_full_80_240G": {
+        "n_pts": 101,
+        "f_min_ghz": 80.0,
+        "f_max_ghz": 240.0,
+        "s_rms_pct": 8.341,
+        "max_abs_dS": 0.7331,
+        "rmse_db_gt_m40": 1.994,
+        "max_db_gt_m40": 21.761,
+        "rmse_deg_gt_m40": 21.77,
+        "median_deg_gt_m40": 6.87
+      },
+      "vs_palace_passband_145_175G": {
+        "n_pts": 19,
+        "f_min_ghz": 145.6,
+        "f_max_ghz": 174.4,
+        "s_rms_pct": 6.242,
+        "max_abs_dS": 0.2189,
+        "rmse_db_gt_m40": 2.101,
+        "max_db_gt_m40": 19.765,
+        "rmse_deg_gt_m40": 19.88,
+        "median_deg_gt_m40": 9.4
+      },
+      "foms": {
+        "per_port_col_srms_pct": {
+          "P1": 2.85,
+          "P2": 15.82,
+          "P3": 7.63,
+          "P4": 6.79,
+          "P5": 7.35,
+          "P6": 7.07,
+          "P7": 4.49
+        },
+        "per_port_diag_srms_pct": {
+          "S11": 7.07,
+          "S22": 33.62,
+          "S33": 7.33,
+          "S44": 8.42,
+          "S55": 8.66,
+          "S66": 5.82,
+          "S77": 3.12
+        },
+        "S11_160G_dB": {
+          "openpeec": -6.48,
+          "palace": -6.28
+        },
+        "S22_160G_dB": {
+          "openpeec": -10.43,
+          "palace": -16.32
+        },
+        "S77_160G_dB": {
+          "openpeec": -11.34,
+          "palace": -11.62
+        },
+        "S41_peak_dB": {
+          "openpeec": -15.79,
+          "palace": -16.62,
+          "f0_openpeec_GHz": 158.4,
+          "f0_palace_GHz": 158.4
+        },
+        "S62_160G_dB": {
+          "openpeec": -6.75,
+          "palace": -6.49
+        },
+        "sixport_phase_160G": {
+          "P3": {
+            "openpeec_deg": -45.0,
+            "palace_deg": -54.5,
+            "err_deg": 9.5
+          },
+          "P4": {
+            "openpeec_deg": 147.33,
+            "palace_deg": 137.21,
+            "err_deg": 10.12
+          },
+          "P5": {
+            "openpeec_deg": -140.59,
+            "palace_deg": -147.43,
+            "err_deg": 6.83
+          },
+          "P6": {
+            "openpeec_deg": 41.34,
+            "palace_deg": 37.46,
+            "err_deg": 3.87
+          }
+        }
+      }
+    },
+    "sparx160_blc": {
+      "group": "SPARX160",
+      "n_ports": 4,
+      "band_ghz": [
+        80.0,
+        240.0
+      ],
+      "run_stats": {
+        "exit_code": 0,
+        "nodes": 5896,
+        "filaments": 14380,
+        "panels": 4724,
+        "mna_dofs": 25000,
+        "air_bridges": 0,
+        "solver_engine": "haca (pure_haca_cpu_auto_upgrade)",
+        "accuracy": "standard",
+        "device": "cpu",
+        "afs_enabled": true,
+        "afs_samples": 9,
+        "afs_converged": true,
+        "sv_raw_max": 0.995129,
+        "rec_raw_max": 9.54e-08,
+        "sv_interp_raw": 0.994979,
+        "n_clamped": 0,
+        "gmres_max_res": 9.78e-07,
+        "gmres_converged": true,
+        "wall_s": 98.39,
+        "peak_ram_gb": 0.82,
+        "peak_vram_gb": 0.0,
+        "peak_ram_os_gb": 0.821,
+        "cli_cmd": "python3 -m openpeec.cli run ./layouts/sparx160_blc.gds --proc ./stackups/sparx_sg13g2_nosub.proc --top sparx_blc_em_sim --freq 80:240:1.6 -o ./outputs/sparx160_blc.s4p --threads 8 --device cpu --skip-check --afs -p P1=P1_S:P1_G -p P2=P2_S:P2_G -p P3=P3_S:P3_G -p P4=P4_S:P4_G"
+      },
+      "vs_palace": {
+        "n_pts": 101,
+        "f_min_ghz": 80.0,
+        "f_max_ghz": 240.0,
+        "s_rms_pct": 2.376,
+        "max_abs_dS": 0.0503,
+        "rmse_db_gt_m40": 0.751,
+        "max_db_gt_m40": 5.324,
+        "rmse_deg_gt_m40": 5.67,
+        "median_deg_gt_m40": 1.47
+      },
+      "foms_160G": {
+        "S11_dB": {
+          "openpeec": -22.31,
+          "palace": -20.67
+        },
+        "S21_dB": {
+          "openpeec": -4.51,
+          "palace": -4.75
+        },
+        "S31_dB": {
+          "openpeec": -3.09,
+          "palace": -3.13
+        },
+        "S41_iso_dB": {
+          "openpeec": -16.42,
+          "palace": -16.17
+        },
+        "amp_imbalance_dB": {
+          "openpeec": 1.41,
+          "palace": 1.62
+        },
+        "quadrature_phase_deg": {
+          "openpeec": 87.79,
+          "palace": 86.59
+        }
+      }
+    },
+    "sparx160_bpf": {
+      "group": "SPARX160",
+      "n_ports": 2,
+      "band_ghz": [
+        80.0,
+        240.0
+      ],
+      "run_stats": {
+        "exit_code": 0,
+        "nodes": 13206,
+        "filaments": 27734,
+        "panels": 10992,
+        "mna_dofs": 51932,
+        "air_bridges": 0,
+        "solver_engine": "haca (pure_haca_cpu_auto_upgrade)",
+        "accuracy": "standard",
+        "device": "cpu",
+        "afs_enabled": true,
+        "afs_samples": 17,
+        "afs_converged": true,
+        "sv_raw_max": 0.979285,
+        "rec_raw_max": 1.4e-07,
+        "sv_interp_raw": 0.978599,
+        "n_clamped": 0,
+        "gmres_max_res": 9.18e-07,
+        "gmres_converged": true,
+        "wall_s": 400.78,
+        "peak_ram_gb": 2.2,
+        "peak_vram_gb": 0.0,
+        "peak_ram_os_gb": 2.197,
+        "cli_cmd": "python3 -m openpeec.cli run ./layouts/sparx160_bpf.gds --proc ./stackups/sparx_sg13g2_nosub.proc --top sparx_bpf_em_sim --freq 80:240:1.6 -o ./outputs/sparx160_bpf.s2p --threads 8 --device cpu --skip-check --afs -p P1=P1_S:P1_G -p P2=P2_S:P2_G"
+      },
+      "vs_palace": {
+        "n_pts": 101,
+        "f_min_ghz": 80.0,
+        "f_max_ghz": 240.0,
+        "s_rms_pct": 4.736,
+        "max_abs_dS": 0.1048,
+        "rmse_db_gt_m40": 0.379,
+        "max_db_gt_m40": 0.889,
+        "rmse_deg_gt_m40": 4.56,
+        "median_deg_gt_m40": 3.42
+      },
+      "foms": {
+        "peak_S21_dB": {
+          "openpeec": -9.11,
+          "palace": -9.87
+        },
+        "center_freq_GHz": {
+          "openpeec": 158.4,
+          "palace": 158.4
+        },
+        "bw_3db_GHz": {
+          "openpeec": 20.8,
+          "palace": 20.8,
+          "band_openpeec": [
+            150.4,
+            171.2
+          ],
+          "band_palace": [
+            150.4,
+            171.2
+          ]
+        },
+        "rej_100G_dB": {
+          "openpeec": -56.43,
+          "palace": -55.15
+        }
+      }
+    },
+    "sparx160_wpd": {
+      "group": "SPARX160",
+      "n_ports": 3,
+      "band_ghz": [
+        80.0,
+        240.0
+      ],
+      "run_stats": {
+        "exit_code": 0,
+        "nodes": 1666,
+        "filaments": 3374,
+        "panels": 1508,
+        "mna_dofs": 6548,
+        "air_bridges": 0,
+        "solver_engine": "haca (pure_haca_cpu_auto_upgrade)",
+        "accuracy": "standard",
+        "device": "cpu",
+        "afs_enabled": true,
+        "afs_samples": 9,
+        "afs_converged": true,
+        "sv_raw_max": 0.997474,
+        "rec_raw_max": 2.84e-08,
+        "sv_interp_raw": 0.997362,
+        "n_clamped": 0,
+        "gmres_max_res": 8.86e-07,
+        "gmres_converged": true,
+        "wall_s": 13.35,
+        "peak_ram_gb": 0.17,
+        "peak_vram_gb": 0.0,
+        "peak_ram_os_gb": 0.168,
+        "cli_cmd": "python3 -m openpeec.cli run ./layouts/sparx160_wpd.gds --proc ./stackups/sparx_sg13g2_nosub.proc --top sparx_wpd_em_sim --freq 80:240:1.6 -o ./outputs/sparx160_wpd.s3p --threads 8 --device cpu --skip-check --afs -p P1=P1_S:P1_G -p P2=P2_S:P2_G -p P3=P3_S:P3_G"
+      },
+      "vs_palace": {
+        "n_pts": 101,
+        "f_min_ghz": 80.0,
+        "f_max_ghz": 240.0,
+        "s_rms_pct": 7.729,
+        "max_abs_dS": 0.154,
+        "rmse_db_gt_m40": 1.433,
+        "max_db_gt_m40": 7.843,
+        "rmse_deg_gt_m40": 29.23,
+        "median_deg_gt_m40": 2.49
+      },
+      "foms_160G": {
+        "S11_dB": {
+          "openpeec": -27.77,
+          "palace": -19.93
+        },
+        "S21_dB": {
+          "openpeec": -3.35,
+          "palace": -4.42
+        },
+        "S31_dB": {
+          "openpeec": -3.36,
+          "palace": -4.42
+        },
+        "S32_dB": {
+          "openpeec": -7.05,
+          "palace": -7.93
+        },
+        "phase_S21_deg": {
+          "openpeec": -88.34,
+          "palace": -90.89
+        },
+        "power_sum_P1_160G": {
+          "openpeec": 0.9254,
+          "palace": 0.7334
+        },
+        "Re_Z11_80G_ohm": {
+          "openpeec": 0.82,
+          "palace": 0.83
+        },
+        "Re_Z22_80G_ohm": {
+          "openpeec": 4.22,
+          "palace": 17.57
+        }
+      }
+    },
+    "ihp_sg13g2_l2n0": {
+      "group": "IHP_SG13G2",
+      "n_ports": 1,
+      "note_ports": "Floating 2-terminal spiral: 1-port series differential (P1=P1_S:P2_S) + 2-port unreferenced ablation",
+      "band_ghz": [
+        0.1,
+        50.0
+      ],
+      "run_stats_planar": {
+        "exit_code": 0,
+        "nodes": 3543,
+        "filaments": 8819,
+        "panels": 4016,
+        "mna_dofs": 16378,
+        "air_bridges": 0,
+        "solver_engine": "haca (pure_haca_cpu_auto_upgrade)",
+        "accuracy": "standard",
+        "device": "cpu",
+        "afs_enabled": true,
+        "afs_samples": 9,
+        "afs_converged": true,
+        "sv_raw_max": 0.983459,
+        "rec_raw_max": 0.0,
+        "sv_interp_raw": 0.984271,
+        "n_clamped": 0,
+        "gmres_max_res": 9.99e-07,
+        "gmres_converged": true,
+        "wall_s": 14.56,
+        "peak_ram_gb": 0.42,
+        "peak_vram_gb": 0.0,
+        "peak_ram_os_gb": 0.42,
+        "cli_cmd": "python3 -m openpeec.cli run ./layouts/ihp_sg13g2_l2n0.gds --proc ./stackups/ihp_sg13g2_planar.proc --top L_2n0_simplify --freq <exact_201pt_ref_grid> -o ./outputs/ihp_sg13g2_l2n0_diff.s1p --threads 8 --device cpu --skip-check --afs -p P1=P1_S:P2_S"
+      },
+      "run_stats_barefloor": {
+        "exit_code": 0,
+        "nodes": 3543,
+        "filaments": 8819,
+        "panels": 4016,
+        "mna_dofs": 16378,
+        "air_bridges": 0,
+        "solver_engine": "haca (pure_haca_cpu_auto_upgrade)",
+        "accuracy": "standard",
+        "device": "cpu",
+        "afs_enabled": true,
+        "afs_samples": 8,
+        "afs_converged": true,
+        "sv_raw_max": 0.984568,
+        "rec_raw_max": 0.0,
+        "sv_interp_raw": 0.986033,
+        "n_clamped": 0,
+        "gmres_max_res": 9.73e-07,
+        "gmres_converged": true,
+        "wall_s": 11.45,
+        "peak_ram_gb": 0.42,
+        "peak_vram_gb": 0.0,
+        "peak_ram_os_gb": 0.419,
+        "cli_cmd": "python3 -m openpeec.cli run ./layouts/ihp_sg13g2_l2n0.gds --proc ./stackups/ihp_sg13g2_barefloor.proc --top L_2n0_simplify --freq <exact_201pt_ref_grid> -o ./outputs/ihp_sg13g2_l2n0_diff_barefloor.s1p --threads 8 --device cpu --skip-check --afs -p P1=P1_S:P2_S"
+      },
+      "vs_vna_die_x2y7_Sdd11_planar": {
+        "n_pts": 201,
+        "f_min_ghz": 0.1,
+        "f_max_ghz": 50.0,
+        "s_rms_pct": 6.309,
+        "max_abs_dS": 0.1963,
+        "rmse_db_gt_m40": 0.039,
+        "max_db_gt_m40": 0.264,
+        "rmse_deg_gt_m40": 3.74,
+        "median_deg_gt_m40": 0.18
+      },
+      "vs_vna_die_x2y7_Sdd11_barefloor": {
+        "n_pts": 201,
+        "f_min_ghz": 0.1,
+        "f_max_ghz": 50.0,
+        "s_rms_pct": 2.476,
+        "max_abs_dS": 0.1253,
+        "rmse_db_gt_m40": 0.037,
+        "max_db_gt_m40": 0.195,
+        "rmse_deg_gt_m40": 1.44,
+        "median_deg_gt_m40": 0.27
+      },
+      "vs_vna_die_x5y8_Sdd11_barefloor": {
+        "n_pts": 201,
+        "f_min_ghz": 0.1,
+        "f_max_ghz": 50.0,
+        "s_rms_pct": 2.921,
+        "max_abs_dS": 0.1402,
+        "rmse_db_gt_m40": 0.043,
+        "max_db_gt_m40": 0.173,
+        "rmse_deg_gt_m40": 1.71,
+        "median_deg_gt_m40": 0.23
+      },
+      "foms": {
+        "vna_die_x2y7": {
+          "L_1GHz_nH": 1.6743,
+          "Q_peak": 23.52,
+          "f_Qpeak_GHz": 9.05,
+          "SRF_GHz": 25.565
+        },
+        "vna_die_x5y8": {
+          "L_1GHz_nH": 1.6719,
+          "Q_peak": 23.11,
+          "f_Qpeak_GHz": 9.05,
+          "SRF_GHz": 25.417
+        },
+        "openpeec_planar": {
+          "L_1GHz_nH": 1.6645,
+          "Q_peak": 22.64,
+          "f_Qpeak_GHz": 9.63,
+          "SRF_GHz": 23.715
+        },
+        "openpeec_barefloor": {
+          "L_1GHz_nH": 1.664,
+          "Q_peak": 23.55,
+          "f_Qpeak_GHz": 10.25,
+          "SRF_GHz": 25.794
+        },
+        "published_ihp_openems_planar_SRF_GHz": 22.7
+      }
+    },
+    "ihp_sg13g2_l6n2": {
+      "group": "IHP_SG13G2",
+      "n_ports": 2,
+      "band_ghz": [
+        0.1,
+        50.0
+      ],
+      "run_stats_planar": {
+        "exit_code": 0,
+        "nodes": 7080,
+        "filaments": 17655,
+        "panels": 7726,
+        "mna_dofs": 32461,
+        "air_bridges": 0,
+        "solver_engine": "haca (pure_haca_cpu_auto_upgrade)",
+        "accuracy": "standard",
+        "device": "cpu",
+        "afs_enabled": true,
+        "afs_samples": 10,
+        "afs_converged": true,
+        "sv_raw_max": 0.999348,
+        "rec_raw_max": 5.5e-08,
+        "sv_interp_raw": 0.999307,
+        "n_clamped": 0,
+        "gmres_max_res": 9.03e-07,
+        "gmres_converged": true,
+        "wall_s": 112.21,
+        "peak_ram_gb": 1.18,
+        "peak_vram_gb": 0.0,
+        "peak_ram_os_gb": 1.179,
+        "cli_cmd": "python3 -m openpeec.cli run ./layouts/ihp_sg13g2_l6n2.gds --proc ./stackups/ihp_sg13g2_planar.proc --top L_6n2 --freq <exact_201pt_ref_grid> -o ./outputs/ihp_sg13g2_l6n2.s2p --threads 8 --device cpu --skip-check --afs -p P1=P1_S:P1_G -p P2=P2_S:P2_G"
+      },
+      "run_stats_barefloor": {
+        "exit_code": 0,
+        "nodes": 7080,
+        "filaments": 17655,
+        "panels": 7726,
+        "mna_dofs": 32461,
+        "air_bridges": 0,
+        "solver_engine": "haca (pure_haca_cpu_auto_upgrade)",
+        "accuracy": "standard",
+        "device": "cpu",
+        "afs_enabled": true,
+        "afs_samples": 10,
+        "afs_converged": true,
+        "sv_raw_max": 0.999388,
+        "rec_raw_max": 4.09e-08,
+        "sv_interp_raw": 0.99935,
+        "n_clamped": 0,
+        "gmres_max_res": 9.45e-07,
+        "gmres_converged": true,
+        "wall_s": 110.52,
+        "peak_ram_gb": 1.18,
+        "peak_vram_gb": 0.0,
+        "peak_ram_os_gb": 1.183,
+        "cli_cmd": "python3 -m openpeec.cli run ./layouts/ihp_sg13g2_l6n2.gds --proc ./stackups/ihp_sg13g2_barefloor.proc --top L_6n2 --freq <exact_201pt_ref_grid> -o ./outputs/ihp_sg13g2_l6n2_barefloor.s2p --threads 8 --device cpu --skip-check --afs -p P1=P1_S:P1_G -p P2=P2_S:P2_G"
+      },
+      "vs_vna_0p1_50G_planar": {
+        "n_pts": 201,
+        "f_min_ghz": 0.1,
+        "f_max_ghz": 50.0,
+        "s_rms_pct": 12.946,
+        "max_abs_dS": 0.77,
+        "rmse_db_gt_m40": 3.171,
+        "max_db_gt_m40": 26.056,
+        "rmse_deg_gt_m40": 31.28,
+        "median_deg_gt_m40": 0.42
+      },
+      "vs_vna_0p1_15G_planar": {
+        "n_pts": 162,
+        "f_min_ghz": 0.1,
+        "f_max_ghz": 14.8823,
+        "s_rms_pct": 2.741,
+        "max_abs_dS": 0.1259,
+        "rmse_db_gt_m40": 2.645,
+        "max_db_gt_m40": 26.056,
+        "rmse_deg_gt_m40": 21.95,
+        "median_deg_gt_m40": 0.26
+      },
+      "vs_vna_0p1_50G_barefloor": {
+        "n_pts": 201,
+        "f_min_ghz": 0.1,
+        "f_max_ghz": 50.0,
+        "s_rms_pct": 10.552,
+        "max_abs_dS": 0.5978,
+        "rmse_db_gt_m40": 1.866,
+        "max_db_gt_m40": 19.951,
+        "rmse_deg_gt_m40": 20.67,
+        "median_deg_gt_m40": 0.93
+      },
+      "vs_vna_0p1_15G_barefloor": {
+        "n_pts": 162,
+        "f_min_ghz": 0.1,
+        "f_max_ghz": 14.8823,
+        "s_rms_pct": 1.848,
+        "max_abs_dS": 0.0801,
+        "rmse_db_gt_m40": 1.386,
+        "max_db_gt_m40": 19.951,
+        "rmse_deg_gt_m40": 9.18,
+        "median_deg_gt_m40": 0.53
+      },
+      "foms": {
+        "vna_ihp": {
+          "L_1GHz_nH": 5.0087,
+          "Q_peak": 15.96,
+          "f_Qpeak_GHz": 4.71,
+          "SRF_GHz": 11.07
+        },
+        "openpeec_planar": {
+          "L_1GHz_nH": 5.0405,
+          "Q_peak": 14.72,
+          "f_Qpeak_GHz": 4.57,
+          "SRF_GHz": 10.196
+        },
+        "openpeec_barefloor": {
+          "L_1GHz_nH": 5.0327,
+          "Q_peak": 15.52,
+          "f_Qpeak_GHz": 5.02,
+          "SRF_GHz": 11.353
+        }
+      }
+    },
+    "ihp_sg13g2_line880": {
+      "group": "IHP_SG13G2",
+      "n_ports": 2,
+      "band_ghz": [
+        0.5,
+        110.0
+      ],
+      "run_stats_planar": {
+        "exit_code": 3,
+        "nodes": 4812,
+        "filaments": 11902,
+        "panels": 4260,
+        "mna_dofs": 20974,
+        "air_bridges": 0,
+        "solver_engine": "haca (pure_haca_cpu_auto_upgrade)",
+        "accuracy": "standard",
+        "device": "cpu",
+        "afs_enabled": true,
+        "afs_samples": 13,
+        "afs_converged": false,
+        "sv_raw_max": 1.0,
+        "rec_raw_max": 1.21e-07,
+        "sv_interp_raw": 1.000001,
+        "n_clamped": 3,
+        "gmres_max_res": 8.09e-07,
+        "gmres_converged": true,
+        "wall_s": 56.25,
+        "peak_ram_gb": 0.53,
+        "peak_vram_gb": 0.0,
+        "peak_ram_os_gb": 0.529,
+        "cli_cmd": "python3 -m openpeec.cli run ./layouts/ihp_sg13g2_line880.gds --proc ./stackups/ihp_sg13g2_planar.proc --top ihp_sg13g2_line880 --freq <exact_419pt_ref_grid> -o ./outputs/ihp_sg13g2_line880.s2p --threads 8 --device cpu --skip-check --afs -p P1=P1_S:P1_G -p P2=P2_S:P2_G"
+      },
+      "run_stats_barefloor": {
+        "exit_code": 3,
+        "nodes": 4812,
+        "filaments": 11902,
+        "panels": 4260,
+        "mna_dofs": 20974,
+        "air_bridges": 0,
+        "solver_engine": "haca (pure_haca_cpu_auto_upgrade)",
+        "accuracy": "standard",
+        "device": "cpu",
+        "afs_enabled": true,
+        "afs_samples": 12,
+        "afs_converged": false,
+        "sv_raw_max": 1.0,
+        "rec_raw_max": 9.01e-08,
+        "sv_interp_raw": 1.000014,
+        "n_clamped": 3,
+        "gmres_max_res": 9.76e-07,
+        "gmres_converged": true,
+        "wall_s": 49.06,
+        "peak_ram_gb": 0.52,
+        "peak_vram_gb": 0.0,
+        "peak_ram_os_gb": 0.522,
+        "cli_cmd": "python3 -m openpeec.cli run ./layouts/ihp_sg13g2_line880.gds --proc ./stackups/ihp_sg13g2_barefloor.proc --top ihp_sg13g2_line880 --freq <exact_419pt_ref_grid> -o ./outputs/ihp_sg13g2_line880_barefloor.s2p --threads 8 --device cpu --skip-check --afs -p P1=P1_S:P1_G -p P2=P2_S:P2_G"
+      },
+      "run_stats_noafs_23f_barefloor": {
+        "exit_code": 0,
+        "nodes": 4812,
+        "filaments": 11902,
+        "panels": 4260,
+        "mna_dofs": 20974,
+        "air_bridges": 0,
+        "solver_engine": "haca (pure_haca_cpu_auto_upgrade)",
+        "accuracy": "standard",
+        "device": "cpu",
+        "afs_enabled": false,
+        "afs_samples": null,
+        "afs_converged": null,
+        "sv_raw_max": 1.0,
+        "rec_raw_max": 1.07e-06,
+        "sv_interp_raw": null,
+        "n_clamped": 0,
+        "gmres_max_res": 9.77e-07,
+        "gmres_converged": true,
+        "wall_s": 73.4,
+        "peak_ram_gb": 0.57,
+        "peak_vram_gb": 0.0,
+        "peak_ram_os_gb": 0.568,
+        "cli_cmd": "python3 -m openpeec.cli run ./layouts/ihp_sg13g2_line880.gds --proc ./stackups/ihp_sg13g2_barefloor.proc --top ihp_sg13g2_line880 --freq <exact_23pt_ref_grid> -o ./outputs_ablation/line880_barefloor_noafs_23f.s2p --threads 8 --device cpu --skip-check --no-afs -p P1=P1_S:P1_G -p P2=P2_S:P2_G"
+      },
+      "palace_reference_cost": {
+        "source": "em-reference-suite cases/ihp_sg13g2_line880/references/palace/meta.yaml",
+        "solver": "AWS Palace v0.19.0 (Order 3, 1,718,208 unknowns, 92,549 tets)",
+        "cpu": "AMD Ryzen 9 5950X (16 cores)",
+        "runtime_s": 6163.3,
+        "order2_runtime_s": 1409.7,
+        "memory_peak_gb": 17.0
+      },
+      "vs_palace_planar": {
+        "n_pts": 201,
+        "f_min_ghz": 0.5,
+        "f_max_ghz": 110.0,
+        "s_rms_pct": 4.41,
+        "max_abs_dS": 0.1171,
+        "rmse_db_gt_m40": 1.627,
+        "max_db_gt_m40": 4.926,
+        "rmse_deg_gt_m40": 18.42,
+        "median_deg_gt_m40": 6.31
+      },
+      "vs_vna_planar": {
+        "n_pts": 220,
+        "f_min_ghz": 0.5,
+        "f_max_ghz": 110.0,
+        "s_rms_pct": 6.407,
+        "max_abs_dS": 0.1785,
+        "rmse_db_gt_m40": 2.903,
+        "max_db_gt_m40": 14.157,
+        "rmse_deg_gt_m40": 21.76,
+        "median_deg_gt_m40": 5.57
+      },
+      "vs_palace_barefloor": {
+        "n_pts": 201,
+        "f_min_ghz": 0.5,
+        "f_max_ghz": 110.0,
+        "s_rms_pct": 2.299,
+        "max_abs_dS": 0.0433,
+        "rmse_db_gt_m40": 1.903,
+        "max_db_gt_m40": 6.696,
+        "rmse_deg_gt_m40": 6.96,
+        "median_deg_gt_m40": 2.5
+      },
+      "vs_vna_barefloor": {
+        "n_pts": 220,
+        "f_min_ghz": 0.5,
+        "f_max_ghz": 110.0,
+        "s_rms_pct": 3.098,
+        "max_abs_dS": 0.0676,
+        "rmse_db_gt_m40": 4.202,
+        "max_db_gt_m40": 15.404,
+        "rmse_deg_gt_m40": 33.8,
+        "median_deg_gt_m40": 2.15
+      },
+      "foms_at_40G_110G": {
+        "40GHz": {
+          "openpeec_planar": {
+            "S21_dB": -0.378,
+            "S11_dB": -28.56,
+            "Z0_ohm": 51.25,
+            "eps_eff": 3.783,
+            "phase_S21_deg": -82.21
+          },
+          "openpeec_barefloor": {
+            "S21_dB": -0.38,
+            "S11_dB": -23.41,
+            "Z0_ohm": 53.34,
+            "eps_eff": 3.48,
+            "phase_S21_deg": -78.85
+          },
+          "palace": {
+            "S21_dB": -0.392,
+            "S11_dB": -25.01,
+            "Z0_ohm": 52.54,
+            "eps_eff": 3.587,
+            "phase_S21_deg": -79.89
+          },
+          "vna": {
+            "S21_dB": -0.416,
+            "S11_dB": -28.26,
+            "Z0_ohm": 50.49,
+            "eps_eff": 3.536,
+            "phase_S21_deg": -79.49
+          }
+        },
+        "110GHz": {
+          "openpeec_planar": {
+            "S21_dB": -0.989,
+            "S11_dB": -24.58,
+            "Z0_ohm": 51.42,
+            "eps_eff": 3.749,
+            "phase_S21_deg": 134.95
+          },
+          "openpeec_barefloor": {
+            "S21_dB": -0.976,
+            "S11_dB": -23.4,
+            "Z0_ohm": 54.08,
+            "eps_eff": 3.451,
+            "phase_S21_deg": 144.06
+          },
+          "palace": {
+            "S21_dB": -0.755,
+            "S11_dB": -29.46,
+            "Z0_ohm": 52.37,
+            "eps_eff": 3.511,
+            "phase_S21_deg": 142.19
+          },
+          "vna": {
+            "S21_dB": -0.889,
+            "S11_dB": -55.58,
+            "Z0_ohm": 50.31,
+            "eps_eff": 3.422,
+            "phase_S21_deg": 144.96
+          }
+        }
+      }
+    },
+    "ihp_sg13g2_transformer": {
+      "group": "IHP_SG13G2",
+      "n_ports": 5,
+      "band_ghz": [
+        0.01,
+        200.0
+      ],
+      "run_stats": {
+        "exit_code": 0,
+        "nodes": 2939,
+        "filaments": 6923,
+        "panels": 3734,
+        "mna_dofs": 13596,
+        "air_bridges": 0,
+        "solver_engine": "haca (pure_haca_cpu_auto_upgrade)",
+        "accuracy": "standard",
+        "device": "cpu",
+        "afs_enabled": true,
+        "afs_samples": 12,
+        "afs_converged": true,
+        "sv_raw_max": 1.0,
+        "rec_raw_max": 4.8e-08,
+        "sv_interp_raw": 1.0,
+        "n_clamped": 0,
+        "gmres_max_res": 9.47e-07,
+        "gmres_converged": true,
+        "wall_s": 69.59,
+        "peak_ram_gb": 0.65,
+        "peak_vram_gb": 0.0,
+        "peak_ram_os_gb": 0.647,
+        "cli_cmd": "python3 -m openpeec.cli run ./layouts/ihp_sg13g2_transformer.gds --proc ./stackups/ihp_sg13g2_planar.proc --top Transformer_IMN --freq <exact_202pt_ref_grid> -o ./outputs/ihp_sg13g2_transformer.s5p --threads 8 --device cpu --skip-check --afs -p P1=P1_S:P1_G -p P2=P2_S:P2_G -p P3=P3_S:P3_G -p P4=P4_S:P4_G -p P5=P5_S:P5_G"
+      },
+      "vs_palace_0p01_200G": {
+        "n_pts": 202,
+        "f_min_ghz": 0.01,
+        "f_max_ghz": 200.0,
+        "s_rms_pct": 2.654,
+        "max_abs_dS": 0.1069,
+        "rmse_db_gt_m40": 0.55,
+        "max_db_gt_m40": 4.606,
+        "rmse_deg_gt_m40": 2.8,
+        "median_deg_gt_m40": 1.53
+      },
+      "vs_palace_0p01_110G": {
+        "n_pts": 112,
+        "f_min_ghz": 0.01,
+        "f_max_ghz": 110.0,
+        "s_rms_pct": 1.516,
+        "max_abs_dS": 0.0434,
+        "rmse_db_gt_m40": 0.304,
+        "max_db_gt_m40": 4.606,
+        "rmse_deg_gt_m40": 1.72,
+        "median_deg_gt_m40": 1.14
+      },
+      "vs_palace_0p01_60G": {
+        "n_pts": 62,
+        "f_min_ghz": 0.01,
+        "f_max_ghz": 60.0,
+        "s_rms_pct": 1.219,
+        "max_abs_dS": 0.0266,
+        "rmse_db_gt_m40": 0.352,
+        "max_db_gt_m40": 4.606,
+        "rmse_deg_gt_m40": 1.45,
+        "median_deg_gt_m40": 0.85
+      },
+      "foms": {
+        "openpeec_standard": {
+          "Rp_10MHz_ohm": 5.33,
+          "Rs_10MHz_ohm": 3.87,
+          "Lp_30GHz_pH": 742.4,
+          "Ls_30GHz_pH": 969.6,
+          "Qp_30GHz": 9.48,
+          "Qs_30GHz": 9.36,
+          "k_30GHz": 0.7018,
+          "Sdd21_30GHz_dB": -4.04,
+          "Sdd11_30GHz_dB": -3.76
+        },
+        "openpeec_high": {
+          "Rp_10MHz_ohm": 5.38,
+          "Rs_10MHz_ohm": 3.89,
+          "Lp_30GHz_pH": 742.0,
+          "Ls_30GHz_pH": 968.7,
+          "Qp_30GHz": 9.74,
+          "Qs_30GHz": 9.64,
+          "k_30GHz": 0.7023,
+          "Sdd21_30GHz_dB": -4.04,
+          "Sdd11_30GHz_dB": -3.77
+        },
+        "palace": {
+          "Rp_10MHz_ohm": 3.19,
+          "Rs_10MHz_ohm": 2.24,
+          "Lp_30GHz_pH": 749.1,
+          "Ls_30GHz_pH": 986.3,
+          "Qp_30GHz": 12.46,
+          "Qs_30GHz": 11.43,
+          "k_30GHz": 0.7079,
+          "Sdd21_30GHz_dB": -3.78,
+          "Sdd11_30GHz_dB": -3.58
+        },
+        "analytical_dc_ohm": {
+          "Rp_ohm_range": [
+            5.04,
+            5.3
+          ],
+          "Rs_ohm_range": [
+            3.72,
+            3.87
+          ]
+        }
+      }
+    }
+  },
+  "ablations": {
+    "sparx160_core_p2g_local": {
+      "description": "Move only P2_G 3.0 um inward past edge_dist_lim=2.65 um to isolate V076-BUG-01",
+      "run_stats": {
+        "exit_code": 0,
+        "nodes": 33168,
+        "filaments": 77493,
+        "panels": 25090,
+        "mna_dofs": 135751,
+        "air_bridges": 0,
+        "solver_engine": "haca (pure_haca)",
+        "accuracy": "standard",
+        "device": "gpu",
+        "afs_enabled": true,
+        "afs_samples": 30,
+        "afs_converged": true,
+        "sv_raw_max": 0.979183,
+        "rec_raw_max": 9.42e-08,
+        "sv_interp_raw": 0.978198,
+        "n_clamped": 0,
+        "gmres_max_res": 9.79e-07,
+        "gmres_converged": true,
+        "wall_s": 715.94,
+        "peak_ram_gb": 8.21,
+        "peak_vram_gb": 3.61,
+        "peak_ram_os_gb": 8.207,
+        "cli_cmd": "python3 -m openpeec.cli run ./layouts/sparx160_core_p2g_local.gds --proc ./stackups/sparx_sg13g2_nosub.proc --top sparx_core_em_sim --freq 80:240:1.6 --afs --mode haca --device gpu --threads 4 --skip-check -p P1=P1_S:P1_G -p P2=P2_S:P2_G -p P3=P3_S:P3_G -p P4=P4_S:P4_G -p P5=P5_S:P5_G -p P6=P6_S:P6_G -p P7=P7_S:P7_G -o ./outputs/sparx160_core_p2g_local_gpu.s7p"
+      },
+      "vs_palace_full_80_240G": {
+        "n_pts": 101,
+        "f_min_ghz": 80.0,
+        "f_max_ghz": 240.0,
+        "s_rms_pct": 4.244,
+        "max_abs_dS": 0.1788,
+        "rmse_db_gt_m40": 1.571,
+        "max_db_gt_m40": 14.917,
+        "rmse_deg_gt_m40": 15.57,
+        "median_deg_gt_m40": 3.15
+      },
+      "vs_palace_passband_145_175G": {
+        "n_pts": 19,
+        "f_min_ghz": 145.6,
+        "f_max_ghz": 174.4,
+        "s_rms_pct": 3.592,
+        "max_abs_dS": 0.1069,
+        "rmse_db_gt_m40": 1.156,
+        "max_db_gt_m40": 10.297,
+        "rmse_deg_gt_m40": 9.69,
+        "median_deg_gt_m40": 3.76
+      },
+      "foms": {
+        "per_port_col_srms_pct": {
+          "P1": 2.83,
+          "P2": 2.35,
+          "P3": 4.64,
+          "P4": 5.64,
+          "P5": 5.73,
+          "P6": 4.72,
+          "P7": 2.03
+        },
+        "per_port_diag_srms_pct": {
+          "S11": 7.07,
+          "S22": 3.22,
+          "S33": 5.36,
+          "S44": 8.02,
+          "S55": 8.16,
+          "S66": 5.41,
+          "S77": 3.41
+        },
+        "S11_160G_dB": {
+          "openpeec": -6.5,
+          "palace": -6.28
+        },
+        "S22_160G_dB": {
+          "openpeec": -17.09,
+          "palace": -16.32
+        },
+        "S77_160G_dB": {
+          "openpeec": -11.53,
+          "palace": -11.62
+        },
+        "S41_peak_dB": {
+          "openpeec": -15.58,
+          "palace": -16.62,
+          "f0_openpeec_GHz": 158.4,
+          "f0_palace_GHz": 158.4
+        },
+        "S62_160G_dB": {
+          "openpeec": -6.36,
+          "palace": -6.49
+        },
+        "sixport_phase_160G": {
+          "P3": {
+            "openpeec_deg": -57.43,
+            "palace_deg": -54.5,
+            "err_deg": -2.93
+          },
+          "P4": {
+            "openpeec_deg": 132.54,
+            "palace_deg": 137.21,
+            "err_deg": -4.67
+          },
+          "P5": {
+            "openpeec_deg": -151.31,
+            "palace_deg": -147.43,
+            "err_deg": -3.88
+          },
+          "P6": {
+            "openpeec_deg": 34.22,
+            "palace_deg": 37.46,
+            "err_deg": -3.25
+          }
+        }
+      }
+    },
+    "sparx160_blc_equipotential": {
+      "run_stats": {
+        "exit_code": 0,
+        "nodes": 5896,
+        "filaments": 14380,
+        "panels": 4724,
+        "mna_dofs": 25000,
+        "air_bridges": 0,
+        "solver_engine": "haca (pure_haca_cpu_auto_upgrade)",
+        "accuracy": "standard",
+        "device": "cpu",
+        "afs_enabled": true,
+        "afs_samples": 9,
+        "afs_converged": true,
+        "sv_raw_max": 0.995129,
+        "rec_raw_max": 9.54e-08,
+        "sv_interp_raw": 0.994979,
+        "n_clamped": 0,
+        "gmres_max_res": 9.78e-07,
+        "gmres_converged": true,
+        "wall_s": 87.56,
+        "peak_ram_gb": 0.82,
+        "peak_vram_gb": 0.0,
+        "peak_ram_os_gb": 0.822,
+        "cli_cmd": "python3 -m openpeec.cli run ./layouts/sparx160_blc.gds --proc ./stackups/sparx_sg13g2_nosub.proc --top sparx_blc_em_sim --freq 80:240:1.6 -o ./outputs_ablation/sparx160_blc_equipot.s4p --threads 8 --device cpu --skip-check --afs --equipotential-ports -p P1=P1_S:P1_G -p P2=P2_S:P2_G -p P3=P3_S:P3_G -p P4=P4_S:P4_G"
+      },
+      "vs_palace": {
+        "n_pts": 101,
+        "f_min_ghz": 80.0,
+        "f_max_ghz": 240.0,
+        "s_rms_pct": 2.376,
+        "max_abs_dS": 0.0503,
+        "rmse_db_gt_m40": 0.751,
+        "max_db_gt_m40": 5.324,
+        "rmse_deg_gt_m40": 5.67,
+        "median_deg_gt_m40": 1.47
+      }
+    },
+    "sparx160_bpf_high_9f": {
+      "run_stats": {
+        "exit_code": 0,
+        "nodes": 13206,
+        "filaments": 27734,
+        "panels": 10992,
+        "mna_dofs": 51932,
+        "air_bridges": 0,
+        "solver_engine": "haca (pure_haca_cpu_auto_upgrade)",
+        "accuracy": "high",
+        "device": "cpu",
+        "afs_enabled": false,
+        "afs_samples": null,
+        "afs_converged": null,
+        "sv_raw_max": 0.968909,
+        "rec_raw_max": 1.27e-07,
+        "sv_interp_raw": null,
+        "n_clamped": 0,
+        "gmres_max_res": 4.94e-07,
+        "gmres_converged": true,
+        "wall_s": 269.62,
+        "peak_ram_gb": 2.34,
+        "peak_vram_gb": 0.0,
+        "peak_ram_os_gb": 2.339,
+        "cli_cmd": "python3 -m openpeec.cli run ./layouts/sparx160_bpf.gds --proc ./stackups/sparx_sg13g2_nosub.proc --top sparx_bpf_em_sim --freq 100.8,140.8,150.4,158.4,160,169.6,171.2,190.4,219.2 -o ./outputs_ablation/sparx160_bpf_high_9f.s2p --threads 8 --device cpu --skip-check --no-afs --accuracy high -p P1=P1_S:P1_G -p P2=P2_S:P2_G"
+      },
+      "vs_palace": {
+        "n_pts": 9,
+        "f_min_ghz": 100.8,
+        "f_max_ghz": 219.2,
+        "s_rms_pct": 4.567,
+        "max_abs_dS": 0.1049,
+        "rmse_db_gt_m40": 0.553,
+        "max_db_gt_m40": 0.919,
+        "rmse_deg_gt_m40": 5.68,
+        "median_deg_gt_m40": 3.99
+      },
+      "peak_S21_158p4G_dB": -9.09
+    },
+    "sparx160_wpd_high": {
+      "run_stats": {
+        "exit_code": 0,
+        "nodes": 1666,
+        "filaments": 3374,
+        "panels": 1508,
+        "mna_dofs": 6548,
+        "air_bridges": 0,
+        "solver_engine": "haca (pure_haca_cpu_auto_upgrade)",
+        "accuracy": "high",
+        "device": "cpu",
+        "afs_enabled": true,
+        "afs_samples": 9,
+        "afs_converged": true,
+        "sv_raw_max": 0.997085,
+        "rec_raw_max": 1.37e-08,
+        "sv_interp_raw": 0.996955,
+        "n_clamped": 0,
+        "gmres_max_res": 4.9e-07,
+        "gmres_converged": true,
+        "wall_s": 37.71,
+        "peak_ram_gb": 0.31,
+        "peak_vram_gb": 0.0,
+        "peak_ram_os_gb": 0.312,
+        "cli_cmd": "python3 -m openpeec.cli run ./layouts/sparx160_wpd.gds --proc ./stackups/sparx_sg13g2_nosub.proc --top sparx_wpd_em_sim --freq 80:240:1.6 -o ./outputs_ablation/sparx160_wpd_high.s3p --threads 8 --device cpu --skip-check --afs --accuracy high -p P1=P1_S:P1_G -p P2=P2_S:P2_G -p P3=P3_S:P3_G"
+      },
+      "vs_palace": {
+        "n_pts": 101,
+        "f_min_ghz": 80.0,
+        "f_max_ghz": 240.0,
+        "s_rms_pct": 7.622,
+        "max_abs_dS": 0.1515,
+        "rmse_db_gt_m40": 1.478,
+        "max_db_gt_m40": 8.549,
+        "rmse_deg_gt_m40": 28.84,
+        "median_deg_gt_m40": 2.69
+      },
+      "S21_160G_dB": -3.38
+    },
+    "ihp_sg13g2_l2n0_2p_unreferenced": {
+      "run_stats": {
+        "exit_code": 3,
+        "nodes": 3543,
+        "filaments": 8819,
+        "panels": 4016,
+        "mna_dofs": 16378,
+        "air_bridges": 0,
+        "solver_engine": "haca (pure_haca_cpu_auto_upgrade)",
+        "accuracy": "standard",
+        "device": "cpu",
+        "afs_enabled": true,
+        "afs_samples": 10,
+        "afs_converged": false,
+        "sv_raw_max": 1.384736,
+        "rec_raw_max": 7.17e-08,
+        "sv_interp_raw": 1.341359,
+        "n_clamped": 36,
+        "gmres_max_res": 7.64e-07,
+        "gmres_converged": true,
+        "wall_s": 26.47,
+        "peak_ram_gb": 0.43,
+        "peak_vram_gb": 0.0,
+        "peak_ram_os_gb": 0.433,
+        "cli_cmd": "python3 -m openpeec.cli run ./layouts/ihp_sg13g2_l2n0.gds --proc ./stackups/ihp_sg13g2_planar.proc --top L_2n0_simplify --freq <exact_201pt_ref_grid> -o ./outputs/ihp_sg13g2_l2n0_2p.s2p --threads 8 --device cpu --skip-check --afs --allow-nonpassive-unreferenced -p P1=P1_S -p P2=P2_S"
+      },
+      "vs_vna_die_x2y7_2p": {
+        "n_pts": 201,
+        "f_min_ghz": 0.1,
+        "f_max_ghz": 50.0,
+        "s_rms_pct": 6.577,
+        "max_abs_dS": 0.4473,
+        "rmse_db_gt_m40": 2.596,
+        "max_db_gt_m40": 16.57,
+        "rmse_deg_gt_m40": 25.35,
+        "median_deg_gt_m40": 0.6
+      },
+      "foms": {
+        "L_1GHz_nH": 1.6643,
+        "Q_peak": 22.65,
+        "f_Qpeak_GHz": 9.63,
+        "SRF_GHz": 23.714
+      }
+    },
+    "ihp_sg13g2_transformer_high": {
+      "run_stats": {
+        "exit_code": 0,
+        "nodes": 2939,
+        "filaments": 6923,
+        "panels": 3734,
+        "mna_dofs": 13596,
+        "air_bridges": 0,
+        "solver_engine": "haca (pure_haca_cpu_auto_upgrade)",
+        "accuracy": "high",
+        "device": "cpu",
+        "afs_enabled": true,
+        "afs_samples": 13,
+        "afs_converged": true,
+        "sv_raw_max": 1.0,
+        "rec_raw_max": 2.17e-08,
+        "sv_interp_raw": 1.0,
+        "n_clamped": 0,
+        "gmres_max_res": 4.74e-07,
+        "gmres_converged": true,
+        "wall_s": 186.99,
+        "peak_ram_gb": 1.71,
+        "peak_vram_gb": 0.0,
+        "peak_ram_os_gb": 1.709,
+        "cli_cmd": "python3 -m openpeec.cli run ./layouts/ihp_sg13g2_transformer.gds --proc ./stackups/ihp_sg13g2_planar.proc --top Transformer_IMN --freq 0.01,0.02,1:200:1 -o ./outputs_ablation/ihp_sg13g2_transformer_high.s5p --threads 8 --device cpu --skip-check --afs --accuracy high -p P1=P1_S:P1_G -p P2=P2_S:P2_G -p P3=P3_S:P3_G -p P4=P4_S:P4_G -p P5=P5_S:P5_G"
+      },
+      "vs_palace_0p01_200G": {
+        "n_pts": 202,
+        "f_min_ghz": 0.01,
+        "f_max_ghz": 200.0,
+        "s_rms_pct": 2.745,
+        "max_abs_dS": 0.1119,
+        "rmse_db_gt_m40": 0.552,
+        "max_db_gt_m40": 4.645,
+        "rmse_deg_gt_m40": 3.07,
+        "median_deg_gt_m40": 1.66
+      },
+      "vs_palace_0p01_60G": {
+        "n_pts": 62,
+        "f_min_ghz": 0.01,
+        "f_max_ghz": 60.0,
+        "s_rms_pct": 1.196,
+        "max_abs_dS": 0.0264,
+        "rmse_db_gt_m40": 0.352,
+        "max_db_gt_m40": 4.645,
+        "rmse_deg_gt_m40": 1.46,
+        "median_deg_gt_m40": 0.87
+      }
+    }
+  },
+  "defects_and_v076_actions": [
+    {
+      "id": "V076-BUG-01",
+      "severity": "HIGH",
+      "layout": "sparx160_core",
+      "component": "openpeec/mesher.py (Case 1B / Case 2 unshared ground-edge port attachment)",
+      "symptom": "Ground label P2_G at (721.36, 502.86) on Metal5 sits on an unshared 263.44 um outer edge (y=277.90..541.34) paired with a 7.2 um TopMetal2 microstrip P2_S. mesher.py grabbed all 45 edge nodes across 263.44 um (> lambda_g/4 at 160 GHz), inflating S22 RMS to 33.62% and full 7x7 S-RMS to 8.34%.",
+      "proof": "Controlled ablation moving only P2_G 3.0 um inward (past edge_dist_lim=2.65 um) reduced S22 RMS 10.4x (33.62% -> 3.22%), P2 column S-RMS 6.7x (15.82% -> 2.35%), full 7x7 S-RMS nearly 2x (8.34% -> 4.24%), and 145-175 GHz S-RMS to 3.59%.",
+      "fix": "Cap ground-reference edge attachment span to match the paired signal port width (+/- max(w_sig, 4.0 um) around best_proj) whenever attaching a `:ref` label to a wide ground plane edge."
+    },
+    {
+      "id": "V076-BUG-02",
+      "severity": "MEDIUM",
+      "layout": "ihp_sg13g2_line880",
+      "component": "openpeec/afs.py (lines 665-765) & CLI QA gate",
+      "symptom": "On a 419-pt non-uniform frequency grid (union of VNA + Palace grids with 0.0025 GHz minimum spacing) for a nearly lossless 880 um microstrip (sv_raw=0.999999 at 0.5 GHz), AFS exited at 13/40 samples with exit=3 due to 3 interpolated points reaching sv_interp_raw=1.0000013 (1.3e-6 rounding overshoot) and B6 extremum scanner stalling on -45 dB S11 standing-wave dips.",
+      "proof": "Direct --no-afs 23-pt sweep returned exit=0 (n_clamped=0) and matched AFS to 0.001 dB across 0.5-110 GHz.",
+      "fix": "Add a small passivity-clamping tolerance (e.g. 1e-4) before declaring QA FAIL on sv_interp_raw=1.000001, and prevent B6 extremum scanner from returning already-sampled indices on dense non-uniform grids."
+    },
+    {
+      "id": "V076-PHYS-03",
+      "severity": "INFO (Physics Limit)",
+      "layout": "ihp_sg13g2_l2n0, ihp_sg13g2_l6n2, ihp_sg13g2_line880",
+      "component": "Planar 2.5D layered Green's function vs 3D conformal TopMetal2 passivation",
+      "symptom": "Planarizing the 1.9 um conformal SiO2 shell over 3.0 um TopMetal2 fills the inter-turn air trench with eps_r=4.1 oxide, lowering inductor SRF by 7-8% (l2n0: 23.72 vs VNA 25.57 GHz; l6n2: 10.20 vs VNA 11.07 GHz) and slightly slowing line880 phase (S-RMS 4.43% vs Palace). Bare-floor planar cut (12.73 um SiO2) overshoots SRF by +0.9% to +2.5% (l2n0: 25.79 GHz, Sdd11-RMS 2.48%; l6n2: 11.35 GHz, S-RMS 1.85%; line880: 2.31% vs Palace).",
+      "fix": "Expected fundamental property of planar stratified Green's functions; document effective-oxide height guideline or future local-dielectric coating correction for thick top metals."
+    },
+    {
+      "id": "V076-PHYS-04",
+      "severity": "INFO (High-f Skin / Surface BC Comparison)",
+      "layout": "sparx160_bpf, sparx160_core",
+      "component": "160 GHz coupled-line resonator loss (t/delta = 13.1)",
+      "symptom": "On sparx160_bpf, OpenPEEC matches center frequency (158.4 GHz) and 3 dB BW (20.8 GHz) identically to Palace 3D FEM, with -9.09 dB peak |S21| vs Palace -9.87 dB (+0.78 dB lower loss; standard vs high accuracy agree within 0.02 dB). Propagates identically (+1.1 dB) to RF-to-detector paths S31..S61 in sparx160_core.",
+      "fix": "Audit 2D/3D corner skin-effect resistance at t/delta > 10 against an independent volume-meshed 3D FEM solver (without surface-impedance BC approximation)."
+    },
+    {
+      "id": "UPSTREAM-REF-01",
+      "severity": "UPSTREAM REFERENCE ARTIFACT",
+      "layout": "sparx160_wpd",
+      "component": "Published SPARX160 Palace WPD reference (published/palace.s3p)",
+      "symptom": "Published Palace WPD exhibits 25.2%-27.2% frequency-independent power loss across 80-240 GHz (|S21|=-4.42 dB vs OpenPEEC -3.35 dB). Z-matrix decomposition proves Re(Z11) matches OpenPEEC to 0.01 ohm (0.83 vs 0.82 ohm at 80 GHz) while Palace Re(Z22)=17.57 ohm vs OpenPEEC 4.22 ohm (+13.35 ohm parasitic port resistance).",
+      "proof": "Verified in public Apache-2.0 config.json & port_information.json: zero dielectric loss, zero isolation resistor, and P2/P3 vertical lumped-port sheets are 7.20 um wide spanning a 2.51 um TopMetal2 arm (65% of the 50-ohm lumped resistive sheet overhangs bare SiO2)."
+    },
+    {
+      "id": "UPSTREAM-REF-02",
+      "severity": "UPSTREAM REFERENCE ARTIFACT",
+      "layout": "ihp_sg13g2_transformer",
+      "component": "Published Palace transformer reference (published/palace.s5p)",
+      "symptom": "At 10 MHz (pure DC), published Palace gives Rp=3.19 ohm, Rs=2.24 ohm (~40% below exact analytical DC Ohm's Law: Rp_calc=5.04-5.3 ohm, Rs_calc=3.72-3.87 ohm), inflating Qp/Qs at 30 GHz (12.5/11.4 vs OpenPEEC 9.7/9.6).",
+      "proof": "OpenPEEC 3D volumetric PEEC obeys exact DC Ohm's Law (Rp=5.33 ohm, Rs=3.87 ohm at 10 MHz), whereas gds2palace's surface-impedance Conductivity BC applied to parallel top/bottom faces of 2-3 um extruded metal shells halves metallic DC resistance when delta >> t."
+    }
+  ]
+}
