@@ -1,3 +1,5 @@
+**English** | [简体中文](README_CN.md)
+
 # OpenPEEC v0.7.5 Open-Source Silicon Blind Benchmark Report
 ## 8 Zero-NDA On-Chip RF / Sub-THz Layouts (`SPARX160` 80–240 GHz + `IHP SG13G2`)
 
@@ -20,9 +22,10 @@ Using **OpenPEEC v0.7.5** (unmodified `python3 -m openpeec.cli run` / `openpeec 
    - `sparx160_bpf`: **4.74% S-RMS**, **0.38 dB** magnitude RMSE (> −40 dB), with an **exact center frequency (`158.4 GHz`) and 3 dB bandwidth (`20.8 GHz`, `150.4–171.2 GHz`)** match to Palace 3D FEM.
    - `sparx160_core` (135,751 MNA DOFs, 7 ports, NVIDIA RTX 4090): Raw blind run exposed a concrete v0.7.5 ground-edge port-attachment bug (`V076-BUG-01`, raw S-RMS **8.34%**). Isolating that single ground label (`P2_G` moved 3.0 µm inward) cut Port-2 `S22` RMS **10.4×** (`33.62% -> 3.22%`) and full 7×7 80–240 GHz S-RMS nearly in half to **4.24%** (**3.59%** across 145–175 GHz, all 4 RF detector peaks matching `158.4 GHz` exact, quadrature detector phase error `-2.9°` to `-4.7°`, **715.9 s / 3.61 GB VRAM**).
    - `sparx160_wpd`: Raw S-RMS **7.73%** (`2.49°` median phase error, **13.4 s / 0.17 GB RAM**), traced via Z-matrix and power-conservation decomposition to an **upstream Palace port-definition artifact** (`published/palace.s3p` suffers 25.2%–27.2% flat power loss across 80–240 GHz because its 7.2 µm P2/P3 vertical lumped-port sheets overhang the 2.51 µm TopMetal2 arms by 65%, injecting `+13.35 Ω` parasitic resistance at Ports 2–3 while `Re(Z11)` matches OpenPEEC to `0.01 Ω`).
-2. **IHP SG13G2 Silicon Correlation & 123× Speedup**:
-   - `ihp_sg13g2_transformer` (0.01–200 GHz, 5 ports): **1.22% S-RMS (0.01–60 GHz)**, **1.52% (0.01–110 GHz)**, and **2.65% (0.01–200 GHz)** vs. Palace 3D FEM (`k = 0.7018` vs. `0.7079`, `Lp = 742.4` vs. `749.1 pH`) in **69.6 s / 0.65 GB RAM**. Moreover, 10 MHz DC audit proves OpenPEEC obeys **exact DC Ohm's Law** (`Rp = 5.33 Ω`, `Rs = 3.87 Ω` vs. analytical `5.04–5.30 Ω` / `3.72–3.87 Ω`), whereas `published/palace.s5p` under-predicts DC resistance by ~40% (`3.19 Ω` / `2.24 Ω`) due to `gds2palace`'s surface-impedance boundary condition applied in parallel across top and bottom metal faces.
-   - `ihp_sg13g2_line880` (0.5–110 GHz): **2.30% S-RMS vs. AWS Palace 3D FEM** and **3.10% S-RMS vs. Measured VNA** (bare-floor planar stack), solving in **49.1–73.4 s** and **0.52–0.57 GB RAM** on 8 CPU threads — **123× faster and 33× lower memory** than the suite's reference AWS Palace v0.19.0 Order-3 run (`6,163.3 s`, `17.0 GB RAM`, `1,718,208` unknowns on 16-core Ryzen 9 5950X).
+2. **IHP SG13G2 Silicon Correlation & Verified Speed / Memory Advantage vs. AWS Palace 3D FEM**:
+   - `ihp_sg13g2_line880` (0.5–110 GHz): **2.30% S-RMS vs. AWS Palace 3D FEM** and **3.10% S-RMS vs. Measured VNA** (bare-floor planar stack), solving in **49.1 s (AFS) / 73.4 s (direct)** and **0.52–0.57 GB RAM** on 8 CPU threads (`20,974` DOFs) — **`123×` faster wall-clock (`~246×` fewer core-s), `33×` less RAM, and `82×` fewer DOFs** than the suite's converged AWS Palace v0.19.0 Order-3 run (`6,163.3 s`, `17.0 GB RAM`, `1,718,208` DOFs on 16-core Ryzen 9 5950X; also **`28.7×` faster** than Palace Order-2).
+   - `ihp_sg13g2_l6n2` (6.2 nH 4-turn spiral): **111 s / 1.18 GB RAM / 32,461 DOFs** across a wider `0.1–50 GHz` sweep on 8 CPU threads — **`4.1×–18.6×` faster, `14×–34×` less RAM, and `36×–89×` fewer DOFs** than Volker Mühlhaus's published 16-core AWS Palace v0.18 `0–14 GHz` runs (`461–2,085 s`, `16.48–39.82 GB RAM`, `1.16M–2.88M` DOFs).
+   - `ihp_sg13g2_transformer` (0.01–200 GHz, 5 ports): **1.22% S-RMS (0.01–60 GHz)**, **1.52% (0.01–110 GHz)**, and **2.65% (0.01–200 GHz)** vs. Palace 3D FEM (`k = 0.7018` vs. `0.7079`, `Lp = 742.4` vs. `749.1 pH`) in **69.6 s / 0.65 GB RAM / 13,596 DOFs**. Both our 10 MHz DC Ohm's Law audit (`Rp = 5.33 Ω`, `Rs = 3.87 Ω` vs. analytical `5.04–5.30 Ω` / `3.72–3.87 Ω`) and Volker Mühlhaus's independent 1.45M-DOF volumetric-skin `'solve_inside_skin'` Palace 0.20.0 study (`Qp = 9.53, Qs = 9.21` in `300 s`, 3-pass AMR `31 min / 21.3 GB`) confirm OpenPEEC matches the true-Q golden reference to **`0.5%` (`Qp = 9.48 vs. 9.53`)** and **`1.6%` (`Qs = 9.36 vs. 9.21`)** while using **`107×` fewer DOFs, `4.3×` less wall time (`8.6×` fewer core-s), and `~10×–33×` less RAM**.
    - `ihp_sg13g2_l2n0` & `ihp_sg13g2_l6n2` (vs. Measured Silicon VNA): OpenPEEC's planarized (`SiO2 = 15.73 µm`) and bare-floor (`SiO2 = 12.73 µm`) stacks cleanly bracket the physical 3D conformal TopMetal2 passivation (`l2n0` SRF: `23.72 < VNA 25.57 < 25.79 GHz`, bare-floor `Sdd11-RMS = 2.48%`, `Q_pk = 23.55 vs. 23.52`; `l6n2` SRF: `10.20 < VNA 11.07 < 11.35 GHz`, bare-floor `0.1–15 GHz S-RMS = 1.85%`, `L@1G = 5.033 vs. 5.009 nH`).
 3. **Zero-Cover-Up v0.7.6 Engineering Findings**: Two real OpenPEEC v0.7.5 bugs were caught and isolated with exact root causes: `V076-BUG-01` (unshared wide ground-edge over-grabbing in `openpeec/mesher.py` on `sparx160_core`) and `V076-BUG-02` (AFS `exit=3` false QA failure on ultra-low-loss lines due to `1.3e-6` passivity rounding overshoot + `B6` extremum stall on dense 419-pt non-uniform grids in `ihp_sg13g2_line880`).
 
@@ -64,11 +67,43 @@ All 8 layouts passed dry-run topology checks with **`air_bridges = 0`**, **`brok
 | `ihp_sg13g2_l6n2` (plan / bare) | VNA `ihp.s2p` | 0.1–15 GHz (162) / 0.1–50 (201) | **2.74% / 1.85%** (15G) | 0.1259 / 0.0801 | 2.65 / 1.39 dB | 0.26° / 0.53° | `L@1G=5.033/5.009 nH`, `Q_pk=15.52/15.96`, `SRF: 10.20 < VNA 11.07 < 11.35 GHz` |
 | `ihp_sg13g2_line880` (plan / bare) | Palace 3D FEM | 0.5–110 GHz (201) | **4.41%** / **2.30%** | 0.1171 / 0.0433 | 1.63 / 1.90 dB | 6.31° / 2.50° | @40G: `|S21|=-0.38/-0.39 dB`, `Z0=53.3/52.5 Ω`, `ε_eff=3.48/3.59`; **123× faster than Palace** |
 | `ihp_sg13g2_line880` (plan / bare) | VNA `ihp.s2p` | 0.5–110 GHz (220) | **6.41%** / **3.10%** | 0.1785 / 0.0676 | 2.90 / 4.20 dB | 5.57° / 2.15° | @110G: `|S21|=-0.98/-0.89 dB` (Palace `-0.76`), `∠S21=144.1°/145.0°` |
-| `ihp_sg13g2_transformer` | Palace 3D FEM | 0.01–60 / 110 / 200 GHz (202) | **1.22% / 1.52% / 2.65%** | 0.0266 / 0.0434 / 0.1069 | 0.35 / 0.30 / 0.55 dB | 0.85° / 1.14° / 1.53° | @30G: `Lp=742/749`, `Ls=970/986 pH`, `k=0.7018/0.7079`; DC `Rp=5.33 vs 3.19 Ω` (analyt. `5.2 Ω`) |
+| `ihp_sg13g2_transformer` | Palace 3D FEM | 0.01–60 / 110 / 200 GHz (202) | **1.22% / 1.52% / 2.65%** | 0.0266 / 0.0434 / 0.1069 | 0.35 / 0.30 / 0.55 dB | 0.85° / 1.14° / 1.53° | @30G: `Lp=742/749`, `Ls=970/986 pH`, `k=0.7018/0.7079`; `Qp=9.48` vs Vol-Skin golden `9.53` (`0.5%`) |
 
 ---
 
-## 3. Faithful Stackup Conversion & Port Mapping Audit
+## 3. Speed, Memory & Unknowns vs. Open-Source AWS Palace 3D FEM
+
+Every AWS Palace wall-clock time, peak RAM, and DOF number below is taken **verbatim from published upstream benchmark logs**—no unpublished numbers are extrapolated or fabricated.
+
+![OpenPEEC v0.7.5 vs. AWS Palace 3D FEM Runtime, Memory & DOF Comparison](../../assets/fig_oss_speedup_ram_vs_palace_v075_en.png)
+
+### Table 3.1 — Verified Upstream Compute Cost Comparison (OpenPEEC v0.7.5 vs. AWS Palace 3D FEM)
+
+> **Hardware Basis Disclosure**: All OpenPEEC CPU runs used **8 OpenMP threads** (AMD EPYC, `OPENBLAS_NUM_THREADS=1`). Published AWS Palace runs executed on **16-core workstations** (`ihp_sg13g2_line880`: 16-core AMD Ryzen 9 5950X, Palace v0.19.0; `ihp_sg13g2_l6n2` & `ihp_sg13g2_transformer`: 16-core workstation `hpz2`, Palace v0.18 / v0.20.0). Because OpenPEEC used half the CPU threads, core-second efficiency gains are **~2× larger** than wall-clock ratios.
+
+| Benchmark & Band | Solver / Configuration | Unknowns (DOF) | Wall-Clock Time | Peak RAM | Speedup / Savings vs. Palace | Upstream Source |
+|---|---|---:|---:|---:|---|---|
+| **`ihp_sg13g2_line880`**<br>`0.5–110 GHz` | **OpenPEEC v0.7.5** (CPU 8T, AFS / direct) | **20,974** | **49.1 s** / 73.4 s | **0.52–0.57 GB** | Baseline (`2.30%` vs Palace, `3.10%` vs VNA) | This archive |
+| | AWS Palace v0.19.0 Order-2 (16C Ryzen 9 5950X) | 589,204 | 1,409.7 s (23.5 m) | — *(unpublished)* | **`28.7×` faster**, **`28.1×` fewer DOFs** | `em-reference-suite` `line880/palace/meta.yaml` |
+| | AWS Palace v0.19.0 Order-3 *(converged ref)* | 1,718,208 | **6,163.3 s** (1h 43m) | **17.0 GB** | **`123×` faster** (`~246×` core-s), **`33×` less RAM**, **`82×` fewer DOFs** | `em-reference-suite` `line880/palace/meta.yaml` |
+| **`ihp_sg13g2_l6n2`**<br>OP `0.1–50 GHz` vs Pal `0–14 GHz` | **OpenPEEC v0.7.5** (CPU 8T, 3.6× wider band) | **32,461** | **111 s** (1m 51s) | **1.18 GB** | Baseline (`1.85%` 0.1–15G vs VNA) | This archive |
+| | AWS Palace v0.18 Vol 2 µm planar (16C `hpz2`) | 1,163,958 | 461 s (7m 41s) | 16.48 GB | **`4.1×` faster**, **`14×` less RAM**, **`36×` fewer DOFs** | `gds2palace_ihp_sg13g2` `more_accurate_models_L6n2_v2` |
+| | AWS Palace v0.18 Vol 2 µm conformal (16C) | 1,442,856 | 1,317 s (21m 57s) | 21.19 GB | **`11.9×` faster**, **`18×` less RAM**, **`44×` fewer DOFs** | `gds2palace_ihp_sg13g2` `more_accurate_models_L6n2_v2` |
+| | AWS Palace v0.18 Vol 1 µm sign-off conformal | 2,875,590 | **2,085 s** (34m 45s) | **39.82 GB** | **`18.6×` faster**, **`34×` less RAM**, **`89×` fewer DOFs** | `gds2palace_ihp_sg13g2` `more_accurate_models_L6n2_v2` |
+| **`ihp_sg13g2_transformer`**<br>`0.01–200 GHz` (5 ports) | **OpenPEEC v0.7.5** (CPU 8T, standard) | **13,596** | **69.6 s** | **0.65 GB** | Matches 1.45M-DOF Vol-Skin Q to **`0.5% / 1.6%`** (`Qp=9.48, Qs=9.36`) | This archive |
+| | AWS Palace v0.20.0 1 µm surf-imp *(Q +23–30%)* | 581,542 | 81 s | 6.0 GB | `Qp=12.43, Qs=11.34` (DC R ~40% low); **`9.2×` less RAM**, **`43×` fewer DOFs** | `gds2palace_ihp_sg13g2` `mesh_convergence_transformer` |
+| | AWS Palace v0.20.0 1 µm `'solve_inside_skin'` *(true-Q golden)* | 1,450,000 | **300 s** (5m) | — *(AMR: 21.3 GB)* | **`4.3×` faster** (`8.6×` core-s), **`107×` fewer DOFs** (`Qp=9.53, Qs=9.21, k=0.710`) | `gds2palace_ihp_sg13g2` `mesh_convergence_transformer` |
+| | AWS Palace v0.20.0 3-pass AMR (16C `hpz2`) | — | **1,860 s** (31m) | **21.3 GB** | **`26.7×` faster**, **`33×` less RAM** | `gds2palace_ihp_sg13g2` `mesh_convergence_transformer` |
+
+### Note on `SPARX160` 4-Layout Suite & `ihp_sg13g2_l2n0` (Unpublished Upstream Timings)
+
+Upstream repositories do not publish exact wall-clock seconds or peak RAM for `ihp_sg13g2_l2n0` or the 4 `SPARX160` layouts, so they are intentionally excluded from the bar chart above. For qualitative context from [`iic-jku/SG13CMOS_SPARX`](https://github.com/iic-jku/SG13CMOS_SPARX)'s own README:
+- The `wpd` (Wilkinson divider) FEM simulation is noted as the **slowest step** in its regression suite and is **skipped by default**; OpenPEEC v0.7.5 solves `sparx160_wpd` across 80–240 GHz in **`13.4 s` and `0.17 GB` RAM** on 8 CPU threads.
+- The 7-port full receiver `core` FEM simulation takes roughly **`20×` the combined runtime** of the three sub-blocks (`blc` + `bpf` + `wpd`) and is therefore **excluded from default `make all`**; OpenPEEC v0.7.5 solves all 135,751 MNA DOFs across 80–240 GHz on a single **NVIDIA RTX 4090** in **`11m 56s` (`715.9 s`) and `3.61 GB` VRAM**.
+
+---
+
+## 4. Faithful Stackup Conversion & Port Mapping Audit
 
 Every stackup `.proc` file in [`./stackups/`](./stackups/) was transcribed verbatim from the YAML stackup definitions in `milanofthe/em-reference-suite/stacks/` without tuning any material constant, thickness, or conductivity:
 
@@ -88,11 +123,11 @@ Every stackup `.proc` file in [`./stackups/`](./stackups/) was transcribed verba
 
 ---
 
-## 4. Group A Deep Dive: SPARX160 Sub-THz Silicon Suite (80–240 GHz)
+## 5. Group A Deep Dive: SPARX160 Sub-THz Silicon Suite (80–240 GHz)
 
 ![SPARX160 80-240 GHz OpenPEEC v0.7.5 vs AWS Palace 3D FEM](../../assets/fig_oss_sparx160_80_240g_v075.png)
 
-### 4.1 `sparx160_core` (7-Port 160 GHz Six-Port Receiver Core — 135,751 MNA DOFs)
+### 5.1 `sparx160_core` (7-Port 160 GHz Six-Port Receiver Core — 135,751 MNA DOFs)
 
 `sparx160_core` integrates the hairpin BPF (`P1` RF input), branch-line couplers, Wilkinson divider (`P2` LO input), four quadrature detector outputs (`P3–P6`), and the coplanar Metal1 termination port (`P7`) across a `730.9 × 772.2 µm` die area (extending to ~0.83 $\lambda_g$ at 240 GHz).
 
@@ -104,9 +139,9 @@ Every stackup `.proc` file in [`./stackups/`](./stackups/) was transcribed verba
     - `P2` column S-RMS plunged **6.7×** (`15.82% -> 2.35%`);
     - Full 7×7 80–240 GHz S-RMS dropped nearly in half (**`8.34% -> 4.24%`**), and passband (145–175 GHz) S-RMS reached **`3.59%`** (`RMSE = 1.16 dB`, `med_deg = 3.15°`);
     - All four LO-to-detector paths at 160 GHz match Palace within **`0.13–0.30 dB`** (`S32: -7.43/-7.73`, `S42: -10.42/-10.69`, `S52: -7.11/-7.33`, `S62: -6.36/-6.49 dB`), all four RF-to-detector paths peak at the **exact same frequency (`158.4 GHz`)**, the 6-port quadrature phase constellation `arg(S_k1 / S_k2)` agrees within **`-2.93°` to `-4.67°`** across `P3..P6`, and the miniature `0.62 µm` Metal1 coplanar termination port `P7` achieves **`2.03%`** column S-RMS (`S77@160G = -11.53 vs. -11.62 dB`, `0.09 dB` delta!).
-- **Remaining `+1.1 dB` RF-path delta (`S31..S61`)**: RF signal entering `P1` passes straight through the integrated hairpin BPF (`sparx160_bpf`), directly inheriting the `+0.78 dB` BPF passband loss difference analyzed in Section 4.3.
+- **Remaining `+1.1 dB` RF-path delta (`S31..S61`)**: RF signal entering `P1` passes straight through the integrated hairpin BPF (`sparx160_bpf`), directly inheriting the `+0.78 dB` BPF passband loss difference analyzed in Section 5.3.
 
-### 4.2 `sparx160_blc` (4-Port 90° Branch-Line Coupler — 25,000 MNA DOFs)
+### 5.2 `sparx160_blc` (4-Port 90° Branch-Line Coupler — 25,000 MNA DOFs)
 
 - **Exceptional D-Band / Sub-THz Correlation**: Across the full 80–240 GHz band (101 pts), OpenPEEC v0.7.5 achieves **`2.38%` complex S-RMS**, **`0.0503` max |dS|**, **`0.75 dB` RMSE (> −40 dB)**, and **`1.47°` median phase error** vs. AWS Palace 3D FEM, running in **98.4 s** and **0.82 GB RAM** on 8 CPU threads (9 AFS solves, `sv_raw_max = 0.9951`, `rec = 9.5e-8`, `n_clamped = 0`).
 - **160 GHz Coupler FoMs (OpenPEEC vs. Palace)**:
@@ -115,12 +150,12 @@ Every stackup `.proc` file in [`./stackups/`](./stackups/) was transcribed verba
   - Amplitude Imbalance `||S21| - |S31||`: `1.41` vs. `1.62 dB` | Quadrature Phase `arg(S21/S31)`: **`87.79°` vs. `86.59°`** (`+1.20°` diff!).
 - **Port-Model Ablation (`--equipotential-ports`)**: Identical to 3 decimal places (`2.376%` vs. `2.376%`), because the `7.2 µm` TopMetal2 microstrip width is below `mesher.py`'s `16.0 µm` uniform-source threshold and is already equipotential by default.
 
-### 4.3 `sparx160_bpf` (2-Port Hairpin Coupled-Line Bandpass Filter — 51,932 MNA DOFs)
+### 5.3 `sparx160_bpf` (2-Port Hairpin Coupled-Line Bandpass Filter — 51,932 MNA DOFs)
 
 - **Exact Resonant Frequency & Bandwidth Match**: OpenPEEC v0.7.5 matches Palace 3D FEM at **`f0 = 158.4 GHz`** (exact to the 1.6 GHz grid!) and **`3 dB BW = 20.8 GHz` (`150.4–171.2 GHz`, exact!)**, with full-band S-RMS = **`4.74%`** and in-band/skirt `RMSE_dB (> -40 dB) = 0.38 dB` (`max_dB = 0.89 dB`, `med_deg = 3.42°`), solved in **400.8 s / 2.20 GB RAM** (17 AFS solves, `sv_raw_max = 0.9793`, `n_clamped = 0`).
 - **Passband Loss Diagnostic (`-9.11 dB` vs. Palace `-9.87 dB`)**: Running `--accuracy high` on 9 key frequencies (`100.8–219.2 GHz`) yields **`-9.09 dB`** at 158.4 GHz (`0.02 dB` change from `standard`), confirming OpenPEEC's mesh is converged. At 160 GHz, skin depth in `3.0 µm` TopMetal2 is $\delta = 0.229\ \mu\text{m}$ ($t/\delta = 13.1$). The `+0.78 dB` lower loss in OpenPEEC (~`8%` higher resonator unloaded Q) reflects the difference between OpenPEEC's graded volumetric filament skin discretization and Palace's 2D Leontovich surface-impedance BC (run without adaptive mesh refinement) on closely coupled `2.5 µm` hairpin resonators (`V076-PHYS-04`).
 
-### 4.4 `sparx160_wpd` (3-Port Wilkinson Power Divider — 6,548 MNA DOFs)
+### 5.4 `sparx160_wpd` (3-Port Wilkinson Power Divider — 6,548 MNA DOFs)
 
 - **Raw Metrics & Upstream Reference Discovery (`UPSTREAM-REF-01`)**:
   - OpenPEEC solves `sparx160_wpd` in **13.4 s / 0.17 GB RAM** (9 AFS solves, `sv_raw_max = 0.9975`), giving physically clean divider behavior at 160 GHz: `S11 = -27.77 dB`, `S21 = -3.35 dB`, `S31 = -3.36 dB` (`0.34 dB` conductor loss beyond ideal `-3.01 dB` split), `S32 = -7.05 dB` (unterminated WPD without external isolation resistor), and `∠S21 = -88.34°` vs. Palace `-90.89°` (`2.55°` phase diff). Both `--accuracy high` (`-3.38 dB`) and `--equipotential-ports` (`-3.35 dB`) agree to `0.03 dB`.
@@ -131,11 +166,11 @@ Every stackup `.proc` file in [`./stackups/`](./stackups/) was transcribed verba
 
 ---
 
-## 5. Group B Deep Dive: IHP SG13G2 130 nm Silicon Suite
+## 6. Group B Deep Dive: IHP SG13G2 130 nm Silicon Suite
 
 ![IHP SG13G2 4-Layout OpenPEEC v0.7.5 vs VNA & Palace 3D FEM](../../assets/fig_oss_ihp_sg13g2_4layouts_v075.png)
 
-### 5.1 `ihp_sg13g2_l2n0` (2 nH Octagonal Spiral Inductor — 16,378 MNA DOFs)
+### 6.1 `ihp_sg13g2_l2n0` (2 nH Octagonal Spiral Inductor — 16,378 MNA DOFs)
 
 - **Clean Conformal-Passivation Bracketing vs. Measured Wafer VNA (`die_x2y7` & `die_x5y8`)**:
   - **VNA Wafer Spread**: `L@1G = 1.674 / 1.672 nH`, `Q_pk = 23.52 / 23.11 @ 9.05 GHz`, **`SRF = 25.565 / 25.417 GHz`**.
@@ -143,15 +178,16 @@ Every stackup `.proc` file in [`./stackups/`](./stackups/) was transcribed verba
   - **OpenPEEC Bare-Floor (`SiO2 = 12.73 µm`)**: `L@1G = 1.664 nH` (`-0.6%`), **`Q_pk = 23.55 @ 10.25 GHz` (`+0.1%` vs. VNA!)**, **`SRF = 25.794 GHz` (`+0.9%` vs. VNA!)**, **`Sdd11-RMS = 2.48%`** (`2.92%` vs. `die_x5y8`, **`11.5 s / 0.42 GB`**).
 - **1-Port Differential vs. 2-Port Unreferenced Ablation**: Running unreferenced `-p P1=P1_S -p P2=P2_S --allow-nonpassive-unreferenced` recovers the **identical** differential impedance (`L = 1.664 nH`, `Q_pk = 22.65`, `SRF = 23.714 GHz`, `Sdd11-RMS = 6.31%`) and `2-port S-RMS = 6.58%`, while exhibiting the expected unreferenced return-to-infinity passivity warning (`sv_raw_max = 1.385`), validating `em-reference-suite`'s 1-port series recommendation for floating inductors.
 
-### 5.2 `ihp_sg13g2_l6n2` (6.2 nH 4-Turn Octagonal Spiral — 32,461 MNA DOFs)
+### 6.2 `ihp_sg13g2_l6n2` (6.2 nH 4-Turn Octagonal Spiral — 32,461 MNA DOFs)
 
 - **Identical Physical Bracket Against Measured Wafer VNA (`ihp.s2p`)**:
   - **Measured VNA**: `L@1G = 5.009 nH`, `Q_pk = 15.96 @ 4.71 GHz`, **`SRF = 11.070 GHz`**.
   - **OpenPEEC Planarized (`SiO2 = 15.73 µm`)**: `L@1G = 5.040 nH` (`+0.6%`), `Q_pk = 14.72 @ 4.57 GHz`, **`SRF = 10.196 GHz`**, `0.1–15 GHz S-RMS = 2.74%` (`0.1–50 GHz = 12.95%`, dominated by post-SRF higher-order modes above `2× SRF`), **`112.2 s / 1.18 GB RAM`**.
   - **OpenPEEC Bare-Floor (`SiO2 = 12.73 µm`)**: `L@1G = 5.033 nH` (`+0.5%`), **`Q_pk = 15.52 @ 5.02 GHz` (`-2.8%`)**, **`SRF = 11.353 GHz` (`+2.5%`)**, **`0.1–15 GHz S-RMS = 1.85%`** (`0.1–50 GHz = 10.55%`, **`110.5 s / 1.18 GB RAM`**).
 - Both spirals demonstrate textbook first-principles behavior: the real 3D conformal oxide shell (`0.6 µm` sidewall coating + air trench between `3 µm`-tall TopMetal2 turns) lies squarely between the planarized (`10.20 / 23.72 GHz`) and bare-floor (`11.35 / 25.79 GHz`) planar bounds, closer to bare-floor due to the air trench dominating inter-turn fringing capacitance.
+- **Compute Comparison**: On an 8-thread CPU across `0.1–50 GHz`, OpenPEEC (`111 s / 1.18 GB / 32.5k DOFs`) is **`4.1×–18.6×` faster** and uses **`14×–34×` less RAM** than published 16-core AWS Palace v0.18 `0–14 GHz` volumetric runs (`461–2,085 s`, `16.48–39.82 GB RAM`, `1.16M–2.88M` DOFs).
 
-### 5.3 `ihp_sg13g2_line880` (880 µm TopMetal2/Metal1 Microstrip — 20,974 MNA DOFs, 0.5–110 GHz)
+### 6.3 `ihp_sg13g2_line880` (880 µm TopMetal2/Metal1 Microstrip — 20,974 MNA DOFs, 0.5–110 GHz)
 
 - **Three-Way Benchmark (OpenPEEC vs. AWS Palace 3D FEM vs. Measured Silicon VNA)**:
   - **Bare-Floor Stack**: **`2.30%` S-RMS vs. AWS Palace 3D FEM** (`201` exact pts, `med_deg = 2.50°`, `max|dS| = 0.0433`) and **`3.10%` S-RMS vs. Measured VNA** (`220` exact pts, `med_deg = 2.15°`).
@@ -161,20 +197,20 @@ Every stackup `.proc` file in [`./stackups/`](./stackups/) was transcribed verba
     - @110 GHz: `|S21| = -0.976 dB` (OpenPEEC) vs. `-0.755 dB` (Palace) vs. **`-0.889 dB` (VNA)**; `∠S21 = 144.06°` (OpenPEEC bare) vs. `142.19°` (Palace) vs. **`144.96°` (VNA)**. Direct `--no-afs` and `--accuracy high` (`-0.992 dB`) confirm the slight 100–110 GHz loss roll-off is converged substrate-mode physics in OpenPEEC's infinite silicon slab ($\lambda_{\text{Si}} = 790\ \mu\text{m}$), actually **closer to the wafer VNA (`-0.89 dB`)** than Palace's laterally truncated `±195 µm` box (`-0.76 dB`).
 - **Compute Efficiency vs. Published Palace Cost** (`cases/ihp_sg13g2_line880/references/palace/meta.yaml`):
   - **AWS Palace v0.19.0 (Order 3, 1.72M unknowns, 16-core Ryzen 9 5950X)**: **`6,163.3 s` (1.71 h)**, **`17.0 GB` RAM** (Order 2: `1,409.7 s`, 589k unknowns).
-  - **OpenPEEC v0.7.5 (H-ACA CPU, 21.0k DOFs, 8 threads)**: **`49.1 s`** (AFS) / **`73.4 s`** (23-pt direct `--no-afs`), **`0.52–0.57 GB` RAM** → **`123×` faster (vs. Order 3) and `33×` less RAM**!
+  - **OpenPEEC v0.7.5 (H-ACA CPU, 21.0k DOFs, 8 threads)**: **`49.1 s`** (AFS) / **`73.4 s`** (23-pt direct `--no-afs`), **`0.52–0.57 GB` RAM** → **`123×` faster wall-clock (`~246×` core-s) and `33×` less RAM** vs. Order 3!
 
-### 5.4 `ihp_sg13g2_transformer` (5-Port 30 GHz Center-Tapped Transformer — 13,596 MNA DOFs, 0.01–200 GHz)
+### 6.4 `ihp_sg13g2_transformer` (5-Port 30 GHz Center-Tapped Transformer — 13,596 MNA DOFs, 0.01–200 GHz)
 
 - **Broadband 200 GHz Fidelity**: Across all 25 entries of the 5×5 S-matrix (`202` exact frequencies from 10 MHz to 200 GHz), OpenPEEC achieves **`1.22%` S-RMS (0.01–60 GHz)**, **`1.52%` (0.01–110 GHz)**, and **`2.65%` (0.01–200 GHz)** (`0.55 dB` RMSE, `1.53°` median phase error) in **69.6 s / 0.65 GB RAM** (`sv_raw_max = 1.000000`, `rec = 4.8e-8`, `n_clamped = 0`). Running `--accuracy high` (`187.4 s / 1.71 GB`) confirms full convergence (`1.19%` over 0.01–60 GHz, `1.48%` over 0.01–110 GHz, `2.75%` over 0.01–200 GHz).
 - **30 GHz Transformer FoMs**: `Lp = 742.4 pH` vs. Palace `749.1 pH` (`-0.9%`), `Ls = 969.6 pH` vs. `986.3 pH` (`-1.7%`), **`k = 0.7018` vs. `0.7079` (`-0.86%`)**, `|Sdd21| = -4.04` vs. `-3.78 dB`.
-- **DC Ohm's Law Proof (`UPSTREAM-REF-02`)**: At 30 GHz, OpenPEEC yields `Qp = 9.48` (`9.74` high) / `Qs = 9.36` (`9.64` high) vs. Palace `12.46` / `11.43`. Inspecting **10 MHz (pure DC)** reveals the exact cause:
-  - **Analytical Ohm's Law ($R = \rho L / A$) from GDS polygons**: Primary (`TM1` `3.95 Ω` + `M5` underpass `0.80 Ω` + `2×TopVia1` `0.29 Ω` + bends) = **`5.04–5.30 Ω`**; Secondary (`TM2` `2.85 Ω` + `TM1` underpass `0.12 Ω` + `2×TopVia2` `0.74 Ω` + bends) = **`3.72–3.87 Ω`**.
-  - **OpenPEEC v0.7.5 @ 10 MHz**: **`Rp = 5.33 Ω`**, **`Rs = 3.87 Ω`** — **exact agreement with DC Ohm's Law**!
-  - **Published Palace (`published/palace.s5p`) @ 10 MHz**: **`Rp = 3.19 Ω`**, **`Rs = 2.24 Ω`** — **~40% below DC Ohm's Law**, because `gds2palace` applies the `Conductivity` surface-impedance BC with thickness `t` independently to parallel top and bottom faces of extruded metal boxes, roughly halving metallic sheet resistance when $\delta \gg t$ (while volume-meshed vias retain exact resistance: `0.74 + 2.85/2 ≈ 2.17 Ω ≈ 2.24 Ω`).
+- **DC Ohm's Law Proof & Upstream 1.45M-DOF Volumetric-Skin Confirmation (`UPSTREAM-REF-02`)**:
+  - At 30 GHz, OpenPEEC yields **`Qp = 9.48`** (`9.74` high) / **`Qs = 9.36`** (`9.64` high) vs. `published/palace.s5p` `12.46` / `11.43`.
+  - **10 MHz Pure-DC Audit**: Analytical Ohm's Law ($R = \rho L / A$) from GDS polygons gives Primary = **`5.04–5.30 Ω`** and Secondary = **`3.72–3.87 Ω`**. **OpenPEEC v0.7.5 @ 10 MHz gives `Rp = 5.33 Ω`, `Rs = 3.87 Ω` (exact DC Ohm's Law)**, whereas `published/palace.s5p` gives `Rp = 3.19 Ω`, `Rs = 2.24 Ω` (~40% low because `gds2palace`'s surface-impedance BC applies sheet resistance in parallel to top and bottom faces of extruded metal boxes when $\delta \gg t$).
+  - **Independent Upstream Confirmation (`VolkerMuehlhaus/gds2palace_ihp_sg13g2`, `mesh_convergence_transformer/README.md`)**: When the upstream author replaced Palace's 1 µm surface-impedance model (`581,542` DOFs, `81 s`, `6.0 GB`, `Qp = 12.43, Qs = 11.34`) with full volumetric conductor meshing (`'solve_inside_skin'` at 1 µm, **`1,450,000` DOFs, `300 s`** on 16-core `hpz2`; 3-pass AMR **`31 min / 21.3 GB`**), Palace's true-Q reference dropped straight to **`Qp = 9.53, Qs = 9.21, Lp = 0.753 nH, k = 0.710`**—matching OpenPEEC's **13.6k-DOF, `69.6 s`, `0.65 GB`** result to **`0.5%` on `Qp`** and **`1.6%` on `Qs`**!
 
 ---
 
-## 6. Controlled Ablation Summary
+## 7. Controlled Ablation Summary
 
 | Ablation Run | Baseline Comparison | Result | Key Takeaway |
 |---|---|---|---|
@@ -184,12 +220,12 @@ Every stackup `.proc` file in [`./stackups/`](./stackups/) was transcribed verba
 | `sparx160_bpf_high_9f` | vs. default standard | Peak `|S21|`: `-9.09` vs. `-9.11 dB` | `0.02 dB` mesh convergence; `+0.78 dB` gap is volumetric vs. surface-BC skin loss |
 | `line880_noafs_23f` (bare/plan) | vs. 419-pt AFS | `exit=0` (`n_clamped=0`), `0.001 dB` match | Confirms `V076-BUG-02` is purely an AFS QA/stopping bug, not solver error |
 | `line880_planar_high_12f` | vs. standard | `@110G |S21|: -0.992 vs -0.989 dB` | Confirms 100–110 GHz substrate-mode roll-off is converged physics |
-| `ihp_sg13g2_transformer_high` | vs. standard | `S-RMS(60G): 1.19% vs 1.22%`; `Qp: 9.74 vs 9.48` | Fully converged; confirms DC Ohm's Law proof |
+| `ihp_sg13g2_transformer_high` | vs. standard | `S-RMS(60G): 1.19% vs 1.22%`; `Qp: 9.74 vs 9.48` | Fully converged; matches 1.45M-DOF Vol-Skin golden Q |
 | `ihp_sg13g2_l2n0_2p` | vs. 1-port series | `L=1.664 nH`, `SRF=23.714 GHz` (identical `Zdiff`) | Unreferenced 2p has `sv_raw=1.385` (return-to-infinity); 1p series strictly passive |
 
 ---
 
-## 7. Honest Defect Audit & Actionable `v0.7.6` Roadmap
+## 8. Honest Defect Audit & Actionable `v0.7.6` Roadmap
 
 > [!WARNING]
 > Two genuine OpenPEEC v0.7.5 bugs (`V076-BUG-01`, `V076-BUG-02`) and two physical modeling boundaries (`V076-PHYS-03`, `V076-PHYS-04`) were surfaced by this blind suite. None were masked or fitted.
@@ -207,18 +243,18 @@ Every stackup `.proc` file in [`./stackups/`](./stackups/) was transcribed verba
 
 ---
 
-## 8. Reproduction Guide, Archive Contents & Upstream Attribution
+## 9. Reproduction Guide, Archive Contents & Upstream Attribution
 
-### 8.1 Files in This Benchmark Archive
+### 9.1 Files in This Benchmark Archive
 
-- [`README.md`](./README.md) — This full 8-layout blind benchmark report.
+- [`README.md`](./README.md) / [`README_CN.md`](./README_CN.md) — Full 8-layout blind benchmark report (English & Simplified Chinese).
 - [`oss_8layouts_v075_summary.json`](./oss_8layouts_v075_summary.json) — Machine-readable JSON containing exact CLI flags, mesh/DOF counts, solver & AFS telemetry, unclamped passivity (`sv_raw_max`), pre-symmetrization reciprocity (`rec_raw_max`), and quantitative comparisons across all 8 layouts and ablations.
 - [`stackups/sparx_sg13g2_nosub.proc`](./stackups/sparx_sg13g2_nosub.proc) — Open-source IHP SG13G2 BEOL stackup without silicon substrate (transcribed from `milanofthe/em-reference-suite` `stacks/sparx_sg13g2_nosub.yaml`).
 - [`stackups/ihp_sg13g2_planar.proc`](./stackups/ihp_sg13g2_planar.proc) — Open-source IHP SG13G2 130 nm BEOL + 183.75 µm silicon stackup, planarized passivation bound (transcribed from `stacks/ihp_sg13g2.yaml` and `stacks/ihp_sg13g2_transformer.yaml`).
 - [`stackups/ihp_sg13g2_barefloor.proc`](./stackups/ihp_sg13g2_barefloor.proc) — Open-source IHP SG13G2 bare-floor `SiO2 = 12.7303 µm` bound (transcribed from `stacks/ihp_sg13g2.yaml`) for planar-vs-conformal passivation bracketing.
-- High-resolution 300 DPI figures: [`../../assets/fig_oss_sparx160_80_240g_v075.png`](../../assets/fig_oss_sparx160_80_240g_v075.png) and [`../../assets/fig_oss_ihp_sg13g2_4layouts_v075.png`](../../assets/fig_oss_ihp_sg13g2_4layouts_v075.png).
+- High-resolution 300 DPI figures: [`../../assets/fig_oss_speedup_ram_vs_palace_v075_en.png`](../../assets/fig_oss_speedup_ram_vs_palace_v075_en.png), [`../../assets/fig_oss_sparx160_80_240g_v075.png`](../../assets/fig_oss_sparx160_80_240g_v075.png), and [`../../assets/fig_oss_ihp_sg13g2_4layouts_v075.png`](../../assets/fig_oss_ihp_sg13g2_4layouts_v075.png).
 
-### 8.2 Step-by-Step Reproduction
+### 9.2 Step-by-Step Reproduction
 
 1. **Install OpenPEEC v0.7.5 & compile ABI `v705` C++/OpenMP kernels**:
    ```bash
@@ -233,7 +269,7 @@ Every stackup `.proc` file in [`./stackups/`](./stackups/) was transcribed verba
    git clone https://github.com/milanofthe/em-reference-suite.git
    ```
    Each case directory `em-reference-suite/cases/<case_name>/` provides the unmodified `layout.gds`, port coordinates & `ignore_layers` in `case.yaml`, and open-source reference Touchstone files under `references/palace/` and `references/measured/`.
-3. **Add GDS text labels at `case.yaml` port midpoints** (zero conductor polygon edits; see Section 3 for the `sparx160_wpd`, `sparx160_core` `P7`, and `ihp_sg13g2_l2n0` port-mapping details) and run `openpeec` directly against the `.proc` files in [`./stackups/`](./stackups/). Representative commands from [`oss_8layouts_v075_summary.json`](./oss_8layouts_v075_summary.json):
+3. **Add GDS text labels at `case.yaml` port midpoints** (zero conductor polygon edits; see Section 4 for the `sparx160_wpd`, `sparx160_core` `P7`, and `ihp_sg13g2_l2n0` port-mapping details) and run `openpeec` directly against the `.proc` files in [`./stackups/`](./stackups/). Representative commands from [`oss_8layouts_v075_summary.json`](./oss_8layouts_v075_summary.json):
    ```bash
    # Example 1: SPARX160 90-deg Branch-Line Coupler (80-240 GHz, 8-thread CPU, ~98 s)
    python3 -m openpeec.cli run ./layouts/sparx160_blc.gds \
@@ -265,12 +301,12 @@ Every stackup `.proc` file in [`./stackups/`](./stackups/) was transcribed verba
      -o ./outputs/ihp_sg13g2_line880_barefloor.s2p
    ```
 
-### 8.3 Upstream Open-Source Projects & Licenses
+### 9.3 Upstream Open-Source Projects & Licenses
 
 | Upstream Project | Role in Benchmark | License |
 |---|---|---|
-| [`milanofthe/em-reference-suite`](https://github.com/milanofthe/em-reference-suite) | Standardized 8-layout silicon benchmark suite, YAML stackups & curated reference datasets | Open-source benchmark aggregator |
+| [`milanofthe/em-reference-suite`](https://github.com/milanofthe/em-reference-suite) | Standardized 8-layout silicon benchmark suite, YAML stackups, Palace `line880` timing logs & curated reference datasets | Open-source benchmark aggregator |
 | [`iic-jku/SG13CMOS_SPARX`](https://github.com/iic-jku/SG13CMOS_SPARX) | 160 GHz sub-THz six-port receiver passive layouts (`core`, `blc`, `bpf`, `wpd`) | Apache-2.0 / SHL-2.1 |
 | [`IHP-GmbH/IHP-Open-PDK`](https://github.com/IHP-GmbH/IHP-Open-PDK) | IHP SG13G2 130 nm SiGe BiCMOS open PDK stackup parameters & measured silicon data | Apache-2.0 |
-| [`VolkerMuehlhaus/gds2palace_ihp_sg13g2`](https://github.com/VolkerMuehlhaus/gds2palace_ihp_sg13g2) | Open-source IHP SG13G2 passive GDS layouts (`l2n0`, `l6n2`, `line880`, `transformer`) & Palace workflows | GPL-3.0 |
+| [`VolkerMuehlhaus/gds2palace_ihp_sg13g2`](https://github.com/VolkerMuehlhaus/gds2palace_ihp_sg13g2) | Open-source IHP SG13G2 passive GDS layouts (`l2n0`, `l6n2`, `line880`, `transformer`), Palace `l6n2` & `transformer` volumetric-skin timing/RAM benchmarks | GPL-3.0 |
 | [`awslabs/palace`](https://github.com/awslabs/palace) | Open-source 3D finite-element EM solver generating all 3D FEM reference S-parameters | Apache-2.0 |

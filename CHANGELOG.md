@@ -1,3 +1,5 @@
+**English** | [简体中文](CHANGELOG_CN.md)
+
 # Changelog
 
 All notable changes to **OpenPEEC** are documented in this file.

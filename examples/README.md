@@ -1,3 +1,5 @@
+**English** | [简体中文](README_CN.md)
+
 # OpenPEEC v0.7.5 Open-Source Examples (IHP SG13G2, Apache-2.0)
 
 All files in this directory are derived from the 100% open-source **IHP SG13G2** BiCMOS PDK (Apache-2.0 License) with **zero proprietary foundry content**.

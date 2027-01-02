@@ -1,5 +1,7 @@
 <div align="center">
 
+<p><strong>English</strong> &nbsp;|&nbsp; <a href="README_CN.md">简体中文</a></p>
+
 # OpenPEEC
 
 **Full-Wave 2.5D/3D PEEC/MPIE Electromagnetic Solver for RF, mmWave, Sub-THz & Analog IC**  
@@ -156,9 +158,28 @@ python3 demos/plot_social_showcase.py --lang both
 
 To validate **OpenPEEC v0.7.5** end-to-end without tuning any stackup parameter or masking edge cases, we executed an independent blind benchmark across all **8 open-source, zero-NDA silicon passive layouts** in [`milanofthe/em-reference-suite`](https://github.com/milanofthe/em-reference-suite) — spanning **SPARX160 80–240 GHz sub-THz passives** (4 layouts up to 135.8k MNA DOFs) and **IHP SG13G2 130 nm SiGe BiCMOS passives** (4 layouts across 0.01–200 GHz) — compared strictly against **measured silicon wafer VNA data** and **open-source [`awslabs/palace`](https://github.com/awslabs/palace) 3D FEM**.
 
-- **Full Report, Ablations & Reproduction Guide**: [`docs/benchmarks/em_reference_suite_v075/README.md`](docs/benchmarks/em_reference_suite_v075/README.md)
+- **Full Report, Ablations & Reproduction Guide**: [`docs/benchmarks/em_reference_suite_v075/README.md`](docs/benchmarks/em_reference_suite_v075/README.md) ([简体中文](docs/benchmarks/em_reference_suite_v075/README_CN.md))
 - **Open-Source `.proc` Stackups**: [`docs/benchmarks/em_reference_suite_v075/stackups/`](docs/benchmarks/em_reference_suite_v075/stackups/) (`sparx_sg13g2_nosub.proc`, `ihp_sg13g2_planar.proc`, `ihp_sg13g2_barefloor.proc`)
 - **Machine-Readable Telemetry & Metrics JSON**: [`docs/benchmarks/em_reference_suite_v075/oss_8layouts_v075_summary.json`](docs/benchmarks/em_reference_suite_v075/oss_8layouts_v075_summary.json)
+
+### Speed, Memory & Unknowns vs. Open-Source AWS Palace 3D FEM
+
+Strictly using **verified published upstream measurements** (zero extrapolated timings; OpenPEEC CPU runs on **8 OpenMP threads**, AWS Palace runs on **16-core workstations**):
+
+<div align="center">
+<img src="docs/assets/fig_oss_speedup_ram_vs_palace_v075_en.png" alt="OpenPEEC v0.7.5 vs. Open-Source AWS Palace 3D FEM Runtime, Memory & DOF Comparison" width="96%"/>
+</div>
+
+<br/>
+
+| Benchmark & Band | OpenPEEC v0.7.5 (8-thread CPU) | Published AWS Palace 3D FEM (16-core Workstations) | Verified Advantage & Accuracy Notes |
+|---|---|---|---|
+| **`ihp_sg13g2_line880`**<br>`0.5–110 GHz` | `20,974` DOF · **`49.1 s`** (AFS) / `73.4 s` (direct)<br>**`0.52–0.57 GB`** RAM | Order-2: `589k` DOF, `1,409.7 s`<br>Order-3 (converged): `1.72M` DOF, **`6,163.3 s`**, **`17.0 GB`** | **`123×` faster** (`~246×` core-s), **`33×` less RAM**, **`82×` fewer DOFs** vs. Order-3 (`28.7×` faster vs. Order-2); **`2.30%`** vs. Palace, **`3.10%`** vs. VNA |
+| **`ihp_sg13g2_l6n2`**<br>OP `0.1–50 GHz` vs Pal `0–14 GHz` | `32,461` DOF · **`111 s`** *(3.6× wider band)*<br>**`1.18 GB`** RAM | Vol 2 µm planar: `1.16M` DOF, `461 s`, `16.48 GB`<br>Vol 2 µm conformal: `1.44M` DOF, `1,317 s`, `21.19 GB`<br>Vol 1 µm sign-off: `2.88M` DOF, **`2,085 s`**, **`39.82 GB`** | **`4.1×–18.6×` faster**, **`14×–34×` less RAM**, **`36×–89×` fewer DOFs** across a 3.6× wider sweep; **`1.85%`** (0.1–15G) vs. VNA |
+| **`ihp_sg13g2_transformer`**<br>`0.01–200 GHz` (5 ports) | `13,596` DOF · **`69.6 s`**<br>**`0.65 GB`** RAM | Surf-Imp 1 µm *(Q +23–30%)*: `582k` DOF, `81 s`, `6.0 GB` (`Qp=12.43`)<br>Vol-Skin `'solve_inside_skin'` 1 µm *(true-Q golden)*: `1.45M` DOF, **`300 s`** (`Qp=9.53, Qs=9.21`); 3-pass AMR **`31 min / 21.3 GB`** | Matches 1.45M-DOF Vol-Skin golden Q to **`0.5%` (`Qp=9.48 vs. 9.53`) & `1.6%` (`Qs=9.36 vs. 9.21`)** with **`107×` fewer DOFs, `4.3×` faster (`8.6×` core-s), `~10×–33×` less RAM** |
+| **`SPARX160` (4 layouts) & `l2n0`** | `wpd`: **`13.4 s / 0.17 GB`** (CPU 8T)<br>`core` (135.8k DOF): **`11m 56s / 3.61 GB VRAM`** (RTX 4090) | Upstream exact timings unpublished (`SG13CMOS_SPARX` README notes `wpd` is slowest regression step / skipped by default, and `core` takes `~20×` the 3 sub-blocks combined / excluded from `make all`) | Transparently excluded from bar chart; full 8-layout telemetry in `oss_8layouts_v075_summary.json` |
+
+### S-Parameter & RF FoM Visual Validation (All 8 Layouts)
 
 <div align="center">
 <img src="docs/assets/fig_oss_sparx160_80_240g_v075.png" alt="OpenPEEC v0.7.5 Blind Benchmark — SPARX160 Sub-THz Silicon Suite (80–240 GHz)" width="96%"/>
@@ -187,7 +208,7 @@ To validate **OpenPEEC v0.7.5** end-to-end without tuning any stackup parameter 
 
 ### Transparently Disclosed Known Issues Scheduled for `v0.7.6`
 
-This blind benchmark surfaced **2 real bugs in `v0.7.5`**, both reproduced cleanly and scheduled for fix in **`v0.7.6`** (see [Section 7 of the full report](docs/benchmarks/em_reference_suite_v075/README.md#7-honest-defect-audit--actionable-v076-roadmap)):
+This blind benchmark surfaced **2 real bugs in `v0.7.5`**, both reproduced cleanly and scheduled for fix in **`v0.7.6`** (see [Section 8 of the full report](docs/benchmarks/em_reference_suite_v075/README.md#8-honest-defect-audit--actionable-v076-roadmap)):
 
 1. **`V076-BUG-01` (HIGH — `openpeec/mesher.py` unshared ground-edge port over-grabbing)**: On `sparx160_core`, ground label `P2_G` sits within `0.10 µm` of an unshared `263.44 µm` Metal5 ground-plane boundary, causing `mesher.py` Case 1B/Case 2 to distribute `P2_G` across 45 nodes (`> λ_g/4` at 160 GHz) instead of matching the `7.2 µm` signal port width (`S22` RMS `33.62%`). Moving `P2_G` `3.0 µm` inward restores local attachment and cuts `S22` RMS **10.4×** (`3.22%`) and full 7×7 S-RMS from `8.34%` to `4.24%`. **Fix for `v0.7.6`**: cap `:ref` ground-edge attachment span to the paired signal-port width window.
 2. **`V076-BUG-02` (MEDIUM — `openpeec/afs.py` & CLI QA gate on ultra-low-loss dense non-uniform grids)**: On `ihp_sg13g2_line880` (`sv_raw = 0.999999` near 0.5 GHz, 419-pt non-uniform grid), a `1.3e-6` rational-fit rounding wiggle (`sv_interp_raw = 1.0000013`) triggers `n_clamped = 3` and hard `exit = 3` QA failure while the `B6` extremum scanner stalls on `-45 dB` `|S11|` dips. Direct `--no-afs` exits cleanly (`exit = 0`, `n_clamped = 0`) and agrees to `0.001 dB`. **Fix for `v0.7.6`**: allow a small numerical passivity-rounding epsilon (`1e-4`) before failing QA on near-lossless clamped points and guard `B6` against re-selecting already-sampled indices.
@@ -238,8 +259,8 @@ flowchart LR
 
 ```text
 OpenPEEC/
-├── README.md                          # Project overview, benchmarks & quick start
-├── CHANGELOG.md                       # Release changelog (v0.7.5, v0.7.3)
+├── README.md / README_CN.md           # Bilingual project overview, benchmarks & quick start
+├── CHANGELOG.md / CHANGELOG_CN.md     # Bilingual release changelog (v0.7.5, v0.7.3)
 ├── LICENSE                            # Apache License 2.0
 ├── pyproject.toml                     # PEP 621 packaging & `openpeec` CLI entry point
 ├── requirements.txt                   # Core Python dependencies (+ optional CuPy/Matplotlib)
@@ -264,24 +285,25 @@ OpenPEEC/
 │   ├── test_p1_regression.py          # 48 self-contained P1/P2/performance/QA unit tests
 │   └── test_review_5findings.py       # 13 self-contained code-review (A1-A5) regression tests
 ├── docs/
-│   ├── USER_GUIDE.md                  # Full CLI, QA exit code 3 & workflow guide
-│   ├── CODE_READING_GUIDE.md          # Developer architecture & math map
-│   ├── assets/                        # 300 DPI bilingual showcase posters & blind benchmark plots
+│   ├── USER_GUIDE.md / USER_GUIDE_CN.md               # Bilingual CLI, QA exit code 3 & workflow guide
+│   ├── CODE_READING_GUIDE.md / CODE_READING_GUIDE_CN.md # Bilingual architecture & math map
+│   ├── assets/                                        # 300 DPI EN/ZH showcase posters & benchmark plots
 │   └── benchmarks/
-│       └── em_reference_suite_v075/   # 8-layout open-source silicon blind benchmark report, JSON & .proc stackups
-├── examples/                          # Lightweight 2-device quick-start examples (IHP SG13G2)
-└── demos/                             # Complete 4-benchmark IHP SG13G2 verification suite
+│       └── em_reference_suite_v075/                   # Bilingual 8-layout blind benchmark report, JSON & .proc stackups
+├── examples/                                          # Lightweight 2-device quick-start examples (IHP SG13G2, EN/ZH)
+└── demos/                                             # Complete 4-benchmark IHP SG13G2 verification suite (EN/ZH)
 ```
 
 ---
 
 ## Documentation / 文档导航
 
-- **[Changelog (`CHANGELOG.md`)](CHANGELOG.md)** — Detailed release notes for `v0.7.5` and `v0.7.3`.
-- **[User Guide (`docs/USER_GUIDE.md`)](docs/USER_GUIDE.md)** — Installation, `v0.7.5` upgrades, honest QA (`sv_raw_max`, `rec_raw_max`, exit code `3`), `--accuracy standard|high`, `--equipotential-ports`, CLI reference table, and troubleshooting.
-- **[Code Reading Guide (`docs/CODE_READING_GUIDE.md`)](docs/CODE_READING_GUIDE.md)** — Complete dataflow diagram, module-by-module index, MNA equations, auto-routing logic, and regression testing guide.
-- **[Open-Source Demo Suite (`demos/README.md`)](demos/README.md)** — Detailed setup, hardware disclosures, honest QA gate, and reproduction commands for all 4 IHP SG13G2 benchmarks.
-- **[8-Layout Open-Source Silicon Blind Benchmark (`docs/benchmarks/em_reference_suite_v075/README.md`)](docs/benchmarks/em_reference_suite_v075/README.md)** — Complete `SPARX160` (80–240 GHz) and `IHP SG13G2` (0.01–200 GHz) blind benchmark report, ablations, `v0.7.6` defect roadmap, sanitized telemetry JSON, and open-source [`.proc` stackups (`docs/benchmarks/em_reference_suite_v075/stackups/`)](docs/benchmarks/em_reference_suite_v075/stackups/).
+- **[Changelog (`CHANGELOG.md`)](CHANGELOG.md)** ([简体中文](CHANGELOG_CN.md)) — Detailed release notes for `v0.7.5` and `v0.7.3`.
+- **[User Guide (`docs/USER_GUIDE.md`)](docs/USER_GUIDE.md)** ([简体中文](docs/USER_GUIDE_CN.md)) — Installation, `v0.7.5` upgrades, honest QA (`sv_raw_max`, `rec_raw_max`, exit code `3`), `--accuracy standard|high`, `--equipotential-ports`, CLI reference table, and troubleshooting.
+- **[Code Reading Guide (`docs/CODE_READING_GUIDE.md`)](docs/CODE_READING_GUIDE.md)** ([简体中文](docs/CODE_READING_GUIDE_CN.md)) — Complete dataflow diagram, module-by-module index, MNA equations, auto-routing logic, and regression testing guide.
+- **[Open-Source Demo Suite (`demos/README.md`)](demos/README.md)** ([简体中文](demos/README_CN.md)) — Detailed setup, hardware disclosures, honest QA gate, and reproduction commands for all 4 IHP SG13G2 benchmarks.
+- **[Quick-Start Examples (`examples/README.md`)](examples/README.md)** ([简体中文](examples/README_CN.md)) — Lightweight IHP SG13G2 spiral inductor & MIM capacitor quick-start examples.
+- **[8-Layout Open-Source Silicon Blind Benchmark (`docs/benchmarks/em_reference_suite_v075/README.md`)](docs/benchmarks/em_reference_suite_v075/README.md)** ([简体中文](docs/benchmarks/em_reference_suite_v075/README_CN.md)) — Complete `SPARX160` (80–240 GHz) and `IHP SG13G2` (0.01–200 GHz) blind benchmark report, AWS Palace speed/RAM/DOF comparison, ablations, `v0.7.6` defect roadmap, sanitized telemetry JSON, and open-source [`.proc` stackups (`docs/benchmarks/em_reference_suite_v075/stackups/`)](docs/benchmarks/em_reference_suite_v075/stackups/).
 
 ---
 
