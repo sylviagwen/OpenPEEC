@@ -1,0 +1,65 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openpeec"
+version = "0.7.3"
+description = "Full-wave 2.5D/3D PEEC/MPIE electromagnetic solver for RF, mmWave, and analog IC (single-device to full-chip GPU FMM + strictly-passive AFS)"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.8"
+authors = [
+    {name = "Sylvia Gwen"},
+]
+keywords = [
+    "electromagnetic",
+    "PEEC",
+    "MPIE",
+    "RFIC",
+    "mmWave",
+    "sub-THz",
+    "EDA",
+    "GDSII",
+    "FMM",
+    "S-parameters",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: C++",
+    "Topic :: Scientific/Engineering :: Electronic Design Automation (EDA)",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+dependencies = [
+    "numpy>=1.22",
+    "scipy>=1.9",
+    "gdstk>=0.9.40",
+]
+
+[project.optional-dependencies]
+gpu = [
+    "cupy-cuda12x>=12.0",
+]
+plot = [
+    "matplotlib>=3.6",
+    "fonttools>=4.38",
+]
+
+[project.scripts]
+openpeec = "openpeec.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/sylviagwen/OpenPEEC"
+Repository = "https://github.com/sylviagwen/OpenPEEC"
+Issues = "https://github.com/sylviagwen/OpenPEEC/issues"
+
+[tool.setuptools.packages.find]
+include = ["openpeec*"]
+
+[tool.setuptools.package-data]
+openpeec = ["kernels/*.cpp", "kernels/build.sh"]

@@ -1,0 +1,38 @@
+# Compiled C++ / OpenMP / CUDA shared libraries and objects
+*.so
+*.o
+*.a
+*.dylib
+*.dll
+*.pyd
+openpeec/kernels/prebuilt/
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+venvs/
+env/
+
+# Packaging / build artifacts
+build/
+dist/
+*.egg-info/
+.eggs/
+wheels/
+
+# Runtime outputs & scratch files
+out_openpeec.s*p
+*.log
+tmp/
+.tmp/
+*.tmp
+.DS_Store
+Thumbs.db

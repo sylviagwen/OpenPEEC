@@ -1,0 +1,12 @@
+# Core runtime dependencies (CPU OpenMP mode)
+numpy>=1.22
+scipy>=1.9
+gdstk>=0.9.40
+
+# Optional: NVIDIA CUDA GPU acceleration (required for --mode fmm and GPU Dense/H-ACA)
+# Install the wheel matching your host CUDA toolkit, e.g.:
+# cupy-cuda12x>=12.0
+
+# Optional: Regenerating 300 DPI showcase charts in demos/plot_social_showcase.py
+# matplotlib>=3.6
+# fonttools>=4.38

@@ -1,0 +1,111 @@
+{
+  "schema_version": "1.1",
+  "pdk": "IHP SG13G2 (130nm SiGe BiCMOS, Apache-2.0 Open-PDK)",
+  "openpeec_version": "0.7.3",
+  "hardware": {
+    "openpeec_gpu": "1x RTX 4090 GPU (24 GB VRAM) + 4-Core Host CPU",
+    "openpeec_cpu": "4-Core Desktop CPU (OpenMP, CPU-only)"
+  },
+  "ihp_70_suite": {
+    "tier_a_pass": 20,
+    "tier_a_total": 20,
+    "tier_b_pass": 50,
+    "tier_b_total": 50,
+    "total_pass": 70,
+    "total_cases": 70,
+    "air_bridges": 0,
+    "broken_bridges": 0,
+    "open_ports": 0,
+    "max_rec_raw": 6.1e-07,
+    "n_clamped": 0,
+    "p0_unit_tests_pass": 18,
+    "p0_unit_tests_total": 18
+  },
+  "demos": {
+    "demo_01_silicon_spiral_vna": {
+      "name": "6.2 nH Real Fabricated Silicon Spiral Inductor",
+      "freqs_ghz": [0.5, 14.0],
+      "n_freqs": 28,
+      "openpeec_gpu": {
+        "wall_s": 17.71,
+        "cold_wall_s": 32.11,
+        "peak_ram_gb": 1.77,
+        "peak_vram_gb": 0.38,
+        "sv_max": 0.991582,
+        "rec_max": 0.0,
+        "afs_solves": 6
+      },
+      "openpeec_cpu_4c": {
+        "wall_s": 22.18,
+        "peak_ram_gb": 1.23,
+        "peak_vram_gb": 0.0,
+        "sv_max": 0.991582,
+        "rec_max": 0.0,
+        "afs_solves": 6
+      },
+      "accuracy": {
+        "vs_vna_s_rms_pct": 4.55,
+        "vs_palace_s_rms_pct": 2.92,
+        "L_1ghz_peec_nH": 4.86,
+        "L_1ghz_palace_nH": 5.02,
+        "L_1ghz_vna_nH": 5.01,
+        "Q_peak_peec": 14.69,
+        "Q_peak_palace": 15.84,
+        "Q_peak_vna": 15.96
+      }
+    },
+    "demo_02_dband_balun_200g": {
+      "name": "100-200 GHz Sub-THz D-Band Edge-Coupled Balun",
+      "freqs_ghz": [100.0, 200.0],
+      "n_freqs": 26,
+      "openpeec_gpu": {
+        "wall_s": 110.76,
+        "peak_ram_gb": 3.57,
+        "peak_vram_gb": 1.12,
+        "sv_max": 0.955872,
+        "rec_max": 0.0,
+        "afs_solves": 6
+      },
+      "accuracy": {
+        "vs_palace_s_rms_pct": 4.26,
+        "vs_palace_max_ds21_db": 0.175,
+        "vs_palace_rms_ds21_db": 0.128
+      }
+    },
+    "demo_03_mim_balun_40nm": {
+      "name": "40 nm Ultra-Thin MIM Balun (7,811 Polygons)",
+      "freqs_ghz": [17.0, 22.0],
+      "n_freqs": 6,
+      "n_freqs_afs": 26,
+      "openpeec_gpu": {
+        "wall_s": 115.78,
+        "wall_s_26pt_afs": 115.16,
+        "peak_ram_gb": 4.14,
+        "peak_vram_gb": 1.84,
+        "sv_max": 0.940685,
+        "rec_max": 0.0
+      },
+      "accuracy": {
+        "vs_palace_s_rms_pct": 2.22,
+        "vs_palace_max_ds21_db": 0.131,
+        "vs_palace_rms_ds21_db": 0.086
+      }
+    },
+    "demo_04_high_bypass_chip_scale": {
+      "name": "64-Bypass MOM (3,840 Fine Fingers) + Dual-Stage RF Chip",
+      "freqs_ghz": [0.3, 15.0],
+      "n_freqs": 50,
+      "n_bypass_cells": 64,
+      "total_mom_fingers": 3840,
+      "die_um": [480.0, 507.0],
+      "openpeec_gpu": {
+        "wall_s": 77.67,
+        "peak_ram_gb": 3.86,
+        "peak_vram_gb": 1.67,
+        "sv_max": 0.993437,
+        "rec_max": 0.0,
+        "afs_solves": 6
+      }
+    }
+  }
+}
