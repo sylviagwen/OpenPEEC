@@ -13,7 +13,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 from ._xp import cp, cpsp as _xp_cpsp, lu_factor as cp_lu_factor, lu_solve as cp_lu_solve, HAS_CUPY
 
-from .green import NLayerGreen, MU0, EPS0, batch_eval_green_tables, build_cubic_spline_coeffs
+from .green import NLayerGreen, MU0, EPS0, batch_eval_green_tables, build_cubic_spline_coeffs, compute_required_rho_max, build_green_rho_grid
 from .mesher import prepare_panel_arrays, build_mom_archetype_mesh, build_rf_mom_unit_mesh
 from .solver_dense import _MOD as _V6_CUDA_MOD
 
@@ -261,7 +261,8 @@ extern "C" __global__ void assemble_unit_Ptot_gpu(
     const double* __restrict__ gp_re,      // (n_pz, n_pz, n_grid)
     const double* __restrict__ gp_re_cs,   // (n_pz, n_pz, n_grid-1, 4)
     const double* __restrict__ gp_im_cs,   // (n_pz, n_pz, n_grid-1, 4)
-    const double* __restrict__ c_inf_mat,  // (n_pz, n_pz)
+    const double* __restrict__ c_inf_mat,  // (n_pz, n_pz) Re(C_inf)
+    const double* __restrict__ c_inf_im_mat, // (n_pz, n_pz) Im(C_inf), nullable
     double* __restrict__ out_P
 ) {
     int j = blockIdx.x * blockDim.x + threadIdx.x;
@@ -275,7 +276,8 @@ extern "C" __global__ void assemble_unit_Ptot_gpu(
     int zj = pan_zid[j];
     int zpair = zi * n_pz + zj;
     int n_seg = n_grid - 1;
-    double c_inf = c_inf_mat[zpair];
+    double c_inf_re = c_inf_mat[zpair];
+    double c_inf_im = c_inf_im_mat ? c_inf_im_mat[zpair] : 0.0;
     const double* tab_re = gp_re + (long long)zpair * n_grid;
     const double* cs_re  = gp_re_cs + (long long)zpair * n_seg * 4;
     const double* cs_im  = gp_im_cs + (long long)zpair * n_seg * 4;
@@ -413,8 +415,9 @@ extern "C" __global__ void assemble_unit_Ptot_gpu(
         }
     }
 
-    double re = c_inf * P0_unit[idx_ij] + dgp_re;
-    double im = eval_cs_dev(rho_cc, n_grid, rho_grid, cs_im);
+    double p0 = P0_unit[idx_ij];
+    double re = c_inf_re * p0 + dgp_re;
+    double im = c_inf_im * p0 + eval_cs_dev(rho_cc, n_grid, rho_grid, cs_im);
 
     out_P[2 * idx_ij]     = re;
     out_P[2 * idx_ij + 1] = im;
@@ -567,14 +570,12 @@ def solve_unit_cell_gpu(
     fil_zid = np.array([fz_map[z] if horiz_mask[k] else -1 for k, z in enumerate(z_fil)], dtype=np.int32)
     pan_zid = np.array([pz_map[z] for z in p_z], dtype=np.int32)
 
-    p_xy = p_centers[:, :2]
-    f_xy = fil_mid[:, :2]
-    p_rho_max = float(np.max(np.hypot(p_xy[:, 0:1] - p_xy[None, :, 0], p_xy[:, 1:2] - p_xy[None, :, 1])))
-    f_rho_max = float(np.max(np.hypot(f_xy[:, 0:1] - f_xy[None, :, 0], f_xy[:, 1:2] - f_xy[None, :, 1])))
-    rho_max = max(p_rho_max, f_rho_max) * 1.05 + 1e-6
-    r_near = np.geomspace(0.001e-6, min(3.0e-6, 0.3 * rho_max), 44)
-    r_far = np.linspace(r_near[-1], rho_max, 44)[1:]
-    rho_grid = np.ascontiguousarray(np.concatenate([[0.0], r_near, r_far]), dtype=np.float64)
+    rho_max = compute_required_rho_max(
+        p_centers=p_centers, p_lu=p_lu, p_lv=p_lv,
+        fil_p0=p0_arr, fil_p1=p1_arr,
+        min_rho_max=1.0e-6,
+    )
+    rho_grid = build_green_rho_grid(rho_max, r_start=0.0005e-6, n_near=48, n_mid=40)
     n_grid = len(rho_grid)
 
     p0_g = cp.asarray(p0_arr)
@@ -650,7 +651,9 @@ def solve_unit_cell_gpu(
     t_green = time.perf_counter() - t_g0
 
     rho_grid_g = cp.asarray(rho_grid)
-    c_inf_g = cp.asarray(np.ascontiguousarray(gtabs["c_inf_mat"], dtype=np.float64))
+    c_inf_re_all = gtabs.get("c_inf_re")
+    c_inf_im_all = gtabs.get("c_inf_im")
+    c_inf_base_mat = np.ascontiguousarray(gtabs["c_inf_mat"], dtype=np.float64)
 
     A_mat = np.zeros((nn, nf), dtype=np.float64)
     for k, fl in enumerate(fils):
@@ -677,7 +680,8 @@ def solve_unit_cell_gpu(
     r_e = max(1, int(np.sum(s_e > 1e-10 * s_e[0])))
     U_eddy = np.ascontiguousarray(u_e[:, :r_e], dtype=np.float64)
 
-    # P0-16: Honor user port_defs identity and ordering (instead of blindly hardcoding VDD/VSS!)
+    # P0-16: Honor user port_defs identity and ordering strictly by GDS label coordinates & text
+    # (NEVER ignore coordinates for VDD/VSS names and NEVER silently fall back on unresolved pins!)
     nid_vdd = int(mesh.port_nodes["VDD"])
     nid_vss = int(mesh.port_nodes["VSS"])
     tap_pos_um = tuple(getattr(arch, "tap_pos_local", (0.0, 0.0)))
@@ -693,34 +697,41 @@ def solve_unit_cell_gpu(
             return s.split(":", 1)[0].strip(), s.split(":", 1)[0].strip()
 
         parsed_u = [_parse_lbls(s) for s in port_defs]
-        if len(parsed_u) == 2:
-            resolved_nids: List[int] = []
-            resolved_names: List[str] = []
-            used_slots = set()
-            for pn, lbl in parsed_u:
-                if lbl in mesh.port_nodes:
-                    resolved_nids.append(int(mesh.port_nodes[lbl]))
-                    resolved_names.append(pn)
-                    used_slots.add(int(mesh.port_nodes[lbl]))
-                elif port_label_coords and lbl in port_label_coords:
-                    lx, ly = port_label_coords[lbl]
-                    d_pos = math.hypot(lx - tap_pos_um[0], ly - tap_pos_um[1])
-                    d_neg = math.hypot(lx - tap_neg_um[0], ly - tap_neg_um[1])
-                    cand = nid_vdd if d_pos <= d_neg else nid_vss
-                    if cand in used_slots:
-                        cand = nid_vss if cand == nid_vdd else nid_vdd
-                    resolved_nids.append(cand)
-                    resolved_names.append(pn)
-                    used_slots.add(cand)
-                elif lbl.upper() in ("VDD", "P1", "IN", "POS", "PLUS", "A"):
-                    cand = nid_vdd if nid_vdd not in used_slots else nid_vss
-                    resolved_nids.append(cand); resolved_names.append(pn); used_slots.add(cand)
-                elif lbl.upper() in ("VSS", "GND", "P2", "OUT", "NEG", "MINUS", "B"):
-                    cand = nid_vss if nid_vss not in used_slots else nid_vdd
-                    resolved_nids.append(cand); resolved_names.append(pn); used_slots.add(cand)
-            if len(resolved_nids) == 2 and resolved_nids[0] != resolved_nids[1]:
-                p_idx = np.array(resolved_nids, dtype=np.int32)
-                port_names = resolved_names
+        if len(parsed_u) != 2:
+            raise ValueError(
+                f"MOM unit-cell solver expects 2 ports when port_defs is specified, got {len(parsed_u)}: {port_defs}"
+            )
+        resolved_nids: List[int] = []
+        resolved_names: List[str] = []
+        unresolved: List[str] = []
+        for pn, lbl in parsed_u:
+            # 1) Physical GDS label coordinates ALWAYS take precedence (even if named VDD/VSS!)
+            if port_label_coords and lbl in port_label_coords:
+                lx, ly = port_label_coords[lbl]
+                d_pos = math.hypot(lx - tap_pos_um[0], ly - tap_pos_um[1])
+                d_neg = math.hypot(lx - tap_neg_um[0], ly - tap_neg_um[1])
+                cand = nid_vdd if d_pos <= d_neg else nid_vss
+                resolved_nids.append(cand)
+                resolved_names.append(pn)
+            elif lbl in mesh.port_nodes:
+                # 2) Direct programmatic mesh port key (when no GDS label coordinates exist)
+                resolved_nids.append(int(mesh.port_nodes[lbl]))
+                resolved_names.append(pn)
+            else:
+                unresolved.append(lbl)
+        if unresolved:
+            avail = sorted(set(list(port_label_coords.keys()) if port_label_coords else []) | set(mesh.port_nodes.keys()))
+            raise KeyError(
+                f"Unresolved MOM unit-cell port label(s) {unresolved} from port_defs={port_defs}; "
+                f"available labels/ports: {avail} (refusing silent fallback to VDD/VSS)."
+            )
+        if resolved_nids[0] == resolved_nids[1]:
+            raise ValueError(
+                f"MOM unit-cell port_defs={port_defs} both mapped to the same physical terminal node {resolved_nids[0]} "
+                f"(tap_pos={tap_pos_um}, tap_neg={tap_neg_um}, label_coords={port_label_coords})."
+            )
+        p_idx = np.array(resolved_nids, dtype=np.int32)
+        port_names = resolved_names
     int_idx = np.array([i for i in range(nn) if i not in p_idx], dtype=np.int32)
     p_idx_g = cp.asarray(p_idx)
     int_idx_g = cp.asarray(int_idx)
@@ -799,7 +810,7 @@ def solve_unit_cell_gpu(
             _dp_c, _ip_c = _ct.POINTER(_ct.c_double), _ct.POINTER(_ct.c_int)
             _FK_CPU.assemble_Zf_cpp(
                 int(nf), float(w), float(k0), float(rad_coeff), 1,
-                R_vec.ctypes.data_as(_dp_c), L_f_g.ctypes.data_as(_dp_c),
+                R_vec.ctypes.data_as(_dp_c), _dp_c(), L_f_g.ctypes.data_as(_dp_c),
                 R_ff_g.ctypes.data_as(_dp_c), rho_ff_g.ctypes.data_as(_dp_c),
                 dot_ll_g.ctypes.data_as(_dp_c), fil_zid.ctypes.data_as(_ip_c),
                 int(n_fz), int(n_grid), rho_grid.ctypes.data_as(_dp_c),
@@ -820,10 +831,15 @@ def solve_unit_cell_gpu(
         gp_im_g = cp.asarray(np.ascontiguousarray(gtabs["dgp_im"][fi]))
         gp_re_cs_g = cp.asarray(np.ascontiguousarray(gp_re_cs[fi]))
         gp_im_cs_g = cp.asarray(np.ascontiguousarray(gp_im_cs[fi]))
+        c_inf_re_f = np.ascontiguousarray(c_inf_re_all[fi] if c_inf_re_all is not None else c_inf_base_mat, dtype=np.float64)
+        c_inf_im_f = np.ascontiguousarray(c_inf_im_all[fi] if c_inf_im_all is not None else np.zeros_like(c_inf_base_mat), dtype=np.float64)
+        c_inf_re_g = cp.asarray(c_inf_re_f)
+        c_inf_im_g = cp.asarray(c_inf_im_f)
         if HAS_CUPY:
             k_Pt(grid_p, blk, (
                 np.int32(np_cnt), P0_unit_g, pc_g, pu_g, pv_g, plu_g, plv_g, pan_zid_g,
-                np.int32(n_pz), np.int32(n_grid), rho_grid_g, gp_re_g, gp_re_cs_g, gp_im_cs_g, c_inf_g, Pt_g
+                np.int32(n_pz), np.int32(n_grid), rho_grid_g, gp_re_g, gp_re_cs_g, gp_im_cs_g,
+                c_inf_re_g, c_inf_im_g, Pt_g
             ))
         else:
             import ctypes as _ct
@@ -837,7 +853,7 @@ def solve_unit_cell_gpu(
                 plu_g.ctypes.data_as(_dp_c), plv_g.ctypes.data_as(_dp_c),
                 pan_zid.ctypes.data_as(_ip_c), int(n_pz), int(n_grid), rho_grid.ctypes.data_as(_dp_c),
                 gp_re_g.ctypes.data_as(_dp_c), gp_im_g.ctypes.data_as(_dp_c),
-                c_inf_g.ctypes.data_as(_dp_c), k_pair_cpu.ctypes.data_as(_dp_c),
+                c_inf_re_f.ctypes.data_as(_dp_c), c_inf_im_f.ctypes.data_as(_dp_c), k_pair_cpu.ctypes.data_as(_dp_c),
                 1, Pt_g.view(np.float64).ctypes.data_as(_dp_c), int(_nt_cpu),
             )
         if extract_mbf:
@@ -980,8 +996,8 @@ def solve_unit_cell_gpu(
         "n_nodes": nn,
         "n_filaments": nf,
         "n_panels": np_cnt,
-        "sv_max": round(sv_max, 6),
-        "sv_raw_max": round(sv_raw_max, 6),
+        "sv_max": float(sv_max),
+        "sv_raw_max": float(sv_raw_max),
         "rec_max": float(rec_raw_max),
         "rec_raw_max": float(rec_raw_max),
         "rec_raw_abs": float(rec_raw_abs),
@@ -1037,8 +1053,8 @@ def solve_rf_mom_substructure_gpu(
     n_eddy = int(res["U_eddy"].shape[1]) if "U_eddy" in res else 0
     res["cell_name"] = getattr(arch, "cell_name", arch.arch_id)
     res["C_eff_fF"] = c_eff_ff
-    res["sv_max"] = round(sv_max, 6)
-    res["sv_raw_max"] = round(sv_raw_max, 6)
+    res["sv_max"] = float(sv_max)
+    res["sv_raw_max"] = float(sv_raw_max)
     res["rec_max"] = float(rec_raw_max)
     res["rec_raw_max"] = float(rec_raw_max)
     res["passive_ok"] = bool(sv_raw_max <= 1.005)

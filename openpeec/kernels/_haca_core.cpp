@@ -789,9 +789,9 @@ void assemble_z_haca_freq(
                 double im = w * lf * std::cos(ang);
                 if (gi == gj) {
                     re += r_eff[gi];
-                    if (x_eff) {
+                    if (x_eff && im > 0.0) {
                         double x_add = x_eff[gi];
-                        if (im > 0.0 && im + x_add < 0.25 * im) x_add = -0.75 * im;
+                        if (im + x_add < 0.25 * im) x_add = -0.75 * im;
                         im += x_add;
                     }
                 }
@@ -942,9 +942,9 @@ void assemble_z_haca_freq_proj(
                 double im = w * lf * std::cos(ang);
                 if (gi == gj) {
                     re += wt_ii * r_eff[gi];
-                    if (x_eff) {
+                    if (x_eff && im > 0.0) {
                         double x_add = wt_ii * x_eff[gi];
-                        if (im > 0.0 && im + x_add < 0.25 * im) x_add = -0.75 * im;
+                        if (im + x_add < 0.25 * im) x_add = -0.75 * im;
                         im += x_add;
                     }
                 }
@@ -1072,7 +1072,8 @@ void assemble_p_haca_freq(
     const double* gp_re,      // (n_pz_all, n_pz_all, n_grid)
     const double* gp_re_cs,   // (n_pz_all, n_pz_all, n_grid-1, 4)
     const double* gp_im_cs,   // (n_pz_all, n_pz_all, n_grid-1, 4)
-    const double* c_inf_mat,  // (n_pz_all, n_pz_all)
+    const double* c_inf_mat,  // (n_pz_all, n_pz_all) Re(C_inf)
+    const double* c_inf_im_mat, // (n_pz_all, n_pz_all) Im(C_inf), nullable
     // Near blocks
     int n_near,
     const int* n_row_off, const int* n_col_off,
@@ -1112,7 +1113,8 @@ void assemble_p_haca_freq(
                 int zj = pan_zid[gj];
                 int64_t idx = off + (int64_t)ii * n + jj;
                 int zpair = zi * n_pz_all + zj;
-                double c_inf = c_inf_mat[zpair];
+                double c_inf_re = c_inf_mat[zpair];
+                double c_inf_im = c_inf_im_mat ? c_inf_im_mat[zpair] : 0.0;
                 const double* tab_re = gp_re + (int64_t)zpair * n_grid;
                 const double* cs_re  = gp_re_cs + (int64_t)zpair * n_seg * 4;
                 const double* cs_im  = gp_im_cs + (int64_t)zpair * n_seg * 4;
@@ -1126,8 +1128,9 @@ void assemble_p_haca_freq(
                         double dx = centers[3*gi] - centers[3*gj];
                         double dy = centers[3*gi+1] - centers[3*gj+1];
                         double r_safe = std::max(std::hypot(dx, dy), 1.0e-6);
-                        re = c_inf * near_P0[idx] + eval_cs(r_safe, n_grid, rho_grid, cs_re);
-                        im = eval_cs(r_safe, n_grid, rho_grid, cs_im);
+                        double p0_v = near_P0[idx];
+                        re = c_inf_re * p0_v + eval_cs(r_safe, n_grid, rho_grid, cs_re);
+                        im = c_inf_im * p0_v + eval_cs(r_safe, n_grid, rho_grid, cs_im);
                     }
                 } else if (ci || cj) {
                     int g_pan = ci ? gj : gi;
@@ -1135,8 +1138,9 @@ void assemble_p_haca_freq(
                     double dx = centers[3*g_pan] - centers[3*g_cel];
                     double dy = centers[3*g_pan+1] - centers[3*g_cel+1];
                     double rho_eff = std::hypot(std::hypot(dx, dy), cell_req[g_cel]);
-                    re = c_inf * near_P0[idx] + eval_cs(rho_eff, n_grid, rho_grid, cs_re);
-                    im = eval_cs(rho_eff, n_grid, rho_grid, cs_im);
+                    double p0_v = near_P0[idx];
+                    re = c_inf_re * p0_v + eval_cs(rho_eff, n_grid, rho_grid, cs_re);
+                    im = c_inf_im * p0_v + eval_cs(rho_eff, n_grid, rho_grid, cs_im);
                 } else {
                     // Panel-panel exact parity with solver_dense.py (v6.32-uhf):
                     // Integrate BOTH Re(dG_phi) and Im(dG_phi) via 64-pt Ghosh (self/coaxial MIM)
@@ -1202,7 +1206,7 @@ void assemble_p_haca_freq(
                         bool a_first = (zi < zj) || (zi == zj && orig_idx[gi] <= orig_idx[gj]);
                         int pa = a_first ? gi : gj;
                         int pb = a_first ? gj : gi;
-                        if (both_horiz && rho_cc < 1.55 * smax && dz_abs < 0.12e-6 && std::fabs(tab_re[0]) > 5.0e13) {
+                        if (both_horiz && rho_cc < 0.72 * smax && dz_abs < 0.12e-6 && std::fabs(tab_re[0]) > 5.0e13) {
                             static constexpr double x6[6] = { -0.46623475710157600, -0.33060469323313224, -0.11930959304159845, 0.11930959304159845, 0.33060469323313224, 0.46623475710157600 };
                             static constexpr double w6[6] = {  0.08566224618958517,  0.18038078652406930,  0.23395696728634552, 0.23395696728634552, 0.18038078652406930, 0.08566224618958517 };
                             static constexpr double x7[7] = { -0.47455395617137920, -0.37076559279969723, -0.20292257568869860, 0.0, 0.20292257568869860, 0.37076559279969723, 0.47455395617137920 };
@@ -1233,7 +1237,7 @@ void assemble_p_haca_freq(
                               }
                             dgp_re = rsum;
                             dgp_im = isum;
-                        } else if (rho_cc < 2.2 * smax && dz_abs < 0.25e-6 && std::fabs(tab_re[0]) > 5.0e13) {
+                        } else if (rho_cc < 1.15 * smax && dz_abs < 0.18e-6 && std::fabs(tab_re[0]) > 5.0e13) {
                             static constexpr double x4[4] = { -0.43056815579702624, -0.16999052179242813, 0.16999052179242813, 0.43056815579702624 };
                             static constexpr double w4[4] = {  0.17392742256872693,  0.32607257743127310, 0.32607257743127310, 0.17392742256872693 };
                             static constexpr double x5[5] = { -0.45308992296933199, -0.26923465505284155, 0.0, 0.26923465505284155, 0.45308992296933199 };
@@ -1298,8 +1302,9 @@ void assemble_p_haca_freq(
                             dgp_im = eval_cs(rho_cc, n_grid, rho_grid, cs_im);
                         }
                     }
-                    re = c_inf * near_P0[idx] + dgp_re;
-                    im = dgp_im;
+                    double p0_v = near_P0[idx];
+                    re = c_inf_re * p0_v + dgp_re;
+                    im = c_inf_im * p0_v + dgp_im;
                 }
                 out_near_c128[2 * idx]     = re;
                 out_near_c128[2 * idx + 1] = im;
@@ -1322,8 +1327,8 @@ void assemble_p_haca_freq(
             uint8_t ci = is_cell[gi], cj = is_cell[gj];
             int zi = pan_zid[gi], zj = pan_zid[gj];
             int zpair = zi * n_pz_all + zj;
-            double c_inf = c_inf_mat[zpair];
-            const double* tab_re = gp_re + (int64_t)zpair * n_grid;
+            double c_inf_re = c_inf_mat[zpair];
+            double c_inf_im = c_inf_im_mat ? c_inf_im_mat[zpair] : 0.0;
             const double* cs_re  = gp_re_cs + (int64_t)zpair * n_seg * 4;
             const double* cs_im  = gp_im_cs + (int64_t)zpair * n_seg * 4;
 
@@ -1331,8 +1336,9 @@ void assemble_p_haca_freq(
                 double dx = centers[3*gi] - centers[3*gj];
                 double dy = centers[3*gi+1] - centers[3*gj+1];
                 double r_safe = std::max(std::hypot(dx, dy), 1.0e-6);
-                double re = c_inf * (K_COUL / r_safe) + eval_cs(r_safe, n_grid, rho_grid, cs_re);
-                double im = eval_cs(r_safe, n_grid, rho_grid, cs_im);
+                double p0 = K_COUL / r_safe;
+                double re = c_inf_re * p0 + eval_cs(r_safe, n_grid, rho_grid, cs_re);
+                double im = c_inf_im * p0 + eval_cs(r_safe, n_grid, rho_grid, cs_im);
                 return c128(re, im);
             } else if (ci || cj) {
                 int g_pan = ci ? gj : gi;
@@ -1342,16 +1348,17 @@ void assemble_p_haca_freq(
                 double dz = std::fabs(centers[3*g_pan+2] - centers[3*g_cel+2]);
                 double rho_eff = std::hypot(std::hypot(dx, dy), cell_req[g_cel]);
                 double R3 = std::hypot(rho_eff, std::max(dz, 0.5e-6));
-                double re = c_inf * (K_COUL / R3) + eval_cs(rho_eff, n_grid, rho_grid, cs_re);
-                double im = eval_cs(rho_eff, n_grid, rho_grid, cs_im);
+                double p0 = K_COUL / R3;
+                double re = c_inf_re * p0 + eval_cs(rho_eff, n_grid, rho_grid, cs_re);
+                double im = c_inf_im * p0 + eval_cs(rho_eff, n_grid, rho_grid, cs_im);
                 return c128(re, im);
             } else {
                 double p0 = eval_panel_p0_v3(gi, gj, centers, u_vecs, v_vecs, len_u, len_v);
                 double dx = centers[3*gi] - centers[3*gj];
                 double dy = centers[3*gi+1] - centers[3*gj+1];
                 double rho_cc = std::hypot(dx, dy);
-                double re = c_inf * p0 + eval_cs(rho_cc, n_grid, rho_grid, cs_re);
-                double im = eval_cs(rho_cc, n_grid, rho_grid, cs_im);
+                double re = c_inf_re * p0 + eval_cs(rho_cc, n_grid, rho_grid, cs_re);
+                double im = c_inf_im * p0 + eval_cs(rho_cc, n_grid, rho_grid, cs_im);
                 return c128(re, im);
             }
         };
@@ -1819,7 +1826,175 @@ extern "C" void batch_inv_rows_c128_omp(
 }
 
 // ============================================================================
+// P2-5 ABI Handshake + P1-13 Randomized Far-Block Operator Self-Check Probes
+// ============================================================================
+extern "C" int openpeec_kernel_abi_version() {
+    return 705;
+}
+
+extern "C" double probe_hmat_z_far_err_cpp(
+    int proj_axis,
+    double w, double k0, double rad_coeff,
+    const double* p0, const double* p1,
+    const double* u_vec, const double* v_vec,
+    const double* lengths, const double* widths, const double* thicks,
+    const int* fil_zid, const int* orig_idx, int n_fz, int n_grid,
+    const double* rho_grid, const double* ga_re, const double* ga_im,
+    int n_probe, const int* probe_blks,
+    const int* f_row_off, const int* f_col_off,
+    const int* f_m, const int* f_n, const int* f_rank,
+    const int64_t* f_uoff, const int64_t* f_voff,
+    const float* far_U_c64, const float* far_V_c64,
+    const double* probe_vec_re, const double* probe_vec_im
+) {
+    if (n_probe <= 0) return 0.0;
+    double err_sq = 0.0, ref_sq = 0.0;
+    for (int pb = 0; pb < n_probe; ++pb) {
+        int b = probe_blks[pb];
+        int r0 = f_row_off[b], c0 = f_col_off[b];
+        int m = f_m[b], n = f_n[b], k = f_rank[b];
+        const float* U = far_U_c64 + 2LL * f_uoff[b];
+        const float* V = far_V_c64 + 2LL * f_voff[b];
+        std::vector<c128> tmp(k, c128(0.0, 0.0));
+        for (int p = 0; p < k; ++p) {
+            const float* Vp = V + 2LL * p * n;
+            c128 acc(0.0, 0.0);
+            for (int jj = 0; jj < n; ++jj) {
+                c128 vj((double)Vp[2*jj], (double)Vp[2*jj+1]);
+                c128 xj(probe_vec_re[c0 + jj], probe_vec_im[c0 + jj]);
+                acc += vj * xj;
+            }
+            tmp[p] = acc;
+        }
+        int row_step = std::max(1, m / 6);
+        for (int ii = 0; ii < m; ii += row_step) {
+            int gi = r0 + ii;
+            c128 y_aca(0.0, 0.0);
+            for (int p = 0; p < k; ++p) {
+                const float* Up = U + 2LL * p * m;
+                y_aca += c128((double)Up[2*ii], (double)Up[2*ii+1]) * tmp[p];
+            }
+            c128 y_ex(0.0, 0.0);
+            int zi = fil_zid[gi];
+            for (int jj = 0; jj < n; ++jj) {
+                int gj = c0 + jj;
+                double lf, rff, rho, dll;
+                int qa = (orig_idx[gi] <= orig_idx[gj]) ? gi : gj;
+                int qb = (orig_idx[gi] <= orig_idx[gj]) ? gj : gi;
+                if (proj_axis >= 0) {
+                    eval_filament_pair_geom_proj(qa, qb, proj_axis, p0, p1, u_vec, v_vec, lengths, widths, thicks, lf, rff, rho, dll);
+                } else {
+                    eval_filament_pair_geom(qa, qb, p0, p1, u_vec, v_vec, lengths, widths, thicks, lf, rff, rho, dll);
+                }
+                double ang = k0 * rff;
+                double sinc_val = (ang > 1e-12) ? (std::sin(ang) / ang) : 1.0;
+                double re = rad_coeff * dll * sinc_val;
+                double im = w * lf * std::cos(ang);
+                int zj = fil_zid[gj];
+                if (zi >= 0 && zj >= 0) {
+                    int goff = (zi * n_fz + zj) * n_grid;
+                    re += dll * interp_lin(rho, n_grid, rho_grid, ga_re + goff);
+                    im += dll * interp_lin(rho, n_grid, rho_grid, ga_im + goff);
+                }
+                c128 xj(probe_vec_re[gj], probe_vec_im[gj]);
+                y_ex += c128(re, im) * xj;
+            }
+            c128 d = y_aca - y_ex;
+            err_sq += d.real()*d.real() + d.imag()*d.imag();
+            ref_sq += y_ex.real()*y_ex.real() + y_ex.imag()*y_ex.imag();
+        }
+    }
+    return (ref_sq > 1e-60) ? std::sqrt(err_sq / ref_sq) : 0.0;
+}
+
+extern "C" double probe_hmat_p_far_err_cpp(
+    const uint8_t* is_cell,
+    const double* centers, const double* u_vecs, const double* v_vecs,
+    const double* len_u, const double* len_v, const double* cell_req,
+    const int* pan_zid, int n_pz_all, int n_grid,
+    const double* rho_grid,
+    const double* gp_re_cs, const double* gp_im_cs,
+    const double* c_inf_mat, const double* c_inf_im_mat,
+    int n_probe, const int* probe_blks,
+    const int* f_row_off, const int* f_col_off,
+    const int* f_m, const int* f_n, const int* f_rank,
+    const int64_t* f_uoff, const int64_t* f_voff,
+    const float* far_U_c64, const float* far_V_c64,
+    const double* probe_vec_re, const double* probe_vec_im
+) {
+    if (n_probe <= 0) return 0.0;
+    int n_seg = n_grid - 1;
+    double err_sq = 0.0, ref_sq = 0.0;
+    for (int pb = 0; pb < n_probe; ++pb) {
+        int b = probe_blks[pb];
+        int r0 = f_row_off[b], c0 = f_col_off[b];
+        int m = f_m[b], n = f_n[b], k = f_rank[b];
+        const float* U = far_U_c64 + 2LL * f_uoff[b];
+        const float* V = far_V_c64 + 2LL * f_voff[b];
+        std::vector<c128> tmp(k, c128(0.0, 0.0));
+        for (int p = 0; p < k; ++p) {
+            const float* Vp = V + 2LL * p * n;
+            c128 acc(0.0, 0.0);
+            for (int jj = 0; jj < n; ++jj) {
+                c128 vj((double)Vp[2*jj], (double)Vp[2*jj+1]);
+                c128 xj(probe_vec_re[c0 + jj], probe_vec_im[c0 + jj]);
+                acc += vj * xj;
+            }
+            tmp[p] = acc;
+        }
+        int row_step = std::max(1, m / 6);
+        for (int ii = 0; ii < m; ii += row_step) {
+            int gi = r0 + ii;
+            c128 y_aca(0.0, 0.0);
+            for (int p = 0; p < k; ++p) {
+                const float* Up = U + 2LL * p * m;
+                y_aca += c128((double)Up[2*ii], (double)Up[2*ii+1]) * tmp[p];
+            }
+            c128 y_ex(0.0, 0.0);
+            uint8_t ci = is_cell[gi];
+            int zi = pan_zid[gi];
+            for (int jj = 0; jj < n; ++jj) {
+                int gj = c0 + jj;
+                uint8_t cj = is_cell[gj];
+                int zj = pan_zid[gj];
+                int zpair = zi * n_pz_all + zj;
+                double c_inf_re = c_inf_mat[zpair];
+                double c_inf_im = c_inf_im_mat ? c_inf_im_mat[zpair] : 0.0;
+                const double* cs_re = gp_re_cs + (int64_t)zpair * n_seg * 4;
+                const double* cs_im = gp_im_cs + (int64_t)zpair * n_seg * 4;
+                double re = 0.0, im = 0.0;
+                if (ci && cj) {
+                    double r_safe = std::max(std::hypot(centers[3*gi] - centers[3*gj], centers[3*gi+1] - centers[3*gj+1]), 1.0e-6);
+                    double p0 = K_COUL / r_safe;
+                    re = c_inf_re * p0 + eval_cs(r_safe, n_grid, rho_grid, cs_re);
+                    im = c_inf_im * p0 + eval_cs(r_safe, n_grid, rho_grid, cs_im);
+                } else if (ci || cj) {
+                    int g_pan = ci ? gj : gi, g_cel = ci ? gi : gj;
+                    double rho_eff = std::hypot(std::hypot(centers[3*g_pan] - centers[3*g_cel], centers[3*g_pan+1] - centers[3*g_cel+1]), cell_req[g_cel]);
+                    double R3 = std::hypot(rho_eff, std::max(std::fabs(centers[3*g_pan+2] - centers[3*g_cel+2]), 0.5e-6));
+                    double p0 = K_COUL / R3;
+                    re = c_inf_re * p0 + eval_cs(rho_eff, n_grid, rho_grid, cs_re);
+                    im = c_inf_im * p0 + eval_cs(rho_eff, n_grid, rho_grid, cs_im);
+                } else {
+                    double p0 = eval_panel_p0_v3(gi, gj, centers, u_vecs, v_vecs, len_u, len_v);
+                    double rho_cc = std::hypot(centers[3*gi] - centers[3*gj], centers[3*gi+1] - centers[3*gj+1]);
+                    re = c_inf_re * p0 + eval_cs(rho_cc, n_grid, rho_grid, cs_re);
+                    im = c_inf_im * p0 + eval_cs(rho_cc, n_grid, rho_grid, cs_im);
+                }
+                c128 xj(probe_vec_re[gj], probe_vec_im[gj]);
+                y_ex += c128(re, im) * xj;
+            }
+            c128 d = y_aca - y_ex;
+            err_sq += d.real()*d.real() + d.imag()*d.imag();
+            ref_sq += y_ex.real()*y_ex.real() + y_ex.imag()*y_ex.imag();
+        }
+    }
+    return (ref_sq > 1e-60) ? std::sqrt(err_sq / ref_sq) : 0.0;
+}
+
+// ============================================================================
 // CPU/OpenMP H-Matrix Near/Far Matvec & Block-Diagonal Inverse Apply
+// P1-16: Row-strip partitioned accumulation (ZERO per-thread full-Y buffers!)
 // ============================================================================
 extern "C" void hmat_near_matvec_cpp(
     int n_total, int n_near, int nrhs,
@@ -1833,22 +2008,147 @@ extern "C" void hmat_near_matvec_cpp(
     double* Y_c128,
     int n_threads
 ) {
+    if (n_total <= 0 || n_near <= 0 || nrhs <= 0) return;
     if (n_threads > 0) omp_set_num_threads(n_threads);
     int nt = omp_get_max_threads();
     size_t ylen = (size_t)n_total * (size_t)nrhs * 2;
-    std::vector<std::vector<double>> priv(nt);
-    #pragma omp parallel
-    {
-        int tid = omp_get_thread_num();
-        priv[tid].assign(ylen, 0.0);
-        double* Yp = priv[tid].data();
-        #pragma omp for schedule(dynamic, 4)
+
+    // Single-thread direct single-pass symmetric matvec (zero extra RAM, 1x DRAM bandwidth)
+    if (nt <= 1) {
         for (int b = 0; b < n_near; ++b) {
             int r0 = row_off[b], c0 = col_off[b], m = blk_m[b], n = blk_n[b];
             const double* B = near_c128 + 2LL * data_off[b];
-            for (int ii = 0; ii < m; ++ii) {
+            if (r0 == c0) {
+                for (int ii = 0; ii < m; ++ii) {
+                    const double* Brow = B + 2LL * ii * n;
+                    double* yrow = Y_c128 + 2LL * (long long)(r0 + ii) * nrhs;
+                    for (int jj = 0; jj < n; ++jj) {
+                        double br = Brow[2*jj], bi = Brow[2*jj + 1];
+                        const double* xrow = X_c128 + 2LL * (long long)(c0 + jj) * nrhs;
+                        for (int r = 0; r < nrhs; ++r) {
+                            double xr = xrow[2*r], xi = xrow[2*r + 1];
+                            yrow[2*r]     += br * xr - bi * xi;
+                            yrow[2*r + 1] += br * xi + bi * xr;
+                        }
+                    }
+                }
+            } else {
+                for (int ii = 0; ii < m; ++ii) {
+                    const double* Brow = B + 2LL * ii * n;
+                    double* yrow = Y_c128 + 2LL * (long long)(r0 + ii) * nrhs;
+                    const double* xrow_i = X_c128 + 2LL * (long long)(r0 + ii) * nrhs;
+                    for (int jj = 0; jj < n; ++jj) {
+                        double br = Brow[2*jj], bi = Brow[2*jj + 1];
+                        const double* xrow_j = X_c128 + 2LL * (long long)(c0 + jj) * nrhs;
+                        double* yrow_j = Y_c128 + 2LL * (long long)(c0 + jj) * nrhs;
+                        for (int r = 0; r < nrhs; ++r) {
+                            double xjr = xrow_j[2*r], xji = xrow_j[2*r + 1];
+                            yrow[2*r]     += br * xjr - bi * xji;
+                            yrow[2*r + 1] += br * xji + bi * xjr;
+                            double xir = xrow_i[2*r], xii = xrow_i[2*r + 1];
+                            yrow_j[2*r]     += br * xir - bi * xii;
+                            yrow_j[2*r + 1] += br * xii + bi * xir;
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // Bounded-RAM hybrid (P1-16 safe): when nt * sizeof(Y) <= 24 MB, read each near block B ONCE
+    // for both B*x and B^T*x (halves DRAM traffic ~1.7x faster!); above 24 MB (e.g. 64T-384T full-chip)
+    // seamlessly fall through to zero-extra-RAM row-striped two-pass matvec!
+    static constexpr size_t MAX_SINGLE_PASS_BYTES = 24ULL * 1024ULL * 1024ULL;
+    if ((size_t)nt <= MAX_SINGLE_PASS_BYTES / std::max<size_t>(ylen * sizeof(double), 1)) {
+        std::vector<double> flat_buf((size_t)nt * ylen, 0.0);
+        #pragma omp parallel
+        {
+            int tid = omp_get_thread_num();
+            double* Yp = flat_buf.data() + (size_t)tid * ylen;
+            #pragma omp for schedule(dynamic, 4)
+            for (int b = 0; b < n_near; ++b) {
+                int r0 = row_off[b], c0 = col_off[b], m = blk_m[b], n = blk_n[b];
+                const double* B = near_c128 + 2LL * data_off[b];
+                if (r0 == c0) {
+                    for (int ii = 0; ii < m; ++ii) {
+                        const double* Brow = B + 2LL * ii * n;
+                        double* yrow = Yp + 2LL * (long long)(r0 + ii) * nrhs;
+                        for (int jj = 0; jj < n; ++jj) {
+                            double br = Brow[2*jj], bi = Brow[2*jj + 1];
+                            const double* xrow = X_c128 + 2LL * (long long)(c0 + jj) * nrhs;
+                            for (int r = 0; r < nrhs; ++r) {
+                                double xr = xrow[2*r], xi = xrow[2*r + 1];
+                                yrow[2*r]     += br * xr - bi * xi;
+                                yrow[2*r + 1] += br * xi + bi * xr;
+                            }
+                        }
+                    }
+                } else {
+                    for (int ii = 0; ii < m; ++ii) {
+                        const double* Brow = B + 2LL * ii * n;
+                        double* yrow = Yp + 2LL * (long long)(r0 + ii) * nrhs;
+                        const double* xrow_i = X_c128 + 2LL * (long long)(r0 + ii) * nrhs;
+                        for (int jj = 0; jj < n; ++jj) {
+                            double br = Brow[2*jj], bi = Brow[2*jj + 1];
+                            const double* xrow_j = X_c128 + 2LL * (long long)(c0 + jj) * nrhs;
+                            double* yrow_j = Yp + 2LL * (long long)(c0 + jj) * nrhs;
+                            for (int r = 0; r < nrhs; ++r) {
+                                double xjr = xrow_j[2*r], xji = xrow_j[2*r + 1];
+                                yrow[2*r]     += br * xjr - bi * xji;
+                                yrow[2*r + 1] += br * xji + bi * xjr;
+                                double xir = xrow_i[2*r], xii = xrow_i[2*r + 1];
+                                yrow_j[2*r]     += br * xir - bi * xii;
+                                yrow_j[2*r + 1] += br * xii + bi * xir;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        #pragma omp parallel for schedule(static)
+        for (long long idx = 0; idx < (long long)ylen; ++idx) {
+            double acc = Y_c128[idx];
+            for (int t = 0; t < nt; ++t) acc += flat_buf[(size_t)t * ylen + (size_t)idx];
+            Y_c128[idx] = acc;
+        }
+        return;
+    }
+
+    int n_strips = std::min(n_total, std::max(1, nt * 4));
+    int strip_sz = (n_total + n_strips - 1) / n_strips;
+
+    // Build tiny block->strip inverted index: O(n_near) ints (~KB, zero per-thread Y RAM!)
+    std::vector<std::vector<int>> strip_pass1(n_strips);
+    std::vector<std::vector<int>> strip_pass2(n_strips);
+    for (int b = 0; b < n_near; ++b) {
+        int r0 = row_off[b], c0 = col_off[b], m = blk_m[b], n = blk_n[b];
+        if (m > 0) {
+            int s0 = r0 / strip_sz;
+            int s1 = std::min(n_strips - 1, (r0 + m - 1) / strip_sz);
+            for (int s = s0; s <= s1; ++s) strip_pass1[s].push_back(b);
+        }
+        if (r0 != c0 && n > 0) {
+            int s0 = c0 / strip_sz;
+            int s1 = std::min(n_strips - 1, (c0 + n - 1) / strip_sz);
+            for (int s = s0; s <= s1; ++s) strip_pass2[s].push_back(b);
+        }
+    }
+
+    #pragma omp parallel for schedule(dynamic, 1) if (n_strips > 1)
+    for (int s = 0; s < n_strips; ++s) {
+        int row_lo = s * strip_sz;
+        int row_hi = std::min(n_total, row_lo + strip_sz);
+        const std::vector<int>& p1 = strip_pass1[s];
+        for (size_t idx_b = 0; idx_b < p1.size(); ++idx_b) {
+            int b = p1[idx_b];
+            int r0 = row_off[b], c0 = col_off[b], m = blk_m[b], n = blk_n[b];
+            const double* B = near_c128 + 2LL * data_off[b];
+            int ii_lo = std::max(0, row_lo - r0);
+            int ii_hi = std::min(m, row_hi - r0);
+            for (int ii = ii_lo; ii < ii_hi; ++ii) {
                 const double* Brow = B + 2LL * ii * n;
-                double* yrow = Yp + 2LL * (long long)(r0 + ii) * nrhs;
+                double* yrow = Y_c128 + 2LL * (long long)(r0 + ii) * nrhs;
                 for (int jj = 0; jj < n; ++jj) {
                     double br = Brow[2*jj], bi = Brow[2*jj + 1];
                     const double* xrow = X_c128 + 2LL * (long long)(c0 + jj) * nrhs;
@@ -1859,28 +2159,28 @@ extern "C" void hmat_near_matvec_cpp(
                     }
                 }
             }
-            if (r0 != c0) {
-                for (int ii = 0; ii < m; ++ii) {
-                    const double* Brow = B + 2LL * ii * n;
-                    const double* xrow = X_c128 + 2LL * (long long)(r0 + ii) * nrhs;
-                    for (int jj = 0; jj < n; ++jj) {
-                        double br = Brow[2*jj], bi = Brow[2*jj + 1];
-                        double* yrow = Yp + 2LL * (long long)(c0 + jj) * nrhs;
-                        for (int r = 0; r < nrhs; ++r) {
-                            double xr = xrow[2*r], xi = xrow[2*r + 1];
-                            yrow[2*r]     += br * xr - bi * xi;
-                            yrow[2*r + 1] += br * xi + bi * xr;
-                        }
+        }
+        const std::vector<int>& p2 = strip_pass2[s];
+        for (size_t idx_b = 0; idx_b < p2.size(); ++idx_b) {
+            int b = p2[idx_b];
+            int r0 = row_off[b], c0 = col_off[b], m = blk_m[b], n = blk_n[b];
+            const double* B = near_c128 + 2LL * data_off[b];
+            int jj_lo = std::max(0, row_lo - c0);
+            int jj_hi = std::min(n, row_hi - c0);
+            for (int ii = 0; ii < m; ++ii) {
+                const double* Brow = B + 2LL * ii * n;
+                const double* xrow = X_c128 + 2LL * (long long)(r0 + ii) * nrhs;
+                for (int jj = jj_lo; jj < jj_hi; ++jj) {
+                    double br = Brow[2*jj], bi = Brow[2*jj + 1];
+                    double* yrow = Y_c128 + 2LL * (long long)(c0 + jj) * nrhs;
+                    for (int r = 0; r < nrhs; ++r) {
+                        double xr = xrow[2*r], xi = xrow[2*r + 1];
+                        yrow[2*r]     += br * xr - bi * xi;
+                        yrow[2*r + 1] += br * xi + bi * xr;
                     }
                 }
             }
         }
-    }
-    #pragma omp parallel for schedule(static)
-    for (long long idx = 0; idx < (long long)ylen; ++idx) {
-        double acc = Y_c128[idx];
-        for (int t = 0; t < nt; ++t) acc += priv[t][idx];
-        Y_c128[idx] = acc;
     }
 }
 
@@ -1899,29 +2199,29 @@ extern "C" void hmat_far_matvec_cpp(
     double* Y_c128,
     int n_threads
 ) {
+    if (n_total <= 0 || n_far <= 0 || nrhs <= 0) return;
     if (n_threads > 0) omp_set_num_threads(n_threads);
     int nt = omp_get_max_threads();
     size_t ylen = (size_t)n_total * (size_t)nrhs * 2;
-    std::vector<std::vector<double>> priv(nt);
-    #pragma omp parallel
-    {
-        int tid = omp_get_thread_num();
-        priv[tid].assign(ylen, 0.0);
-        double* Yp = priv[tid].data();
-        std::vector<double> tmp_re, tmp_im;
-        #pragma omp for schedule(dynamic, 4)
+
+    // Bounded-RAM hybrid (P1-16 safe): when single-thread or nt * sizeof(Y) <= 24 MB,
+    // use single-pass per-block contraction + scatter (zero strip_p1/p2 rebuild, single OMP barrier!).
+    static constexpr size_t MAX_FAR_SINGLE_PASS_BYTES = 24ULL * 1024ULL * 1024ULL;
+    if (nt <= 1) {
+        std::vector<double> tre, tim;
         for (int b = 0; b < n_far; ++b) {
             int k = blk_rank[b];
             if (k <= 0) continue;
             int r0 = row_off[b], c0 = col_off[b], m = blk_m[b], n = blk_n[b];
             const float* U = U_c64 + 2LL * u_off[b];
             const float* V = V_c64 + 2LL * v_off[b];
-            tmp_re.assign((size_t)k * nrhs, 0.0);
-            tmp_im.assign((size_t)k * nrhs, 0.0);
+            size_t kr = (size_t)k * (size_t)nrhs;
+            if (tre.size() < kr) { tre.resize(kr); tim.resize(kr); }
             for (int p = 0; p < k; ++p) {
                 const float* Vp = V + 2LL * p * n;
-                double* tr = tmp_re.data() + (size_t)p * nrhs;
-                double* ti = tmp_im.data() + (size_t)p * nrhs;
+                double* tr = tre.data() + (size_t)p * nrhs;
+                double* ti = tim.data() + (size_t)p * nrhs;
+                for (int r = 0; r < nrhs; ++r) { tr[r] = 0.0; ti[r] = 0.0; }
                 for (int jj = 0; jj < n; ++jj) {
                     double vr = (double)Vp[2*jj], vi = (double)Vp[2*jj + 1];
                     const double* xrow = X_c128 + 2LL * (long long)(c0 + jj) * nrhs;
@@ -1934,11 +2234,11 @@ extern "C" void hmat_far_matvec_cpp(
             }
             for (int p = 0; p < k; ++p) {
                 const float* Up = U + 2LL * p * m;
-                const double* tr = tmp_re.data() + (size_t)p * nrhs;
-                const double* ti = tmp_im.data() + (size_t)p * nrhs;
+                const double* tr = tre.data() + (size_t)p * nrhs;
+                const double* ti = tim.data() + (size_t)p * nrhs;
                 for (int ii = 0; ii < m; ++ii) {
                     double ur = (double)Up[2*ii], ui = (double)Up[2*ii + 1];
-                    double* yrow = Yp + 2LL * (long long)(r0 + ii) * nrhs;
+                    double* yrow = Y_c128 + 2LL * (long long)(r0 + ii) * nrhs;
                     for (int r = 0; r < nrhs; ++r) {
                         yrow[2*r]     += ur * tr[r] - ui * ti[r];
                         yrow[2*r + 1] += ur * ti[r] + ui * tr[r];
@@ -1946,12 +2246,11 @@ extern "C" void hmat_far_matvec_cpp(
                 }
             }
             if (r0 != c0) {
-                tmp_re.assign((size_t)k * nrhs, 0.0);
-                tmp_im.assign((size_t)k * nrhs, 0.0);
                 for (int p = 0; p < k; ++p) {
                     const float* Up = U + 2LL * p * m;
-                    double* tr = tmp_re.data() + (size_t)p * nrhs;
-                    double* ti = tmp_im.data() + (size_t)p * nrhs;
+                    double* tr = tre.data() + (size_t)p * nrhs;
+                    double* ti = tim.data() + (size_t)p * nrhs;
+                    for (int r = 0; r < nrhs; ++r) { tr[r] = 0.0; ti[r] = 0.0; }
                     for (int ii = 0; ii < m; ++ii) {
                         double ur = (double)Up[2*ii], ui = (double)Up[2*ii + 1];
                         const double* xrow = X_c128 + 2LL * (long long)(r0 + ii) * nrhs;
@@ -1964,11 +2263,11 @@ extern "C" void hmat_far_matvec_cpp(
                 }
                 for (int p = 0; p < k; ++p) {
                     const float* Vp = V + 2LL * p * n;
-                    const double* tr = tmp_re.data() + (size_t)p * nrhs;
-                    const double* ti = tmp_im.data() + (size_t)p * nrhs;
+                    const double* tr = tre.data() + (size_t)p * nrhs;
+                    const double* ti = tim.data() + (size_t)p * nrhs;
                     for (int jj = 0; jj < n; ++jj) {
                         double vr = (double)Vp[2*jj], vi = (double)Vp[2*jj + 1];
-                        double* yrow = Yp + 2LL * (long long)(c0 + jj) * nrhs;
+                        double* yrow = Y_c128 + 2LL * (long long)(c0 + jj) * nrhs;
                         for (int r = 0; r < nrhs; ++r) {
                             yrow[2*r]     += vr * tr[r] - vi * ti[r];
                             yrow[2*r + 1] += vr * ti[r] + vi * tr[r];
@@ -1977,12 +2276,245 @@ extern "C" void hmat_far_matvec_cpp(
                 }
             }
         }
+        return;
     }
-    #pragma omp parallel for schedule(static)
-    for (long long idx = 0; idx < (long long)ylen; ++idx) {
-        double acc = Y_c128[idx];
-        for (int t = 0; t < nt; ++t) acc += priv[t][idx];
-        Y_c128[idx] = acc;
+
+    if ((size_t)nt <= MAX_FAR_SINGLE_PASS_BYTES / std::max<size_t>(ylen * sizeof(double), 1)) {
+        std::vector<double> flat_buf((size_t)nt * ylen, 0.0);
+        #pragma omp parallel
+        {
+            int tid = omp_get_thread_num();
+            double* Yp = flat_buf.data() + (size_t)tid * ylen;
+            std::vector<double> tre, tim;
+            #pragma omp for schedule(dynamic, 4)
+            for (int b = 0; b < n_far; ++b) {
+                int k = blk_rank[b];
+                if (k <= 0) continue;
+                int r0 = row_off[b], c0 = col_off[b], m = blk_m[b], n = blk_n[b];
+                const float* U = U_c64 + 2LL * u_off[b];
+                const float* V = V_c64 + 2LL * v_off[b];
+                size_t kr = (size_t)k * (size_t)nrhs;
+                if (tre.size() < kr) { tre.resize(kr); tim.resize(kr); }
+                for (int p = 0; p < k; ++p) {
+                    const float* Vp = V + 2LL * p * n;
+                    double* tr = tre.data() + (size_t)p * nrhs;
+                    double* ti = tim.data() + (size_t)p * nrhs;
+                    for (int r = 0; r < nrhs; ++r) { tr[r] = 0.0; ti[r] = 0.0; }
+                    for (int jj = 0; jj < n; ++jj) {
+                        double vr = (double)Vp[2*jj], vi = (double)Vp[2*jj + 1];
+                        const double* xrow = X_c128 + 2LL * (long long)(c0 + jj) * nrhs;
+                        for (int r = 0; r < nrhs; ++r) {
+                            double xr = xrow[2*r], xi = xrow[2*r + 1];
+                            tr[r] += vr * xr - vi * xi;
+                            ti[r] += vr * xi + vi * xr;
+                        }
+                    }
+                }
+                for (int p = 0; p < k; ++p) {
+                    const float* Up = U + 2LL * p * m;
+                    const double* tr = tre.data() + (size_t)p * nrhs;
+                    const double* ti = tim.data() + (size_t)p * nrhs;
+                    for (int ii = 0; ii < m; ++ii) {
+                        double ur = (double)Up[2*ii], ui = (double)Up[2*ii + 1];
+                        double* yrow = Yp + 2LL * (long long)(r0 + ii) * nrhs;
+                        for (int r = 0; r < nrhs; ++r) {
+                            yrow[2*r]     += ur * tr[r] - ui * ti[r];
+                            yrow[2*r + 1] += ur * ti[r] + ui * tr[r];
+                        }
+                    }
+                }
+                if (r0 != c0) {
+                    for (int p = 0; p < k; ++p) {
+                        const float* Up = U + 2LL * p * m;
+                        double* tr = tre.data() + (size_t)p * nrhs;
+                        double* ti = tim.data() + (size_t)p * nrhs;
+                        for (int r = 0; r < nrhs; ++r) { tr[r] = 0.0; ti[r] = 0.0; }
+                        for (int ii = 0; ii < m; ++ii) {
+                            double ur = (double)Up[2*ii], ui = (double)Up[2*ii + 1];
+                            const double* xrow = X_c128 + 2LL * (long long)(r0 + ii) * nrhs;
+                            for (int r = 0; r < nrhs; ++r) {
+                                double xr = xrow[2*r], xi = xrow[2*r + 1];
+                                tr[r] += ur * xr - ui * xi;
+                                ti[r] += ur * xi + ui * xr;
+                            }
+                        }
+                    }
+                    for (int p = 0; p < k; ++p) {
+                        const float* Vp = V + 2LL * p * n;
+                        const double* tr = tre.data() + (size_t)p * nrhs;
+                        const double* ti = tim.data() + (size_t)p * nrhs;
+                        for (int jj = 0; jj < n; ++jj) {
+                            double vr = (double)Vp[2*jj], vi = (double)Vp[2*jj + 1];
+                            double* yrow = Yp + 2LL * (long long)(c0 + jj) * nrhs;
+                            for (int r = 0; r < nrhs; ++r) {
+                                yrow[2*r]     += vr * tr[r] - vi * ti[r];
+                                yrow[2*r + 1] += vr * ti[r] + vi * tr[r];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        #pragma omp parallel for schedule(static)
+        for (long long idx = 0; idx < (long long)ylen; ++idx) {
+            double acc = Y_c128[idx];
+            for (int t = 0; t < nt; ++t) acc += flat_buf[(size_t)t * ylen + (size_t)idx];
+            Y_c128[idx] = acc;
+        }
+        return;
+    }
+
+    int n_strips = std::min(n_total, std::max(1, nt * 4));
+    int strip_sz = (n_total + n_strips - 1) / n_strips;
+
+    // P1-16: Chunked two-phase far matvec (Phase 1: T = V^T X, U^T X parallel over blocks;
+    // Phase 2: U T, V T parallel over disjoint row strips directly into Y_c128).
+    // Strictly caps extra RAM <= ~8 MB regardless of n_threads (even 384 threads!), n_total, or nrhs!
+    static const int R_TILE = 8;
+    static const int64_t MAX_CHUNK_RANKS = 32768;
+
+    std::vector<int64_t> chunk_roff;
+    std::vector<double> T1_re, T1_im, T2_re, T2_im;
+    std::vector<std::vector<int>> strip_p1(n_strips), strip_p2(n_strips);
+
+    int b_start = 0;
+    while (b_start < n_far) {
+        int b_end = b_start;
+        int64_t sum_k = 0;
+        while (b_end < n_far) {
+            int k = blk_rank[b_end];
+            if (b_end > b_start && sum_k + std::max(0, k) > MAX_CHUNK_RANKS) break;
+            sum_k += std::max(0, k);
+            ++b_end;
+        }
+        int nb = b_end - b_start;
+        if (sum_k <= 0) { b_start = b_end; continue; }
+
+        chunk_roff.resize(nb);
+        int64_t cur_k = 0;
+        for (int lb = 0; lb < nb; ++lb) {
+            chunk_roff[lb] = cur_k;
+            int k = blk_rank[b_start + lb];
+            if (k > 0) cur_k += k;
+        }
+
+        for (int s = 0; s < n_strips; ++s) { strip_p1[s].clear(); strip_p2[s].clear(); }
+        for (int lb = 0; lb < nb; ++lb) {
+            int b = b_start + lb;
+            if (blk_rank[b] <= 0) continue;
+            int r0 = row_off[b], c0 = col_off[b], m = blk_m[b], n = blk_n[b];
+            if (m > 0) {
+                int s0 = r0 / strip_sz, s1 = std::min(n_strips - 1, (r0 + m - 1) / strip_sz);
+                for (int s = s0; s <= s1; ++s) strip_p1[s].push_back(lb);
+            }
+            if (r0 != c0 && n > 0) {
+                int s0 = c0 / strip_sz, s1 = std::min(n_strips - 1, (c0 + n - 1) / strip_sz);
+                for (int s = s0; s <= s1; ++s) strip_p2[s].push_back(lb);
+            }
+        }
+
+        for (int rb = 0; rb < nrhs; rb += R_TILE) {
+            int rcnt = std::min(R_TILE, nrhs - rb);
+            size_t tsz = (size_t)sum_k * (size_t)rcnt;
+            T1_re.assign(tsz, 0.0); T1_im.assign(tsz, 0.0);
+            T2_re.assign(tsz, 0.0); T2_im.assign(tsz, 0.0);
+
+            // Phase 1: Parallel contractions T1 = V^T X and T2 = U^T X (zero duplicate FLOPs!)
+            #pragma omp parallel for schedule(dynamic, 4) if (nt > 1)
+            for (int lb = 0; lb < nb; ++lb) {
+                int b = b_start + lb;
+                int k = blk_rank[b];
+                if (k <= 0) continue;
+                int r0 = row_off[b], c0 = col_off[b], m = blk_m[b], n = blk_n[b];
+                const float* U = U_c64 + 2LL * u_off[b];
+                const float* V = V_c64 + 2LL * v_off[b];
+                int64_t toff = chunk_roff[lb] * (int64_t)rcnt;
+                for (int p = 0; p < k; ++p) {
+                    const float* Vp = V + 2LL * p * n;
+                    double* tr = T1_re.data() + toff + (int64_t)p * rcnt;
+                    double* ti = T1_im.data() + toff + (int64_t)p * rcnt;
+                    for (int jj = 0; jj < n; ++jj) {
+                        double vr = (double)Vp[2*jj], vi = (double)Vp[2*jj + 1];
+                        const double* xrow = X_c128 + 2LL * ((long long)(c0 + jj) * nrhs + rb);
+                        for (int r = 0; r < rcnt; ++r) {
+                            double xr = xrow[2*r], xi = xrow[2*r + 1];
+                            tr[r] += vr * xr - vi * xi;
+                            ti[r] += vr * xi + vi * xr;
+                        }
+                    }
+                }
+                if (r0 != c0) {
+                    for (int p = 0; p < k; ++p) {
+                        const float* Up = U + 2LL * p * m;
+                        double* tr = T2_re.data() + toff + (int64_t)p * rcnt;
+                        double* ti = T2_im.data() + toff + (int64_t)p * rcnt;
+                        for (int ii = 0; ii < m; ++ii) {
+                            double ur = (double)Up[2*ii], ui = (double)Up[2*ii + 1];
+                            const double* xrow = X_c128 + 2LL * ((long long)(r0 + ii) * nrhs + rb);
+                            for (int r = 0; r < rcnt; ++r) {
+                                double xr = xrow[2*r], xi = xrow[2*r + 1];
+                                tr[r] += ur * xr - ui * xi;
+                                ti[r] += ur * xi + ui * xr;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Phase 2: Disjoint row-strip scatter directly into Y_c128 (zero locks, zero extra Y RAM!)
+            #pragma omp parallel for schedule(dynamic, 1) if (n_strips > 1)
+            for (int s = 0; s < n_strips; ++s) {
+                int row_lo = s * strip_sz;
+                int row_hi = std::min(n_total, row_lo + strip_sz);
+                const std::vector<int>& p1 = strip_p1[s];
+                for (size_t idx_l = 0; idx_l < p1.size(); ++idx_l) {
+                    int lb = p1[idx_l];
+                    int b = b_start + lb;
+                    int r0 = row_off[b], m = blk_m[b], k = blk_rank[b];
+                    const float* U = U_c64 + 2LL * u_off[b];
+                    int64_t toff = chunk_roff[lb] * (int64_t)rcnt;
+                    int ii_lo = std::max(0, row_lo - r0);
+                    int ii_hi = std::min(m, row_hi - r0);
+                    for (int p = 0; p < k; ++p) {
+                        const float* Up = U + 2LL * p * m;
+                        const double* tr = T1_re.data() + toff + (int64_t)p * rcnt;
+                        const double* ti = T1_im.data() + toff + (int64_t)p * rcnt;
+                        for (int ii = ii_lo; ii < ii_hi; ++ii) {
+                            double ur = (double)Up[2*ii], ui = (double)Up[2*ii + 1];
+                            double* yrow = Y_c128 + 2LL * ((long long)(r0 + ii) * nrhs + rb);
+                            for (int r = 0; r < rcnt; ++r) {
+                                yrow[2*r]     += ur * tr[r] - ui * ti[r];
+                                yrow[2*r + 1] += ur * ti[r] + ui * tr[r];
+                            }
+                        }
+                    }
+                }
+                const std::vector<int>& p2 = strip_p2[s];
+                for (size_t idx_l = 0; idx_l < p2.size(); ++idx_l) {
+                    int lb = p2[idx_l];
+                    int b = b_start + lb;
+                    int c0 = col_off[b], n = blk_n[b], k = blk_rank[b];
+                    const float* V = V_c64 + 2LL * v_off[b];
+                    int64_t toff = chunk_roff[lb] * (int64_t)rcnt;
+                    int jj_lo = std::max(0, row_lo - c0);
+                    int jj_hi = std::min(n, row_hi - c0);
+                    for (int p = 0; p < k; ++p) {
+                        const float* Vp = V + 2LL * p * n;
+                        const double* tr = T2_re.data() + toff + (int64_t)p * rcnt;
+                        const double* ti = T2_im.data() + toff + (int64_t)p * rcnt;
+                        for (int jj = jj_lo; jj < jj_hi; ++jj) {
+                            double vr = (double)Vp[2*jj], vi = (double)Vp[2*jj + 1];
+                            double* yrow = Y_c128 + 2LL * ((long long)(c0 + jj) * nrhs + rb);
+                            for (int r = 0; r < rcnt; ++r) {
+                                yrow[2*r]     += vr * tr[r] - vi * ti[r];
+                                yrow[2*r + 1] += vr * ti[r] + vi * tr[r];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        b_start = b_end;
     }
 }
 

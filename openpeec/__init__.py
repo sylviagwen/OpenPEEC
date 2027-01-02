@@ -1,5 +1,5 @@
 """
-OpenPEEC v0.7.3 — Unified Full-Wave PEEC/MPIE EM Engine (GPU CUDA + CPU OpenMP).
+OpenPEEC v0.7.5 — Unified Full-Wave PEEC/MPIE EM Engine (GPU CUDA + CPU OpenMP).
 
 Single unified entry point covering both single passive devices and full-chip multi-device
 layouts via automatic engine selection across:
@@ -13,7 +13,7 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-__version__ = "0.7.3"
+__version__ = "0.7.5"
 
 _LAZY_EXPORTS = {
     "load_process": (".stackup", "load_process"),
@@ -32,6 +32,7 @@ _LAZY_EXPORTS = {
     "HAS_CUPY": ("._xp", "HAS_CUPY"),
     "device_summary": ("._xp", "device_summary"),
     "kernel_status": ("._kernels", "kernel_status"),
+    "KERNEL_ABI_VERSION": ("._kernels", "KERNEL_ABI_VERSION"),
     "detect_abi_tag": ("._kernels", "detect_abi_tag"),
 }
 
@@ -40,6 +41,7 @@ __all__ = [
     "HAS_CUPY",
     "device_summary",
     "kernel_status",
+    "KERNEL_ABI_VERSION",
     "detect_abi_tag",
     "load_process",
     "parse_proc_file",

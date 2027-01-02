@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Demo 02: IHP SG13G2 100-200 GHz Sub-THz D-Band Edge-Coupled Balun (26 pts)
-Compares OpenPEEC v0.7.3 against open-source AWS Palace 3D FEM (AMR5).
+Compares OpenPEEC v0.7.5 against open-source AWS Palace 3D FEM (AMR5).
 """
 from __future__ import annotations
 
@@ -14,10 +14,13 @@ sys.path.insert(0, str(DEMO_DIR.parent))
 
 from _common import (  # noqa: E402
     STACKUP_DIR,
+    audit_demo_qa,
     audit_passivity_reciprocity,
     compare_sparams,
+    parse_touchstone_qa_header,
     read_touchstone,
     run_openpeec_cli,
+    write_demo_qa_json,
 )
 
 
@@ -55,13 +58,19 @@ def main() -> dict:
             fr, Sr = read_touchstone(ref_p)
             comps[key] = compare_sparams(f_p, S_p, fr, Sr)
 
+    qa = audit_demo_qa(f_p, S_p, solver_res=parse_touchstone_qa_header(out_snp) or None)
+    write_demo_qa_json(out_snp, qa, extra={"id": "demo_02_dband_balun_200g", **perf, "comparisons": comps})
+
     print(
         f"[Demo 02 RESULT] wall={perf['wall_s']:.2f}s | peak_RAM={perf['peak_ram_gb']:.2f} GB | "
         f"sv_max={sv_max:.6f} | rec_max={rec_max:.1e} | "
         f"vs_Palace_AMR5 S-RMS={comps.get('vs_palace_amr5', {}).get('s_rms_pct', '-')}% "
         f"(max|dS21|={comps.get('vs_palace_amr5', {}).get('max_ds21_db', '-')} dB)"
     )
-    return {"id": "demo_02_dband_balun_200g", **perf, "sv_max": sv_max, "rec_max": rec_max, "comparisons": comps}
+    if not qa["qa_passed"]:
+        print(f"[Demo 02 QA_FAIL] {qa['qa_failures']}", file=sys.stderr, flush=True)
+        raise SystemExit(3)
+    return {"id": "demo_02_dband_balun_200g", **perf, "sv_max": sv_max, "rec_max": rec_max, "comparisons": comps, "qa": qa}
 
 
 if __name__ == "__main__":

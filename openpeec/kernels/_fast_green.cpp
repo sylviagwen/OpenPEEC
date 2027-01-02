@@ -9,13 +9,15 @@ static constexpr double MU0 = 4.0 * 3.14159265358979323846e-7;
 static constexpr double EPS0 = 8.8541878128e-12;
 static constexpr double PI = 3.14159265358979323846;
 
+extern "C" int openpeec_kernel_abi_version() { return 705; }
+
 static inline cd j0_complex(cd z) {
     // Fast exact J0(z) for real or complex z (Re(z) >= 0, Im(z) >= 0)
     if (std::fabs(z.imag()) < 1e-15) {
         return cd(::j0(z.real()), 0.0);
     }
     double az = std::abs(z);
-    if (az <= 11.5) {
+    if (az <= 12.5) {
         cd z2_4 = -0.25 * z * z;
         cd term(1.0, 0.0);
         cd sum(1.0, 0.0);
@@ -411,7 +413,7 @@ static inline void eval_spec_on_kr(
     int n_kr, const std::vector<cd>& kr, const std::vector<cd>& wt,
     int n_pairs,
     const double* pair_za, const double* pair_zb,
-    const double* pair_cinf, const double* pair_eps_asym,
+    const double* pair_cinf_re, const double* pair_cinf_im, const double* pair_eps_asym,
     int mode_flag,
     std::vector<cd>& spec // size n_pairs * n_kr
 ) {
@@ -458,7 +460,9 @@ static inline void eval_spec_on_kr(
         std::vector<cd> V_te(n_kr), V_tm(n_kr);
         for (int p = 0; p < n_pairs; ++p) {
             double dz = std::fabs(pair_za[p] - pair_zb[p]);
-            double c_inf = pair_cinf[p];
+            double c_inf_r = pair_cinf_re[p];
+            double c_inf_i = pair_cinf_im ? pair_cinf_im[p] : 0.0;
+            cd c_inf_c(c_inf_r, c_inf_i);
             double eps_asym = pair_eps_asym[p];
             cd kp2(w * w * MU0 * EPS0 * eps_asym, 0.0);
             eval_V_pair(pair_za[p], pair_zb[p], n_ly, n_kr, ly_zbot, ly_ztop, ly_thick,
@@ -468,14 +472,14 @@ static inline void eval_spec_on_kr(
             if (mode_flag == 2) {
                 for (int k = 0; k < n_kr; ++k) {
                     cd G_full = (w / (j_pos * kr[k] * kr[k])) * (V_te[k] - V_tm[k]);
-                    cd G_dir  = c_inf * std::exp(-kr[k] * dz) / (2.0 * EPS0 * kr[k]);
+                    cd G_dir  = c_inf_c * std::exp(-kr[k] * dz) / (2.0 * EPS0 * kr[k]);
                     spec[p * n_kr + k] = (G_full - G_dir) * wt[k];
                 }
             } else {
                 for (int k = 0; k < n_kr; ++k) {
                     cd kz_p = proper_kz(kp2, kr[k]);
                     cd G_full = (w / (j_pos * kr[k] * kr[k])) * (V_te[k] - V_tm[k]);
-                    cd G_dir  = c_inf * std::exp(j1 * kz_p * dz) / (cd(0.0, 2.0 * EPS0) * kz_p);
+                    cd G_dir  = c_inf_r * std::exp(j1 * kz_p * dz) / (cd(0.0, 2.0 * EPS0) * kz_p);
                     spec[p * n_kr + k] = (G_full - G_dir) * wt[k];
                 }
             }
@@ -494,7 +498,7 @@ static inline void eval_hankel64_group_cpp(
     int n_grid, const double* rho_grid,
     int n_pairs,
     const double* pair_za, const double* pair_zb,
-    const double* pair_cinf, const double* pair_eps_asym,
+    const double* pair_cinf_re, const double* pair_cinf_im, const double* pair_eps_asym,
     int mode_flag,
     double* out_re, double* out_im
 ) {
@@ -507,7 +511,8 @@ static inline void eval_hankel64_group_cpp(
     }
     std::vector<cd> spec_b;
     eval_spec_on_kr(n_ly, bottom_pec, ly_zbot, ly_ztop, ly_thick, ly_epsr, ly_sigma, ly_tand,
-                    w, eps_ref_A, n_base, kr_b, wt_b, n_pairs, pair_za, pair_zb, pair_cinf, pair_eps_asym,
+                    w, eps_ref_A, n_base, kr_b, wt_b, n_pairs, pair_za, pair_zb,
+                    pair_cinf_re, pair_cinf_im, pair_eps_asym,
                     mode_flag, spec_b);
 
     // 2. Tail contours on [k_split, inf): real axis for rho==0, 45-deg Hankel branches kr_p/kr_m for rho>0
@@ -524,7 +529,8 @@ static inline void eval_hankel64_group_cpp(
             wt_0[k] = kr_0[k] * ds_pts[k] * inv_2pi;
         }
         eval_spec_on_kr(n_ly, bottom_pec, ly_zbot, ly_ztop, ly_thick, ly_epsr, ly_sigma, ly_tand,
-                        w, eps_ref_A, n_tail, kr_0, wt_0, n_pairs, pair_za, pair_zb, pair_cinf, pair_eps_asym,
+                        w, eps_ref_A, n_tail, kr_0, wt_0, n_pairs, pair_za, pair_zb,
+                        pair_cinf_re, pair_cinf_im, pair_eps_asym,
                         mode_flag, spec_r0);
     }
     if (has_pos) {
@@ -537,10 +543,12 @@ static inline void eval_hankel64_group_cpp(
             wt_m[k] = 0.5 * kr_m[k] * cd(ds_pts[k], -ds_pts[k]) * inv_2pi;
         }
         eval_spec_on_kr(n_ly, bottom_pec, ly_zbot, ly_ztop, ly_thick, ly_epsr, ly_sigma, ly_tand,
-                        w, eps_ref_A, n_tail, kr_p, wt_p, n_pairs, pair_za, pair_zb, pair_cinf, pair_eps_asym,
+                        w, eps_ref_A, n_tail, kr_p, wt_p, n_pairs, pair_za, pair_zb,
+                        pair_cinf_re, pair_cinf_im, pair_eps_asym,
                         mode_flag, spec_p);
         eval_spec_on_kr(n_ly, bottom_pec, ly_zbot, ly_ztop, ly_thick, ly_epsr, ly_sigma, ly_tand,
-                        w, eps_ref_A, n_tail, kr_m, wt_m, n_pairs, pair_za, pair_zb, pair_cinf, pair_eps_asym,
+                        w, eps_ref_A, n_tail, kr_m, wt_m, n_pairs, pair_za, pair_zb,
+                        pair_cinf_re, pair_cinf_im, pair_eps_asym,
                         mode_flag, spec_m);
     }
 
@@ -595,7 +603,7 @@ extern "C" void eval_hankel64_tasks_omp(
     const double* all_s, const double* all_ds,
     const int* task_pair_off, const int* task_pair_len,
     const double* all_za, const double* all_zb,
-    const double* all_cinf, const double* all_eps_asym,
+    const double* all_cinf_re, const double* all_cinf_im, const double* all_eps_asym,
     double* all_out_re, double* all_out_im,
     int n_threads
 ) {
@@ -612,7 +620,8 @@ extern "C" void eval_hankel64_tasks_omp(
             bl, all_bkr_re + bo, all_bkr_im + bo, all_bdk_re + bo, all_bdk_im + bo,
             task_ksplit[t], tl, all_s + to, all_ds + to,
             n_grid, rho_grid,
-            pl, all_za + po, all_zb + po, all_cinf + po, all_eps_asym + po,
+            pl, all_za + po, all_zb + po,
+            all_cinf_re + po, all_cinf_im ? (all_cinf_im + po) : nullptr, all_eps_asym + po,
             task_mode[t],
             all_out_re + (long long)po * n_grid,
             all_out_im + (long long)po * n_grid

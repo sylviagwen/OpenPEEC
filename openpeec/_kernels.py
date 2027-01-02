@@ -1,9 +1,10 @@
 """
-Unified multi-ABI C++/OpenMP kernel loader for OpenPEEC v0.7.3.
+Unified multi-ABI C++/OpenMP kernel loader for OpenPEEC v0.7.5.
 
 Automatically selects the matching prebuilt shared library (`el7_x86_64` for glibc < 2.28,
-`el8_x86_64` for glibc >= 2.28) or honors `OPENPEEC_KERNEL_DIR`, eliminating per-module
-`ctypes.CDLL` duplication and cross-server ABI mismatches.
+`el8_x86_64` for glibc >= 2.28) or honors `OPENPEEC_KERNEL_DIR`, and enforces a strict
+ABI version handshake (`openpeec_kernel_abi_version() == KERNEL_ABI_VERSION`) to prevent
+silent segfaults from stale shared libraries.
 """
 from __future__ import annotations
 
@@ -11,6 +12,8 @@ import ctypes
 import os
 import platform
 from typing import Any, Dict, List, Optional, Tuple
+
+KERNEL_ABI_VERSION: int = 705
 
 KERNEL_NAMES: Tuple[str, ...] = (
     "_fast_green",
@@ -21,7 +24,25 @@ KERNEL_NAMES: Tuple[str, ...] = (
 
 _LOADED_LIBS: Dict[str, ctypes.CDLL] = {}
 _LOADED_PATHS: Dict[str, str] = {}
+_LOADED_ABI_VERSIONS: Dict[str, int] = {}
 _LOAD_ERRORS: Dict[str, str] = {}
+
+
+def verify_kernel_abi(lib: ctypes.CDLL, expected: int = KERNEL_ABI_VERSION, path: str = "<unknown>") -> int:
+    """Verify exported openpeec_kernel_abi_version() symbol matches expected ABI version."""
+    fn = getattr(lib, "openpeec_kernel_abi_version", None)
+    if fn is None:
+        raise OSError(
+            f"{path}: missing openpeec_kernel_abi_version() symbol (stale pre-0.7.5 binary; expected ABI {expected})"
+        )
+    fn.argtypes = []
+    fn.restype = ctypes.c_int
+    got = int(fn())
+    if got != int(expected):
+        raise OSError(
+            f"{path}: kernel ABI version mismatch (got {got}, expected {expected})"
+        )
+    return got
 
 
 def detect_glibc_version() -> Tuple[int, int]:
@@ -84,12 +105,14 @@ def load_kernel(name: str, required: bool = True) -> Optional[ctypes.CDLL]:
             continue
         try:
             lib = ctypes.CDLL(path)
+            abi_ver = verify_kernel_abi(lib, expected=KERNEL_ABI_VERSION, path=path)
             _LOADED_LIBS[key] = lib
             _LOADED_PATHS[key] = path
+            _LOADED_ABI_VERSIONS[key] = abi_ver
             _LOAD_ERRORS.pop(key, None)
             return lib
         except OSError as exc:
-            errs.append(f"{path}: {exc}")
+            errs.append(str(exc) if path in str(exc) else f"{path}: {exc}")
 
     err_msg = (
         f"Failed to load OpenPEEC C++ kernel '{key}.so' (host ABI={detect_abi_tag()}). "
@@ -112,6 +135,8 @@ def kernel_status() -> Dict[str, Dict[str, Any]]:
             "loaded": lib is not None,
             "path": _LOADED_PATHS.get(name),
             "abi": abi,
+            "abi_version": _LOADED_ABI_VERSIONS.get(name),
+            "expected_abi_version": KERNEL_ABI_VERSION,
             "error": _LOAD_ERRORS.get(name),
         }
     return status

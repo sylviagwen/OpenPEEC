@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openpeec"
-version = "0.7.3"
+version = "0.7.5"
 description = "Full-wave 2.5D/3D PEEC/MPIE electromagnetic solver for RF, mmWave, and analog IC (single-device to full-chip GPU FMM + strictly-passive AFS)"
 readme = "README.md"
 license = {text = "Apache-2.0"}

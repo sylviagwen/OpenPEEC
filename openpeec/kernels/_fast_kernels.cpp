@@ -665,6 +665,10 @@ extern "C" void eval_block_dgp_avg_cpp(
 // ============================================================================
 static constexpr double EPS0_FK = 8.854187817e-12;
 
+extern "C" int openpeec_kernel_abi_version() {
+    return 705;
+}
+
 extern "C" void assemble_Zf_cpp(
     int nf,
     double w,
@@ -710,9 +714,9 @@ extern "C" void assemble_Zf_cpp(
             }
             if (i == j) {
                 re += r_eff[i];
-                if (x_eff) {
+                if (x_eff && im > 0.0) {
                     double x_add = x_eff[i];
-                    if (im > 0.0 && im + x_add < 0.25 * im) x_add = -0.75 * im;
+                    if (im + x_add < 0.25 * im) x_add = -0.75 * im;
                     im += x_add;
                 }
             }
@@ -753,6 +757,7 @@ extern "C" void assemble_Ptot_cpp(
     const double* gp_re,
     const double* gp_im,
     const double* c_inf_mat,
+    const double* c_inf_im_mat,
     const double* k_pair_mat,
     int static_direct,
     double* out_P,
@@ -785,7 +790,8 @@ extern "C" void assemble_Ptot_cpp(
             long long idx_ji = (long long)j * np_cnt + i;
             int zj = pan_zid[j];
             int zpair = zi * n_pz + zj;
-            double c_inf = c_inf_mat[zpair];
+            double c_inf_re = c_inf_mat[zpair];
+            double c_inf_im = c_inf_im_mat ? c_inf_im_mat[zpair] : 0.0;
             double k_pair = k_pair_mat[zpair];
             const double* tab_re = gp_re + zpair * n_grid;
             const double* tab_im = gp_im + zpair * n_grid;
@@ -793,16 +799,18 @@ extern "C" void assemble_Ptot_cpp(
             double p0 = P0_unit[idx_ij];
             double dir_re, dir_im;
             if (static_direct) {
-                dir_re = c_inf * p0;
-                dir_im = 0.0;
+                dir_re = c_inf_re * p0;
+                dir_im = c_inf_im * p0;
             } else if (i == j) {
-                dir_re = c_inf * p0;
-                dir_im = -c_inf * k_pair / (4.0 * M_PI * EPS0_FK);
+                double k_s = k_pair / (4.0 * M_PI * EPS0_FK);
+                dir_re = c_inf_re * p0 + c_inf_im * k_s;
+                dir_im = c_inf_im * p0 - c_inf_re * k_s;
             } else {
                 double ang = k_pair * R_pp[idx_ij];
-                double cp0 = c_inf * p0;
-                dir_re = cp0 * std::cos(ang);
-                dir_im = -cp0 * std::sin(ang);
+                double re_p = p0 * std::cos(ang);
+                double im_p = -p0 * std::sin(ang);
+                dir_re = c_inf_re * re_p - c_inf_im * im_p;
+                dir_im = c_inf_re * im_p + c_inf_im * re_p;
             }
 
             double cjx_c = centers[3*j], cjy_c = centers[3*j+1], cjz_c = centers[3*j+2];

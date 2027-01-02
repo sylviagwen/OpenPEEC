@@ -21,6 +21,7 @@ import numpy as np
 from .stackup import (
     ParsedProcess, ParsedConductor, ParsedVia,
     parsed_process_to_stackup_dict, parse_ohms_per_via_map,
+    compute_via_resistance_ohm, lookup_via_area_table,
 )
 from .discovery import DiscoveredArchetype, DiscoveryResult, RectPoly
 
@@ -208,10 +209,43 @@ def _estimate_island_width_um(poly: gdstk.Polygon) -> float:
     by = abs(bb[1][1] - bb[0][1])
     fill = area / max(bx * by, 1e-12)
     w_est = 2.0 * area / perim
-    # Only treat as a solid wide plate (e.g. MIM / pad) when fill_ratio > 0.72!
-    if fill > 0.72 and max(bx, by) < 2.5 * min(bx, by):
+    # Pure axis-aligned rectangle (fill > 0.985) or solid wide plate -> exact width is min(bx, by)
+    # (avoids 2*A/P underestimating rectangular trace widths by W/(L+W) during rsh_table lookup!)
+    if fill > 0.985 or (fill > 0.72 and max(bx, by) < 2.5 * min(bx, by)):
         return max(0.08, min(bx, by))
     return max(0.08, min(min(bx, by), w_est))
+
+
+def _estimate_per_island_spacings_um(polys: List[gdstk.Polygon], default_isolated_um: float = 5.0) -> List[float]:
+    """Compute per-island nearest-neighbor spacing (um) on a layer (vectorized O(N^2) bbox check)."""
+    n = len(polys)
+    if n < 2:
+        return [float(default_isolated_um)] * n
+    bbs = np.empty((n, 4), dtype=np.float64)
+    valid = np.zeros(n, dtype=bool)
+    for i, p in enumerate(polys):
+        bb = p.bounding_box()
+        if bb is not None:
+            bbs[i] = (float(bb[0][0]), float(bb[0][1]), float(bb[1][0]), float(bb[1][1]))
+            valid[i] = True
+    out = [float(default_isolated_um)] * n
+    if n <= 4000:
+        for i in range(n):
+            if not valid[i]:
+                continue
+            gx = np.maximum(0.0, np.maximum(bbs[i, 0] - bbs[:, 2], bbs[:, 0] - bbs[i, 2]))
+            gy = np.maximum(0.0, np.maximum(bbs[i, 1] - bbs[:, 3], bbs[:, 1] - bbs[i, 3]))
+            g = np.hypot(gx, gy)
+            g[i] = 1e9
+            g[~valid] = 1e9
+            pos = g[g > 1e-4]
+            if len(pos) > 0:
+                mn = float(np.min(pos))
+                out[i] = mn if mn < 100.0 else float(default_isolated_um)
+    else:
+        g_layer = _estimate_layer_spacing_um(polys)
+        out = [float(g_layer)] * n
+    return out
 
 
 def _estimate_layer_spacing_um(polys: List[gdstk.Polygon]) -> float:
@@ -238,6 +272,29 @@ def _estimate_layer_spacing_um(polys: List[gdstk.Polygon]) -> float:
     return float(min_gap) if min_gap < 100.0 else 3.0
 
 
+def compute_skin_lane_ratio(
+    width_um: float,
+    delta_um: float,
+    n_lanes: int,
+    base_ratio: float = 2.2,
+) -> float:
+    """First-principles delta(f_max)-anchored horizontal transverse lane grading ratio (dual of _skin_z_ratio)."""
+    if n_lanes < 3 or delta_um <= 0.0 or width_um <= 1.5 or width_um < 3.0 * delta_um:
+        return float(base_ratio)
+    target_frac = min(0.42 / max(n_lanes / 2.0, 1.0), max(0.04, (2.0 * delta_um) / width_um))
+    r_max = 2.85 if n_lanes >= 5 else 2.65
+    lo_r, hi_r = max(1.8, float(base_ratio)), max(r_max, float(base_ratio))
+    if float(_nonuniform_partition(n_lanes, ratio=lo_r)[0]) <= target_frac:
+        return lo_r
+    for _ in range(20):
+        mid_r = 0.5 * (lo_r + hi_r)
+        if float(_nonuniform_partition(n_lanes, ratio=mid_r)[0]) > target_frac:
+            lo_r = mid_r
+        else:
+            hi_r = mid_r
+    return hi_r
+
+
 def _refine_interval_1d(
     a: float,
     b: float,
@@ -259,8 +316,8 @@ def _refine_interval_1d(
     if d <= 2.0 * min_cell_um:
         return []
 
-    # Narrow trace / finger exposed on BOTH sides
-    if exp_left and exp_right and d <= 2.2 * max_seg_um:
+    # Narrow trace / RF microstrip exposed on BOTH sides (allow up to 32 um for RF traces)
+    if exp_left and exp_right and d <= (max(2.2 * max_seg_um, 32.0) if rf_arm else 2.2 * max_seg_um):
         if d <= 0.35:
             return []
         if d <= 0.85:
@@ -1458,11 +1515,11 @@ def _shared_wall_overlap_1d(
 def _segment_inside_polys(
     p0_um: np.ndarray, p1_um: np.ndarray, polys: List[gdstk.Polygon], n_samples: int = 7
 ) -> bool:
-    """Strict interior check: length-adaptive sampling including [0.05, 0.95] along [p0_um, p1_um]."""
+    """Strict interior check: length-adaptive sampling always covering audit_mesh_topology points [0.05, 0.25, 0.50, 0.75, 0.95]."""
     seg_len = float(np.linalg.norm(p1_um - p0_um))
     n_eff = max(int(n_samples), min(41, int(math.ceil(seg_len / 1.0)) + 2))
     ts_base = np.linspace(0.0, 1.0, n_eff)
-    ts = np.unique(np.concatenate([ts_base, np.array([0.05, 0.95], dtype=np.float64)]))[:, None]
+    ts = np.unique(np.concatenate([ts_base, np.array([0.05, 0.25, 0.50, 0.75, 0.95], dtype=np.float64)]))[:, None]
     pts = (1.0 - ts) * p0_um[None, :] + ts * p1_um[None, :]
     return bool(np.all(gdstk.inside(pts, polys)))
 
@@ -1774,7 +1831,7 @@ def build_gds_mesh(
     max_panel_um: Optional[float] = None,
     local_arm_blocks: bool = True,
     arm_transverse_fils: bool = False,
-    gnd_outer_seg_um: float = 16.0,
+    gnd_outer_seg_um: float = 28.0,
     merge_vias: bool = True,
     heal_slots_um: Optional[float] = 5.0,
     f_max_hz: Optional[float] = None,
@@ -1783,6 +1840,8 @@ def build_gds_mesh(
     compress_bypass_moms: bool = False,
     sink_floating_pad_ports: bool = True,
     rf_adaptive_refine: bool = True,
+    uniform_sources: bool = True,
+    gds_lib: Optional[gdstk.Library] = None,
 ) -> dict:
     """
     Parse a GDSII layout using `parsed_proc` layer/via definitions and generate a complete
@@ -1791,42 +1850,29 @@ def build_gds_mesh(
     Signature matches `run_gpu_batch_regression.py`'s `gds_mesher(gds_path, cell_name, pp, meta)` hook!
     """
     t0 = time.perf_counter()
-    lib = gdstk.read_gds(gds_path)
+    lib = gds_lib if gds_lib is not None else gdstk.read_gds(gds_path)
     unit_to_um = float(lib.unit) / 1e-6
     gs = float(getattr(parsed_proc, "geom_scale", 1.0))
-    _bias_cache: Dict[Tuple[str, float, float], float] = getattr(parsed_proc, "_mesher_bias_cache", None)
-    if _bias_cache is None:
-        _bias_cache = {}
-        try:
-            setattr(parsed_proc, "_mesher_bias_cache", _bias_cache)
-        except Exception:
-            pass
-    _sig_cache: Dict[Tuple[str, float, float], float] = getattr(parsed_proc, "_mesher_sig_cache", None)
-    if _sig_cache is None:
-        _sig_cache = {}
-        try:
-            setattr(parsed_proc, "_mesher_sig_cache", _sig_cache)
-        except Exception:
-            pass
-    def _qdim(v: float) -> float:
-        fv = float(v)
-        if fv <= 2.0:
-            return round(fv, 2)
-        if fv <= 10.0:
-            return round(fv * 2.0) * 0.5
-        return round(min(fv, 50.0) / 5.0) * 5.0
+    # A3: Strictly call-local, high-precision (0.1 nm) memoization — never mutate parsed_proc
+    # with persistent cross-call caches and never bucket distinct widths into coarse history-dependent bins!
+    _bias_cache: Dict[Tuple[str, float, float], float] = {}
+    _sig_cache: Dict[Tuple[str, float, float], float] = {}
     def _eval_bias(cn: str, w_u: float, sp_u: float) -> float:
-        key = (cn, _qdim(w_u), _qdim(sp_u))
+        w_q = round(float(w_u), 4)
+        sp_q = round(float(sp_u), 4)
+        key = (cn, w_q, sp_q)
         val = _bias_cache.get(key)
         if val is None:
-            val = parsed_proc.eval_conductor_bias_um(cn, w_u, sp_u)
+            val = parsed_proc.eval_conductor_bias_um(cn, w_q, sp_q)
             _bias_cache[key] = val
         return val
     def _eval_sig(cn: str, w_u: float, sp_u: float) -> float:
-        key = (cn, _qdim(w_u), _qdim(sp_u))
+        w_q = round(float(w_u), 4)
+        sp_q = round(float(sp_u), 4)
+        key = (cn, w_q, sp_q)
         val = _sig_cache.get(key)
         if val is None:
-            val = parsed_proc.eval_conductor_sigma(cn, w_u, sp_u)
+            val = parsed_proc.eval_conductor_sigma(cn, w_q, sp_q)
             _sig_cache[key] = val
         return val
     scale_um = unit_to_um * gs
@@ -2149,11 +2195,16 @@ def build_gds_mesh(
 
     # Wavelength-aware mmWave ground/panel dispersion guard (Defect 4):
     # Prevent coarse ground planes (e.g. 85-130 um) from shifting >50 GHz silicon/substrate modes.
+    _compact_chip_mode = bool(compress_rf_moms or compress_bypass_moms)
     if f_max_hz is not None and float(f_max_hz) >= 25e9:
         eps_max_sub = max((float(ly.eps_r) for ly in parsed_proc.dielectric_layers), default=4.2)
         lam_sub_um = (2.99792458e8 / (float(f_max_hz) * math.sqrt(max(eps_max_sub, 1.0)))) * 1e6
-        gnd_cap = max(16.0, lam_sub_um / 28.0)
-        seg_cap = max(10.0, lam_sub_um / 45.0)
+        if _compact_chip_mode:
+            gnd_cap = max(16.0, lam_sub_um / 28.0)
+            seg_cap = max(10.0, lam_sub_um / 45.0)
+        else:
+            gnd_cap = max(18.0, lam_sub_um / 22.0)
+            seg_cap = max(9.0, lam_sub_um / 45.0)
         if float(gnd_outer_seg_um) > gnd_cap:
             gnd_outer_seg_um = gnd_cap
         if float(max_seg_um) > seg_cap:
@@ -2162,6 +2213,23 @@ def build_gds_mesh(
             max_panel_um = gnd_cap
         elif max_panel_um is None and float(f_max_hz) >= 40e9:
             max_panel_um = gnd_cap
+    elif f_max_hz is not None and 0.0 < float(f_max_hz) <= 2.5e9:
+        # Electrically tiny DC/low-GHz regime (lambda > 60 mm): relax default longitudinal
+        # segment length on non-capacitor layouts (min vertical conductor gap >= 2.0 um),
+        # preserving fine panel aspect ratios on close-gap MIM/parallel-plate capacitors.
+        _act_cs = [parsed_proc.conductors[cn] for cn in raw_cond_polys.keys() if cn in parsed_proc.conductors]
+        _min_vgap = 1e9
+        for _i in range(len(_act_cs)):
+            for _j in range(_i + 1, len(_act_cs)):
+                _a, _b = _act_cs[_i], _act_cs[_j]
+                _vg = max(0.0, max(_a.z_bot_um - (_b.z_bot_um + _b.thickness_um), _b.z_bot_um - (_a.z_bot_um + _a.thickness_um)))
+                if _vg < _min_vgap:
+                    _min_vgap = _vg
+        if _min_vgap >= 2.0:
+            if abs(float(max_seg_um) - 9.0) < 1e-6:
+                max_seg_um = 22.0
+            if abs(float(gnd_outer_seg_um) - 28.0) < 1e-6:
+                gnd_outer_seg_um = 40.0
 
     eff_heal_um = float(heal_slots_um) if (heal_slots_um is not None and heal_slots_um > 0.0) else 0.0
     if eff_heal_um > 0.0 and f_max_hz is not None and f_max_hz > 0.0:
@@ -2252,17 +2320,20 @@ def build_gds_mesh(
                         del merged_cond_polys[_cn]
 
     raw_merged_by_layer: Dict[str, List[gdstk.Polygon]] = {k: list(v) for k, v in merged_cond_polys.items()}
+    island_spacings_by_layer: Dict[str, List[float]] = {}
     total_area_gds_um2 = 0.0
     for cname in list(merged_cond_polys.keys()):
         merged = merged_cond_polys[cname]
-        sp_um = _estimate_layer_spacing_um(merged)
+        per_isl_sp_pre = _estimate_per_island_spacings_um(merged, default_isolated_um=5.0)
+        sp_um = min(per_isl_sp_pre) if per_isl_sp_pre else 5.0
         layer_spacings[cname] = sp_um
         if apply_bias:
-            # Evaluate conductor etch bias per island (boolean-OR merge)
+            # Evaluate conductor etch bias per island using each island's local (width, spacing)!
             biased = []
-            for p in merged:
+            for p_idx_b, p in enumerate(merged):
                 w_est = _estimate_island_width_um(p)
-                b_um = _eval_bias(cname, w_est, sp_um)
+                sp_i = per_isl_sp_pre[p_idx_b] if p_idx_b < len(per_isl_sp_pre) else sp_um
+                b_um = _eval_bias(cname, w_est, sp_i)
                 if abs(b_um) > 1e-4:
                     off = gdstk.offset([p], b_um, join="miter", precision=1e-4, use_union=True)
                     biased.extend(off if off else [p])
@@ -2270,6 +2341,7 @@ def build_gds_mesh(
                     biased.append(p)
             merged = gdstk.boolean(biased, [], "or", precision=1e-4) if biased else merged
         merged_cond_polys[cname] = merged
+        island_spacings_by_layer[cname] = _estimate_per_island_spacings_um(merged, default_isolated_um=5.0)
         total_area_gds_um2 += sum(abs(float(p.area())) for p in merged)
 
     # Cross-layer overlap vertex injection for vertically close conductor layers (<= 3.0 um gap: MIM, MOM, crossovers!)
@@ -2436,77 +2508,32 @@ def build_gds_mesh(
 
         did_morph_merge = False
         raw_cx = raw_cy = raw_ar = None
-        # P0-9: Always record raw via polygon centers & areas whenever >=2 raw vias exist
-        # (even for touching boolean-"or" merges without morphological offset) so exact
-        # parallel via count k_eff is preserved without heuristic density guessing!
-        if len(vplist) >= 2:
-            n_rv = len(vplist)
-            raw_cx = np.empty(n_rv, dtype=np.float64)
-            raw_cy = np.empty(n_rv, dtype=np.float64)
-            raw_ar = np.empty(n_rv, dtype=np.float64)
-            for idx_r, rp in enumerate(vplist):
-                rbb = rp.bounding_box()
-                if rbb is not None:
-                    raw_cx[idx_r] = 0.5 * (float(rbb[0][0]) + float(rbb[1][0]))
-                    raw_cy[idx_r] = 0.5 * (float(rbb[0][1]) + float(rbb[1][1]))
-                    raw_ar[idx_r] = abs(float(rp.area()))
-                else:
-                    raw_cx[idx_r] = raw_cy[idx_r] = raw_ar[idx_r] = 0.0
-        if d_merge > 0.0:
-            r_off = 0.52 * d_merge
-            v_exp = gdstk.offset(vplist, r_off, join="miter", precision=1e-4)
-            v_uni = gdstk.boolean(v_exp, [], "or", precision=1e-4) if v_exp else []
-            v_merged = gdstk.offset(v_uni, -r_off, join="miter", precision=1e-4, use_union=True) if v_uni else []
-            did_morph_merge = True
-        else:
-            v_merged = gdstk.boolean(vplist, [], "or", precision=1e-4)
+        # P0-9 & P1-22: Record raw via centers/bboxes/areas for exact parallel resistance
+        # AND island-pair-scoped morphological closing (prevents cross-net bridging & ghost vias!)
+        n_rv = len(vplist)
+        raw_cx = np.empty(n_rv, dtype=np.float64)
+        raw_cy = np.empty(n_rv, dtype=np.float64)
+        raw_ar = np.empty(n_rv, dtype=np.float64)
+        raw_bbs = np.empty((n_rv, 4), dtype=np.float64)
+        for idx_r, rp in enumerate(vplist):
+            rbb = rp.bounding_box()
+            if rbb is not None:
+                rx0, ry0, rx1, ry1 = float(rbb[0][0]), float(rbb[0][1]), float(rbb[1][0]), float(rbb[1][1])
+                raw_cx[idx_r] = 0.5 * (rx0 + rx1)
+                raw_cy[idx_r] = 0.5 * (ry0 + ry1)
+                raw_ar[idx_r] = abs(float(rp.area()))
+                raw_bbs[idx_r] = (rx0, ry0, rx1, ry1)
+            else:
+                raw_cx[idx_r] = raw_cy[idx_r] = raw_ar[idx_r] = 0.0
+                raw_bbs[idx_r] = (0.0, 0.0, 0.0, 0.0)
 
-        claimed_here = claimed_by_via_key.get(v_key, [])
-        if claimed_here and v_merged:
-            v_merged = gdstk.boolean(v_merged, claimed_here, "not", precision=1e-4)
-        if not v_merged:
-            continue
-
-        # Fast spatial bounding-box pre-filter against m_from and m_to
         mf_bbs = cond_bbs_by_layer[via_spec.from_layer]
         mt_bbs = cond_bbs_by_layer[via_spec.to_layer]
-        v_cands: List[gdstk.Polygon] = []
-        v_cand_bbs: List[Tuple[float, float, float, float]] = []
-        for vp in v_merged:
-            if abs(float(vp.area())) < 1e-6:
-                continue
-            vbb = vp.bounding_box()
-            if vbb is None:
-                continue
-            vx0, vy0, vx1, vy1 = float(vbb[0][0]), float(vbb[0][1]), float(vbb[1][0]), float(vbb[1][1])
-            hit_f = np.any((mf_bbs[:, 0] <= vx1 + 1e-4) & (mf_bbs[:, 2] >= vx0 - 1e-4) &
-                           (mf_bbs[:, 1] <= vy1 + 1e-4) & (mf_bbs[:, 3] >= vy0 - 1e-4))
-            if not hit_f:
-                continue
-            hit_t = np.any((mt_bbs[:, 0] <= vx1 + 1e-4) & (mt_bbs[:, 2] >= vx0 - 1e-4) &
-                           (mt_bbs[:, 1] <= vy1 + 1e-4) & (mt_bbs[:, 3] >= vy0 - 1e-4))
-            if not hit_t:
-                continue
-            v_cands.append(vp)
-            v_cand_bbs.append((vx0, vy0, vx1, vy1))
-        if not v_cands:
-            continue
-        n_vias_merged_blocks += len(v_cands)
-
-        # Restrict m_from / m_to to polygons overlapping union bbox of surviving via candidates
-        vc_arr = np.asarray(v_cand_bbs, dtype=np.float64)
-        ux0, uy0 = float(np.min(vc_arr[:, 0])) - 1e-3, float(np.min(vc_arr[:, 1])) - 1e-3
-        ux1, uy1 = float(np.max(vc_arr[:, 2])) + 1e-3, float(np.max(vc_arr[:, 3])) + 1e-3
-        mf_mask = (mf_bbs[:, 0] <= ux1) & (mf_bbs[:, 2] >= ux0) & (mf_bbs[:, 1] <= uy1) & (mf_bbs[:, 3] >= uy0)
-        mt_mask = (mt_bbs[:, 0] <= ux1) & (mt_bbs[:, 2] >= ux0) & (mt_bbs[:, 1] <= uy1) & (mt_bbs[:, 3] >= uy0)
-        m_from_near = [m_from[i] for i in np.where(mf_mask)[0]]
-        m_to_near = [m_to[i] for i in np.where(mt_mask)[0]]
-        if not m_from_near or not m_to_near:
-            continue
+        claimed_here = claimed_by_via_key.get(v_key, [])
 
         # Helper to compute exact equivalent parallel resistance & raw area for a merged via block
         def _merged_via_equiv(ov_poly: gdstk.Polygon, ov_area_um2: float) -> Tuple[float, Optional[float], int]:
-            if raw_cx is None or len(raw_cx) < 2:
+            if n_rv < 2:
                 return ov_area_um2, None, 1
             obb = ov_poly.bounding_box()
             if obb is None:
@@ -2527,7 +2554,6 @@ def build_gds_mesh(
             sub_ar = raw_ar[in_bb]
             raw_sum = float(np.sum(sub_ar))
             if raw_sum > 1.05 * ov_area_um2:
-                # Raw vias overlapped each other prior to merge
                 med_a = max(float(np.median(sub_ar)), 1e-6)
                 k_eff = max(1, int(round(ov_area_um2 / med_a)))
                 a_eff_out = ov_area_um2
@@ -2537,28 +2563,173 @@ def build_gds_mesh(
                 a_eff_out = max(raw_sum, 1e-6)
                 scale_ov = 1.0
 
-            vat = getattr(via_spec, "via_area_table", None)
-            sig_bulk = max(float(via_spec.sigma_S_m), 1e4)
-            if via_spec.r_ohm_per_via is not None:
-                r_eq = float(via_spec.r_ohm_per_via) / max(k_eff, 1)
-            elif vat:
-                # P0-8: Match raw via area (um^2) directly against via_area_table (NOT sqrt(area))
-                g_tot = 0.0
-                for a_i in sub_ar:
-                    r_i = _lookup_via_area_table(vat, float(a_i), rel_tol=0.15)
-                    if r_i is None:
-                        r_i = dz_v_m / (sig_bulk * max(float(a_i) * 1e-12, 1e-15))
-                    g_tot += 1.0 / max(r_i, 1e-15)
-                g_tot *= scale_ov
-                r_eq = 1.0 / max(g_tot, 1e-15)
-            else:
-                r_eq = dz_v_m / (sig_bulk * max(a_eff_out * 1e-12, 1e-15))
+            r_eq, _ = compute_via_resistance_ohm(
+                via_spec, a_eff_out, dz_v_m,
+                k_merged=k_eff, raw_areas_um2=sub_ar.tolist(), scale_overlap=scale_ov, rel_tol=0.15,
+            )
             return a_eff_out, r_eq, k_eff
 
-        # Batch per-layer metal intersection (replaces O(N_vias) individual booleans!)
+        def _has_raw_via_witness(ov_poly: gdstk.Polygon, grp_idx: Optional[np.ndarray] = None) -> bool:
+            """P1-22: Reject any morphological bridge sliver containing zero original raw vias."""
+            obb = ov_poly.bounding_box()
+            if obb is None:
+                return False
+            ox0, oy0, ox1, oy1 = float(obb[0][0]), float(obb[0][1]), float(obb[1][0]), float(obb[1][1])
+            bbs_src = raw_bbs if grp_idx is None else raw_bbs[grp_idx]
+            hit_m = (
+                (bbs_src[:, 0] <= ox1 + 1e-4) & (bbs_src[:, 2] >= ox0 - 1e-4) &
+                (bbs_src[:, 1] <= oy1 + 1e-4) & (bbs_src[:, 3] >= oy0 - 1e-4)
+            )
+            hit_loc = np.where(hit_m)[0]
+            if len(hit_loc) == 0:
+                return False
+            g_hits = hit_loc if grp_idx is None else grp_idx[hit_loc]
+            # Fast check: any raw via center strictly inside ov_poly
+            pts_c = np.column_stack([raw_cx[g_hits], raw_cy[g_hits]])
+            if np.any(gdstk.inside(pts_c, [ov_poly])):
+                return True
+            # Corner-touching fallback: exact boolean intersection against candidate raw vias
+            for gi_r in g_hits[:16]:
+                if gdstk.boolean([ov_poly], [vplist[int(gi_r)]], "and", precision=1e-4):
+                    return True
+            return False
+
+        def _assign_raw_vias_to_islands(m_polys: List[gdstk.Polygon], m_bbs: np.ndarray) -> np.ndarray:
+            """Vectorized assignment of each raw via center to its enclosing merged metal island."""
+            owner = np.full(n_rv, -1, dtype=np.int32)
+            for mi, mp in enumerate(m_polys):
+                mx0, my0, mx1, my1 = float(m_bbs[mi, 0]), float(m_bbs[mi, 1]), float(m_bbs[mi, 2]), float(m_bbs[mi, 3])
+                cand = np.where(
+                    (owner < 0) &
+                    (raw_cx >= mx0 - 1e-4) & (raw_cx <= mx1 + 1e-4) &
+                    (raw_cy >= my0 - 1e-4) & (raw_cy <= my1 + 1e-4)
+                )[0]
+                if len(cand) == 0:
+                    continue
+                bb_a = max((mx1 - mx0) * (my1 - my0), 1e-12)
+                if len(mp.points) <= 4 and abs(abs(float(mp.area())) - bb_a) <= 0.005 * bb_a:
+                    owner[cand] = mi
+                else:
+                    pts = np.column_stack([raw_cx[cand], raw_cy[cand]])
+                    ins = np.asarray(gdstk.inside(pts, [mp]), dtype=bool)
+                    owner[cand[ins]] = mi
+            return owner
+
+        ov_both_bbs: List[Tuple[float, float, float, float]] = []
+        v_unmatched_cands: List[gdstk.Polygon] = []
+        v_unmatched_bbs: List[Tuple[float, float, float, float]] = []
+
+        if d_merge > 0.0:
+            # P1-22: Partition raw vias by (m_from_island, m_to_island) pair BEFORE morphological
+            # closing, and clip every merged via strictly against its own (m_from[fi], m_to[ti])!
+            via_fi = _assign_raw_vias_to_islands(m_from, mf_bbs)
+            via_ti = _assign_raw_vias_to_islands(m_to, mt_bbs)
+            groups_ft: Dict[Tuple[int, int], List[int]] = {}
+            unmatched_idx: List[int] = []
+            for idx_r in range(n_rv):
+                fi_r = int(via_fi[idx_r])
+                ti_r = int(via_ti[idx_r])
+                if fi_r >= 0 and ti_r >= 0:
+                    groups_ft.setdefault((fi_r, ti_r), []).append(idx_r)
+                else:
+                    unmatched_idx.append(idx_r)
+
+            r_off = 0.52 * d_merge
+            for (fi_r, ti_r), g_indices in groups_ft.items():
+                grp_polys = [vplist[k] for k in g_indices]
+                if len(grp_polys) >= 2:
+                    v_exp = gdstk.offset(grp_polys, r_off, join="miter", precision=1e-4)
+                    v_uni = gdstk.boolean(v_exp, [], "or", precision=1e-4) if v_exp else []
+                    v_grp = gdstk.offset(v_uni, -r_off, join="miter", precision=1e-4, use_union=True) if v_uni else []
+                    did_morph_merge = True
+                else:
+                    v_grp = grp_polys
+                if claimed_here and v_grp:
+                    v_grp = gdstk.boolean(v_grp, claimed_here, "not", precision=1e-4)
+                if not v_grp:
+                    continue
+                n_vias_merged_blocks += len(v_grp)
+                # Strictly clip to this group's exact (m_from[fi_r], m_to[ti_r]) metal pair!
+                ov_f = gdstk.boolean(v_grp, [m_from[fi_r]], "and", precision=1e-4)
+                ov_b = gdstk.boolean(ov_f, [m_to[ti_r]], "and", precision=1e-4) if ov_f else []
+                grp_arr = np.asarray(g_indices, dtype=np.int32)
+                for ovp in ov_b:
+                    a_um2 = abs(float(ovp.area()))
+                    if a_um2 < 1e-6:
+                        continue
+                    if not _has_raw_via_witness(ovp, grp_arr):
+                        continue
+                    a_eff_um2, r_eq, k_eff = _merged_via_equiv(ovp, a_um2)
+                    validated_vias.append((via_spec, ovp, [ovp], [ovp], a_eff_um2, False, r_eq, k_eff))
+                    claimed_by_via_key.setdefault(v_key, []).append(ovp)
+                    bb = ovp.bounding_box()
+                    if bb is not None:
+                        box = (float(bb[0][0]), float(bb[0][1]), float(bb[1][0]), float(bb[1][1]))
+                        ov_both_bbs.append(box)
+                        via_boxes_by_metal.setdefault(via_spec.from_layer, []).append(box)
+                        via_boxes_by_metal.setdefault(via_spec.to_layer, []).append(box)
+
+            # Edge/offset raw vias (center outside one metal): plain boolean-or ONLY (zero dilation!)
+            if unmatched_idx:
+                u_polys = [vplist[k] for k in unmatched_idx]
+                v_u = gdstk.boolean(u_polys, [], "or", precision=1e-4)
+                if claimed_here and v_u:
+                    v_u = gdstk.boolean(v_u, claimed_here, "not", precision=1e-4)
+                for vp in (v_u or []):
+                    if abs(float(vp.area())) < 1e-6:
+                        continue
+                    vbb = vp.bounding_box()
+                    if vbb is None:
+                        continue
+                    vx0, vy0, vx1, vy1 = float(vbb[0][0]), float(vbb[0][1]), float(vbb[1][0]), float(vbb[1][1])
+                    if not np.any((mf_bbs[:, 0] <= vx1 + 1e-4) & (mf_bbs[:, 2] >= vx0 - 1e-4) &
+                                  (mf_bbs[:, 1] <= vy1 + 1e-4) & (mf_bbs[:, 3] >= vy0 - 1e-4)):
+                        continue
+                    if not np.any((mt_bbs[:, 0] <= vx1 + 1e-4) & (mt_bbs[:, 2] >= vx0 - 1e-4) &
+                                  (mt_bbs[:, 1] <= vy1 + 1e-4) & (mt_bbs[:, 3] >= vy0 - 1e-4)):
+                        continue
+                    v_unmatched_cands.append(vp)
+                    v_unmatched_bbs.append((vx0, vy0, vx1, vy1))
+        else:
+            v_merged = gdstk.boolean(vplist, [], "or", precision=1e-4)
+            if claimed_here and v_merged:
+                v_merged = gdstk.boolean(v_merged, claimed_here, "not", precision=1e-4)
+            for vp in (v_merged or []):
+                if abs(float(vp.area())) < 1e-6:
+                    continue
+                vbb = vp.bounding_box()
+                if vbb is None:
+                    continue
+                vx0, vy0, vx1, vy1 = float(vbb[0][0]), float(vbb[0][1]), float(vbb[1][0]), float(vbb[1][1])
+                if not np.any((mf_bbs[:, 0] <= vx1 + 1e-4) & (mf_bbs[:, 2] >= vx0 - 1e-4) &
+                              (mf_bbs[:, 1] <= vy1 + 1e-4) & (mf_bbs[:, 3] >= vy0 - 1e-4)):
+                    continue
+                if not np.any((mt_bbs[:, 0] <= vx1 + 1e-4) & (mt_bbs[:, 2] >= vx0 - 1e-4) &
+                              (mt_bbs[:, 1] <= vy1 + 1e-4) & (mt_bbs[:, 3] >= vy0 - 1e-4)):
+                    continue
+                v_unmatched_cands.append(vp)
+                v_unmatched_bbs.append((vx0, vy0, vx1, vy1))
+
+        if not v_unmatched_cands:
+            continue
+        v_cands = v_unmatched_cands
+        v_cand_bbs = v_unmatched_bbs
+        n_vias_merged_blocks += len(v_cands)
+
+        # Restrict m_from / m_to to polygons overlapping union bbox of surviving non-morph via candidates
+        vc_arr = np.asarray(v_cand_bbs, dtype=np.float64)
+        ux0, uy0 = float(np.min(vc_arr[:, 0])) - 1e-3, float(np.min(vc_arr[:, 1])) - 1e-3
+        ux1, uy1 = float(np.max(vc_arr[:, 2])) + 1e-3, float(np.max(vc_arr[:, 3])) + 1e-3
+        mf_mask = (mf_bbs[:, 0] <= ux1) & (mf_bbs[:, 2] >= ux0) & (mf_bbs[:, 1] <= uy1) & (mf_bbs[:, 3] >= uy0)
+        mt_mask = (mt_bbs[:, 0] <= ux1) & (mt_bbs[:, 2] >= ux0) & (mt_bbs[:, 1] <= uy1) & (mt_bbs[:, 3] >= uy0)
+        m_from_near = [m_from[i] for i in np.where(mf_mask)[0]]
+        m_to_near = [m_to[i] for i in np.where(mt_mask)[0]]
+        if not m_from_near or not m_to_near:
+            continue
+
+        # Batch per-layer metal intersection for non-morph / edge-offset vias
         ov_f_all = gdstk.boolean(v_cands, m_from_near, "and", precision=1e-4)
         ov_both_all = gdstk.boolean(ov_f_all, m_to_near, "and", precision=1e-4) if ov_f_all else []
-        ov_both_bbs: List[Tuple[float, float, float, float]] = []
         for ovp in ov_both_all:
             a_um2 = abs(float(ovp.area()))
             if a_um2 < 1e-6:
@@ -2660,6 +2831,14 @@ def build_gds_mesh(
                 hi_r = mid_r
         return hi_r
 
+    def _skin_lane_ratio(cond: ParsedConductor, w_um: float, nl_val: int, base_ratio: float) -> float:
+        """First-principles delta(f_max)-anchored horizontal transverse lane ratio (analog of _skin_z_ratio)."""
+        if nl_val < 3 or f_max_hz is None or f_max_hz <= 1e9 or w_um <= 1.5:
+            return base_ratio
+        sig_c = max(float(cond.sigma_S_m), 1e5)
+        delta_um = math.sqrt(1.0 / (math.pi * float(f_max_hz) * (4e-7 * math.pi) * sig_c)) * 1e6
+        return compute_skin_lane_ratio(w_um, delta_um, nl_val, base_ratio=base_ratio)
+
     # Helper to compute z-slices for a conductor
     def _z_slicing(cond: ParsedConductor, nt_override: Optional[int] = None, z_ratio: float = 2.2, force_3d_z: Optional[bool] = None):
         z_bot = cond.z_bot_um * 1e-6
@@ -2668,12 +2847,16 @@ def build_gds_mesh(
         z_mid = 0.5 * (z_bot + z_top)
         if nt_override is not None:
             nt = int(nt_override)
+        elif cond.thickness_um <= 0.15:
+            # Ultra-thin sheet (e.g. 50 nm SUBGND/ideal reference sheet): geometric thickness is
+            # negligible (t << dielectric height); splitting into 25 nm slices doubles DOFs with 0 physics gain.
+            nt = 1
         elif cond.thickness_um >= 0.85:
             nt = int(nt_thick)
         else:
             # v7.3 first-principles skin-depth gate for thin metals: only enable nt_thin > 1
             # when t / delta(f_max) > 1.2 (avoids over-splitting electrically thin lower metals
-            # where Z current density is already uniform, e.g. ST_C28_FDSOI_balun12 high tier).
+            # where Z current density is already uniform, e.g. thin-metal baluns in high tier).
             nt = int(nt_thin)
             if nt > 1 and f_max_hz is not None and f_max_hz > 0.0:
                 sig_c = max(float(cond.sigma_S_m), 1e4)
@@ -2699,10 +2882,20 @@ def build_gds_mesh(
         for cand in cond_by_layer.get(lnum, []):
             if cand.name in merged_cond_polys:
                 return cand.name
-        # 3) Geometric fallback: find active conductor polygon containing or closest to xy_um
+        # 3) Geometric fallback: search active conductor layers from TOPMOST physical metal downward
+        # (NEVER iterate dict/alphabetical order where bottom M1 hijacks layout text/pin labels over top-metal pads!)
         best_name, best_d = None, 1e9
         pt = xy_um.reshape(1, 2)
-        for cname, plist in merged_cond_polys.items():
+        ordered_cnames = sorted(
+            merged_cond_polys.keys(),
+            key=lambda cn: (
+                bool(getattr(parsed_proc.conductors[cn], "is_metal_like", True)),
+                float(parsed_proc.conductors[cn].z_bot_um + parsed_proc.conductors[cn].thickness_um),
+            ),
+            reverse=True,
+        )
+        for cname in ordered_cnames:
+            plist = merged_cond_polys[cname]
             if any(gdstk.inside(pt, plist)):
                 return cname
             for p in plist:
@@ -2712,7 +2905,7 @@ def build_gds_mesh(
                 dx = max(0.0, bb[0][0] - xy_um[0], xy_um[0] - bb[1][0])
                 dy = max(0.0, bb[0][1] - xy_um[1], xy_um[1] - bb[1][1])
                 d = math.hypot(dx, dy)
-                if d < best_d:
+                if d < best_d - 1e-6:
                     best_d = d
                     best_name = cname
         return best_name if best_d < 5.0 else None
@@ -2855,12 +3048,14 @@ def build_gds_mesh(
         ]
 
         # Pre-split angled polygons with T-junctions / via-pad steps into clean Tier 1 + Tier 2A pieces
-        work_polys: List[Tuple[gdstk.Polygon, int, float, float]] = []
-        for raw_p in plist:
+        per_isl_sp_layer = island_spacings_by_layer.get(cname, [])
+        work_polys: List[Tuple[gdstk.Polygon, int, float, float, float]] = []
+        for idx_rp, raw_p in enumerate(plist):
             pid = parent_id_counter
             parent_id_counter += 1
             raw_area = abs(float(raw_p.area()))
             raw_west = _estimate_island_width_um(raw_p)
+            sp_local_p = per_isl_sp_layer[idx_rp] if idx_rp < len(per_isl_sp_layer) else sp_um
             pts_chk = _ensure_ccw(_clean_ring(np.asarray(raw_p.points, dtype=np.float64), tol=1e-4))
             if len(pts_chk) >= 5 and (not _is_manhattan(pts_chk)) and (_try_extract_constant_width_strip(pts_chk) is None):
                 sub_ps, sub_cuts = _split_polygon_t_junctions(raw_p, raw_west, min_clean_frac=0.85)
@@ -2869,19 +3064,21 @@ def build_gds_mesh(
                 if len(sub_ps) <= 1:
                     sub_ps, sub_cuts = _split_polygon_t_junctions(raw_p, raw_west, min_clean_frac=0.50)
                 for sp_i in sub_ps:
-                    work_polys.append((sp_i, pid, raw_area, raw_west))
+                    work_polys.append((sp_i, pid, raw_area, raw_west, sp_local_p))
                 for (sa, sb) in sub_cuts:
                     same_layer_cuts.append((cname, pid, raw_p, sa, sb))
             else:
-                work_polys.append((raw_p, pid, raw_area, raw_west))
+                work_polys.append((raw_p, pid, raw_area, raw_west, sp_local_p))
 
-        for poly, parent_pid, parent_area, parent_west in work_polys:
+        for poly, parent_pid, parent_area, parent_west, sp_local_isl in work_polys:
             pts_raw = np.asarray(poly.points, dtype=np.float64)
             pts_clean = _ensure_ccw(_clean_ring(pts_raw, tol=1e-4))
             if len(pts_clean) < 3:
                 continue
             w_est = _estimate_island_width_um(poly)
-            sigma = _eval_sig(cname, w_est, sp_um)
+            b_est_isl = _eval_bias(cname, w_est, sp_local_isl) if apply_bias else 0.0
+            w_drawn_isl = max(0.05, w_est - 2.0 * b_est_isl) if apply_bias else w_est
+            sigma = _eval_sig(cname, w_drawn_isl, sp_local_isl)
             bb = poly.bounding_box()
             bx0, by0 = float(bb[0][0]), float(bb[0][1])
             bx1, by1 = float(bb[1][0]), float(bb[1][1])
@@ -2894,15 +3091,31 @@ def build_gds_mesh(
                 (max(0.0, min(bx1, ox1) - max(bx0, ox0)) * max(0.0, min(by1, oy1) - max(by0, oy0))) >= 0.5 * poly_area_cur
                 for (ox0, oy0, ox1, oy1) in tight_microstrip_boxes.get(cname, [])
             )
-            is_giant_gnd = bool(cond.thickness_um >= 1.5 and parent_area >= 8000.0 and parent_west >= 18.0)
+            # Classify RF signal arms vs wide ground planes, sealrings, and chip power grids.
+            # Always classify from parent_area / parent_west (never split sub-piece poly_area_cur / w_est)
+            # so sibling pieces from _split_polygon_t_junctions keep identical z-slicing across cut seams!
+            _is_clean_rf_strip = bool(
+                (not _compact_chip_mode)
+                and _is_manhattan(pts_clean)
+                and len(pts_clean) <= 24
+                and parent_west <= 32.0
+                and 40.0 <= parent_area <= 30000.0
+            )
+            is_giant_gnd = bool(
+                cond.thickness_um >= 1.5
+                and parent_area >= 8000.0
+                and parent_west >= (36.0 if _is_clean_rf_strip else 18.0)
+            )
             is_rf_arm = bool(
                 rf_adaptive_refine
                 and adaptive_lanes
                 and cond.thickness_um >= 1.5
                 and (not is_giant_gnd)
                 and (not is_tight_ms)
-                and parent_west <= 16.0
-                and 40.0 <= parent_area <= 4500.0
+                and (
+                    (parent_west <= 16.0 and 40.0 <= parent_area <= 4500.0)
+                    or _is_clean_rf_strip
+                )
             )
             if is_rf_arm:
                 nt_p = max(nt_layer, 3)
@@ -2910,8 +3123,15 @@ def build_gds_mesh(
                 z_bot, thick, z_top, z_mid, nt, t_edges, t_centers, use_3d_z, nz_nodes = _z_slicing(
                     cond, nt_override=nt_p, z_ratio=z_ratio_p
                 )
-                nl_isl = max(n_lanes, 4) if w_est >= 2.8 else max(n_lanes, 3)
-                lane_ratio_isl = 2.8
+                if f_max_hz is not None and float(f_max_hz) >= 80e9 and w_est >= 4.0 and _is_manhattan(pts_clean):
+                    nl_isl = max(n_lanes, 5)
+                    lane_ratio_isl = _skin_lane_ratio(cond, w_est, nl_isl, 2.4)
+                elif f_max_hz is not None and float(f_max_hz) >= 25e9 and w_est >= 2.8:
+                    nl_isl = max(n_lanes, 4)
+                    lane_ratio_isl = _skin_lane_ratio(cond, w_est, nl_isl, 2.4)
+                else:
+                    nl_isl = max(n_lanes, 4) if w_est >= 2.8 else max(n_lanes, 3)
+                    lane_ratio_isl = 2.6
                 max_seg_isl = min(max_seg_eff, 14.0) if (f_max_hz is not None and f_max_hz >= 45e9) else max_seg_eff
             else:
                 nt, t_edges, t_centers, use_3d_z, nz_nodes = (
@@ -2954,6 +3174,7 @@ def build_gds_mesh(
                     island_cells: List[_CellNodeRecord] = []
 
                     # Emit nodes, panels, and intra-block filaments for every conforming block
+                    # (evaluates per-block local width + per-island local spacing in rsh_table!)
                     for B in blocks:
                         xs_b, ys_b = B["xs"], B["ys"]
                         nx_b, ny_b = len(xs_b) - 1, len(ys_b) - 1
@@ -2961,6 +3182,16 @@ def build_gds_mesh(
                         ym_b = 0.5 * (ys_b[:-1] + ys_b[1:])
                         dx_b = xs_b[1:] - xs_b[:-1]
                         dy_b = ys_b[1:] - ys_b[:-1]
+                        if B["kind"] == "H":
+                            w_blk_um = float(ys_b[-1] - ys_b[0])
+                        elif B["kind"] == "V":
+                            w_blk_um = float(xs_b[-1] - xs_b[0])
+                        else:
+                            w_blk_um = min(float(xs_b[-1] - xs_b[0]), float(ys_b[-1] - ys_b[0]))
+                        b_blk_um = _eval_bias(cname, w_blk_um, sp_local_isl) if apply_bias else 0.0
+                        w_blk_drawn = max(0.05, w_blk_um - 2.0 * b_blk_um) if apply_bias else w_blk_um
+                        sig_b = _eval_sig(cname, w_blk_drawn, sp_local_isl)
+                        B["sigma_blk"] = sig_b
                         ngrid_b = np.full((nx_b, ny_b, nz_nodes), -1, dtype=np.int32)
                         B["xm"], B["ym"], B["dx"], B["dy"], B["node_grid"] = xm_b, ym_b, dx_b, dy_b, ngrid_b
 
@@ -3057,7 +3288,7 @@ def build_gds_mesh(
                                         dz_v = abs(z1_v - z0_v)
                                         if dz_v < 1e-12:
                                             continue
-                                        r_zv = dz_v / (sigma * dx_m * dy_m)
+                                        r_zv = dz_v / (sig_b * dx_m * dy_m)
                                         zm_v = 0.5 * (z0_v + z1_v)
                                         filaments.append(ArbFilament(
                                             n0=z_nids[kz], n1=z_nids[kz + 1],
@@ -3065,7 +3296,7 @@ def build_gds_mesh(
                                             p1=np.array([xcm, ycm, zm_v]),
                                             u_vec=uz, v_vec=ux,
                                             length=1e-10, width=dx_m, thickness=dy_m,
-                                            resistance=r_zv, sigma=sigma,
+                                            resistance=r_zv, sigma=sig_b,
                                             is_via=True, is_tb_surf=False, is_side_surf=False,
                                         ))
 
@@ -3092,7 +3323,7 @@ def build_gds_mesh(
                                         p0=np.array([x0_m, ycm, ct]), p1=np.array([x1_m, ycm, ct]),
                                         u_vec=ux, v_vec=uy,
                                         length=seg_l, width=dw, thickness=dt,
-                                        resistance=seg_l / (sigma * dw * dt), sigma=sigma,
+                                        resistance=seg_l / (sig_b * dw * dt), sigma=sig_b,
                                         is_via=False, is_tb_surf=(it == 0 or it == nt - 1), is_side_surf=is_side,
                                     ))
 
@@ -3119,13 +3350,14 @@ def build_gds_mesh(
                                         p0=np.array([xcm, y0_m, ct]), p1=np.array([xcm, y1_m, ct]),
                                         u_vec=uy, v_vec=np.array([-1.0, 0.0, 0.0]),
                                         length=seg_l, width=dw, thickness=dt,
-                                        resistance=seg_l / (sigma * dw * dt), sigma=sigma,
+                                        resistance=seg_l / (sig_b * dw * dt), sigma=sig_b,
                                         is_via=False, is_tb_surf=(it == 0 or it == nt - 1), is_side_surf=is_side,
                                     ))
 
                     # Emit 1-to-1 conforming cross-block X and Y interface filaments
                     for b1, b2 in blk_plan["interfaces_x"]:
                         B1, B2 = blocks[b1], blocks[b2]
+                        sig_if = 0.5 * (float(B1.get("sigma_blk", sigma)) + float(B2.get("sigma_blk", sigma)))
                         x0_m = float(B1["xm"][-1]) * 1e-6
                         x1_m = float(B2["xm"][0]) * 1e-6
                         seg_l = x1_m - x0_m
@@ -3149,12 +3381,13 @@ def build_gds_mesh(
                                     p0=np.array([x0_m, ycm, ct]), p1=np.array([x1_m, ycm, ct]),
                                     u_vec=ux, v_vec=uy,
                                     length=seg_l, width=dw, thickness=dt,
-                                    resistance=seg_l / (sigma * dw * dt), sigma=sigma,
+                                    resistance=seg_l / (sig_if * dw * dt), sigma=sig_if,
                                     is_via=False, is_tb_surf=(it == 0 or it == nt - 1), is_side_surf=is_side,
                                 ))
 
                     for b1, b2 in blk_plan["interfaces_y"]:
                         B1, B2 = blocks[b1], blocks[b2]
+                        sig_if = 0.5 * (float(B1.get("sigma_blk", sigma)) + float(B2.get("sigma_blk", sigma)))
                         y0_m = float(B1["ym"][-1]) * 1e-6
                         y1_m = float(B2["ym"][0]) * 1e-6
                         seg_l = y1_m - y0_m
@@ -3178,7 +3411,7 @@ def build_gds_mesh(
                                     p0=np.array([xcm, y0_m, ct]), p1=np.array([xcm, y1_m, ct]),
                                     u_vec=uy, v_vec=np.array([-1.0, 0.0, 0.0]),
                                     length=seg_l, width=dw, thickness=dt,
-                                    resistance=seg_l / (sigma * dw * dt), sigma=sigma,
+                                    resistance=seg_l / (sig_if * dw * dt), sigma=sig_if,
                                     is_via=False, is_tb_surf=(it == 0 or it == nt - 1), is_side_surf=is_side,
                                 ))
 
@@ -3310,10 +3543,15 @@ def build_gds_mesh(
                     if gnd_x_zones:
                         hits_x = [zg_p for (z0, z1, zg_p) in gnd_x_zones if z0 - 0.1 <= mid_i <= z1 + 0.1]
                         if hits_x:
-                            seg_i = min(local_max_seg, max(2.0, min(3.8, 0.55 * min(hits_x))))
+                            seg_i = min(local_max_seg, max(2.5, min(6.5, 0.65 * min(hits_x))))
                             nl_i = max(n_lanes, 3)
                         else:
-                            seg_i = max(local_max_seg, float(gnd_outer_seg_um))
+                            _g_out = (
+                                min(float(gnd_outer_seg_um), 18.0)
+                                if (len(pts_clean) > 4 and not _compact_chip_mode)
+                                else float(gnd_outer_seg_um)
+                            )
+                            seg_i = max(local_max_seg, _g_out)
                             nl_i = 2
                     fx_list.extend(_refine_interval_1d(
                         a_i, b_i, exp_l, exp_r,
@@ -3338,10 +3576,15 @@ def build_gds_mesh(
                     if gnd_y_zones:
                         hits_y = [zg_p for (z0, z1, zg_p) in gnd_y_zones if z0 - 0.1 <= mid_j <= z1 + 0.1]
                         if hits_y:
-                            seg_j = min(local_max_seg, max(2.0, min(3.8, 0.55 * min(hits_y))))
+                            seg_j = min(local_max_seg, max(2.5, min(6.5, 0.65 * min(hits_y))))
                             nl_j = max(n_lanes, 3)
                         else:
-                            seg_j = max(local_max_seg, float(gnd_outer_seg_um))
+                            _g_out = (
+                                min(float(gnd_outer_seg_um), 18.0)
+                                if (len(pts_clean) > 4 and not _compact_chip_mode)
+                                else float(gnd_outer_seg_um)
+                            )
+                            seg_j = max(local_max_seg, _g_out)
                             nl_j = 2
                     fy_list.extend(_refine_interval_1d(
                         a_j, b_j, exp_b, exp_t,
@@ -3430,27 +3673,28 @@ def build_gds_mesh(
                             ux, uy, dx_m, dy_m, area_h, z_top, False
                         ))
 
-                        # Exposed vertical sidewall panels (exterior & hole edges only!)
-                        if exp_l:
-                            panels.append(SurfacePanel(
-                                len(panels), nid_mid, np.array([float(xs[ix]) * 1e-6, ycm, z_mid]),
-                                uy, uz, dy_m, thick, dy_m * thick, z_mid, True
-                            ))
-                        if exp_r:
-                            panels.append(SurfacePanel(
-                                len(panels), nid_mid, np.array([float(xs[ix + 1]) * 1e-6, ycm, z_mid]),
-                                uy, uz, dy_m, thick, dy_m * thick, z_mid, True
-                            ))
-                        if exp_b:
-                            panels.append(SurfacePanel(
-                                len(panels), nid_mid, np.array([xcm, float(ys[iy]) * 1e-6, z_mid]),
-                                ux, uz, dx_m, thick, dx_m * thick, z_mid, True
-                            ))
-                        if exp_t:
-                            panels.append(SurfacePanel(
-                                len(panels), nid_mid, np.array([xcm, float(ys[iy + 1]) * 1e-6, z_mid]),
-                                ux, uz, dx_m, thick, dx_m * thick, z_mid, True
-                            ))
+                        # Exposed vertical sidewall panels (exterior & hole edges only; skip ultra-thin <=0.15 um sheets!)
+                        if cond.thickness_um > 0.15:
+                            if exp_l:
+                                panels.append(SurfacePanel(
+                                    len(panels), nid_mid, np.array([float(xs[ix]) * 1e-6, ycm, z_mid]),
+                                    uy, uz, dy_m, thick, dy_m * thick, z_mid, True
+                                ))
+                            if exp_r:
+                                panels.append(SurfacePanel(
+                                    len(panels), nid_mid, np.array([float(xs[ix + 1]) * 1e-6, ycm, z_mid]),
+                                    uy, uz, dy_m, thick, dy_m * thick, z_mid, True
+                                ))
+                            if exp_b:
+                                panels.append(SurfacePanel(
+                                    len(panels), nid_mid, np.array([xcm, float(ys[iy]) * 1e-6, z_mid]),
+                                    ux, uz, dx_m, thick, dx_m * thick, z_mid, True
+                                ))
+                            if exp_t:
+                                panels.append(SurfacePanel(
+                                    len(panels), nid_mid, np.array([xcm, float(ys[iy + 1]) * 1e-6, z_mid]),
+                                    ux, uz, dx_m, thick, dx_m * thick, z_mid, True
+                                ))
 
                         # Vertical z-redistribution filaments inside cell
                         if use_3d_z_isl:
@@ -3496,6 +3740,40 @@ def build_gds_mesh(
                             _y_edge_ok = np.zeros((nx, ny - 1), dtype=bool)
                             _y_edge_ok[_xb[_ok], _yb[_ok]] = True
 
+                # Local contiguous cross-section width for per-arm rsh_table(width, spacing) lookup on multi-width Tier-1A islands
+                has_dyn_rsh = bool(getattr(cond, "sigma_expr", "")) and (len(pts_clean) > 4)
+                col_w_y = None
+                row_w_x = None
+                if has_dyn_rsh:
+                    col_w_y = np.zeros((nx, ny), dtype=np.float64)
+                    for _ix in range(nx):
+                        _iy = 0
+                        while _iy < ny:
+                            if not active[_ix, _iy]:
+                                _iy += 1
+                                continue
+                            _j = _iy
+                            _wsum = 0.0
+                            while _j < ny and active[_ix, _j]:
+                                _wsum += float(dy_arr[_j])
+                                _j += 1
+                            col_w_y[_ix, _iy:_j] = _wsum
+                            _iy = _j
+                    row_w_x = np.zeros((nx, ny), dtype=np.float64)
+                    for _iy in range(ny):
+                        _ix = 0
+                        while _ix < nx:
+                            if not active[_ix, _iy]:
+                                _ix += 1
+                                continue
+                            _j = _ix
+                            _wsum = 0.0
+                            while _j < nx and active[_j, _iy]:
+                                _wsum += float(dx_arr[_j])
+                                _j += 1
+                            row_w_x[_ix:_j, _iy] = _wsum
+                            _ix = _j
+
                 # X-directed volume filaments between adjacent active cells (ix, iy) <-> (ix+1, iy)
                 for ix in range(nx - 1):
                     x0_m, x1_m = float(xm[ix]) * 1e-6, float(xm[ix + 1]) * 1e-6
@@ -3509,6 +3787,12 @@ def build_gds_mesh(
                             continue
                         ycm = float(ym[iy]) * 1e-6
                         dw = float(dy_arr[iy]) * 1e-6
+                        if col_w_y is not None:
+                            w_lx = min(float(col_w_y[ix, iy]), float(col_w_y[ix + 1, iy]))
+                            b_lx = _eval_bias(cname, w_lx, sp_local_isl) if apply_bias else 0.0
+                            sig_x = _eval_sig(cname, max(0.05, w_lx - 2.0 * b_lx) if apply_bias else w_lx, sp_local_isl)
+                        else:
+                            sig_x = sigma
                         is_side = (
                             (iy == 0) or (not active[ix, iy - 1] and not active[ix + 1, iy - 1])
                             or (iy == ny - 1) or (not active[ix, iy + 1] and not active[ix + 1, iy + 1])
@@ -3518,14 +3802,14 @@ def build_gds_mesh(
                             n0, n1 = int(node_grid[ix, iy, kz]), int(node_grid[ix + 1, iy, kz])
                             ct = float(t_centers_isl[it])
                             dt = float(t_edges_isl[it + 1] - t_edges_isl[it])
-                            r_dc = seg_l / (sigma * dw * dt)
+                            r_dc = seg_l / (sig_x * dw * dt)
                             filaments.append(ArbFilament(
                                 n0=n0, n1=n1,
                                 p0=np.array([x0_m, ycm, ct]),
                                 p1=np.array([x1_m, ycm, ct]),
                                 u_vec=ux, v_vec=uy,
                                 length=seg_l, width=dw, thickness=dt,
-                                resistance=r_dc, sigma=sigma,
+                                resistance=r_dc, sigma=sig_x,
                                 is_via=False,
                                 is_tb_surf=(it == 0 or it == nt_isl - 1),
                                 is_side_surf=is_side,
@@ -3544,6 +3828,12 @@ def build_gds_mesh(
                         seg_l = y1_m - y0_m
                         if seg_l < 1e-11:
                             continue
+                        if row_w_x is not None:
+                            w_ly = min(float(row_w_x[ix, iy]), float(row_w_x[ix, iy + 1]))
+                            b_ly = _eval_bias(cname, w_ly, sp_local_isl) if apply_bias else 0.0
+                            sig_y = _eval_sig(cname, max(0.05, w_ly - 2.0 * b_ly) if apply_bias else w_ly, sp_local_isl)
+                        else:
+                            sig_y = sigma
                         is_side = (
                             (ix == 0) or (not active[ix - 1, iy] and not active[ix - 1, iy + 1])
                             or (ix == nx - 1) or (not active[ix + 1, iy] and not active[ix + 1, iy + 1])
@@ -3553,14 +3843,14 @@ def build_gds_mesh(
                             n0, n1 = int(node_grid[ix, iy, kz]), int(node_grid[ix, iy + 1, kz])
                             ct = float(t_centers_isl[it])
                             dt = float(t_edges_isl[it + 1] - t_edges_isl[it])
-                            r_dc = seg_l / (sigma * dw * dt)
+                            r_dc = seg_l / (sig_y * dw * dt)
                             filaments.append(ArbFilament(
                                 n0=n0, n1=n1,
                                 p0=np.array([xcm, y0_m, ct]),
                                 p1=np.array([xcm, y1_m, ct]),
                                 u_vec=uy, v_vec=np.array([-1.0, 0.0, 0.0]),
                                 length=seg_l, width=dw, thickness=dt,
-                                resistance=r_dc, sigma=sigma,
+                                resistance=r_dc, sigma=sig_y,
                                 is_via=False,
                                 is_tb_surf=(it == 0 or it == nt_isl - 1),
                                 is_side_surf=is_side,
@@ -4001,6 +4291,7 @@ def build_gds_mesh(
                         _add_cutcell_fil(pc_a["z_nodes"], h_z_nodes, pa_um, hw_um, w_ov)
                         _add_cutcell_fil(h_z_nodes, pc_b["z_nodes"], hw_um, pb_um, w_ov)
 
+            n_fil_before_cc = len(filaments)
             for (ix, iy), plist_a in cell_pieces.items():
                 if (ix + 1, iy) in cell_pieces:
                     x_wall = float(xs[ix + 1])
@@ -4012,6 +4303,66 @@ def build_gds_mesh(
                     for pc_a in plist_a:
                         for pc_b in cell_pieces[(ix, iy + 1)]:
                             _connect_piece_pair(pc_a, pc_b, axis=1, wall_val=y_wall)
+
+            # Tier 2B orphan-sliver protection: ensure every cut-cell piece inside a multi-piece
+            # polygon connects to its nearest sibling piece so tiny boundary slivers never produce isolated_nodes.
+            if len(island_cells) > 1:
+                cc_connected: Set[int] = set()
+                for fl_cc in filaments[n_fil_before_cc:]:
+                    cc_connected.add(int(fl_cc.n0))
+                    cc_connected.add(int(fl_cc.n1))
+                all_pcs = [pc for plist_c in cell_pieces.values() for pc in plist_c]
+                conn_pcs = [pc for pc in all_pcs if pc["z_nodes"][0] in cc_connected]
+                if conn_pcs:
+                    conn_xys = np.array([[pc["cx"], pc["cy"]] for pc in conn_pcs], dtype=np.float64)
+                    for pc in all_pcs:
+                        if pc["z_nodes"][0] in cc_connected:
+                            continue
+                        p_xy = np.array([pc["cx"], pc["cy"]], dtype=np.float64)
+                        dists = np.linalg.norm(conn_xys - p_xy[None, :], axis=1)
+                        order = np.argsort(dists)
+                        best_nb = None
+                        for idx_o in order[:24]:
+                            cand = conn_pcs[int(idx_o)]
+                            c_xy = np.array([cand["cx"], cand["cy"]], dtype=np.float64)
+                            if _segment_inside_polys(p_xy, c_xy, [poly], 7) and _segment_inside_polys(p_xy, c_xy, raw_layer_chk_buf, 7):
+                                best_nb = cand
+                                break
+                        eff_w_sl = max(0.25, min(float(pc["rec"].dx_um), float(pc["rec"].dy_um)))
+                        if best_nb is not None:
+                            nb_xy = np.array([best_nb["cx"], best_nb["cy"]], dtype=np.float64)
+                            _add_cutcell_fil(pc["z_nodes"], best_nb["z_nodes"], p_xy, nb_xy, eff_w_sl)
+                        else:
+                            # Concave-corner sliver: route through a strictly interior vertex/edge hinge (zero air-bridges!)
+                            hinged = False
+                            pc_pts = np.asarray(pc["pts"], dtype=np.float64)
+                            cand_hinges = []
+                            if len(pc_pts) >= 2:
+                                for vi in range(len(pc_pts)):
+                                    va = pc_pts[vi]
+                                    vb = pc_pts[(vi + 1) % len(pc_pts)]
+                                    cand_hinges.append(0.5 * (va + vb))
+                                    cand_hinges.append(0.9 * (0.5 * (va + vb)) + 0.1 * p_xy)
+                            for idx_o in order[:12]:
+                                cand = conn_pcs[int(idx_o)]
+                                c_xy = np.array([cand["cx"], cand["cy"]], dtype=np.float64)
+                                for hw_um in cand_hinges:
+                                    if (
+                                        _segment_inside_polys(p_xy, hw_um, raw_layer_chk_buf, 7)
+                                        and _segment_inside_polys(hw_um, c_xy, raw_layer_chk_buf, 7)
+                                    ):
+                                        h_z_nodes = []
+                                        for kz in range(nz_nodes):
+                                            nid = len(nodes_xyz)
+                                            zc = float(t_centers[kz]) if use_3d_z else z_mid
+                                            nodes_xyz.append(np.array([hw_um[0] * 1e-6, hw_um[1] * 1e-6, zc], dtype=np.float64))
+                                            h_z_nodes.append(nid)
+                                        _add_cutcell_fil(pc["z_nodes"], h_z_nodes, p_xy, hw_um, eff_w_sl)
+                                        _add_cutcell_fil(h_z_nodes, cand["z_nodes"], hw_um, c_xy, eff_w_sl)
+                                        hinged = True
+                                        break
+                                if hinged:
+                                    break
 
             islands.append(_IslandData(
                 layer=cname, cond=cond, poly=poly, tier="cutcell",
@@ -4175,48 +4526,60 @@ def build_gds_mesh(
             row_neg = [x for x in cand_neg if x[1] <= max(min_dn * 1.9, min_dn + 0.6)]
 
             # Pair every cell on both sides with its nearest opposite-side neighbor along t_proj,
-            # verifying that the physical segment (c_a -> c_b) stays strictly inside parent_poly!
+            # verifying that every emitted filament stays strictly inside the true 1 nm parent_poly!
+            # When a direct chord clips a re-entrant / 45-deg concave corner, route cleanly through
+            # a strictly-interior hinge node placed directly on the cut seam [sa, sb] (zero air bridges!).
             def _seg_inside_parent(a_xy: np.ndarray, b_xy: np.ndarray) -> bool:
-                return _segment_inside_polys(a_xy, b_xy, parent_chk_polys, 7)
+                return _segment_inside_polys(a_xy, b_xy, parent_chk_polys, 9)
+
+            def _find_seam_hinge(a_xy: np.ndarray, b_xy: np.ndarray, t_hint: float) -> Optional[np.ndarray]:
+                t_c = max(0.05, min(0.95, float(t_hint)))
+                cand_ts = [t_c, 0.5, 0.25, 0.75, 0.12, 0.37, 0.63, 0.88, 0.05, 0.95]
+                for th in cand_ts:
+                    hq = sa + th * d_seg
+                    if _seg_inside_parent(a_xy, hq) and _seg_inside_parent(hq, b_xy):
+                        return hq
+                return None
 
             pairs_seen = set()
-            seam_pairs: List[Tuple[_CellNodeRecord, _CellNodeRecord, _IslandData]] = []
+            seam_pairs: List[Tuple[_CellNodeRecord, _CellNodeRecord, _IslandData, Optional[np.ndarray]]] = []
             for tp, _, cp_c, isl_p in row_pos:
                 valid_n = [x for x in row_neg if _seg_inside_parent(cp_c.xy_um, x[2].xy_um)]
-                if not valid_n:
-                    continue
-                best_n = min(valid_n, key=lambda x: abs(x[0] - tp) * L_cut_um + 0.25 * x[1])
-                key = (id(cp_c), id(best_n[2]))
-                if key not in pairs_seen:
-                    pairs_seen.add(key)
-                    seam_pairs.append((cp_c, best_n[2], isl_p))
-            for tn, _, cn_c, isl_n in row_neg:
-                valid_p = [x for x in row_pos if _seg_inside_parent(x[2].xy_um, cn_c.xy_um)]
-                if not valid_p:
-                    continue
-                best_p = min(valid_p, key=lambda x: abs(x[0] - tn) * L_cut_um + 0.25 * x[1])
-                key = (id(best_p[2]), id(cn_c))
-                if key not in pairs_seen:
-                    pairs_seen.add(key)
-                    seam_pairs.append((best_p[2], cn_c, isl_n))
-
-            if not seam_pairs:
-                # P0-10 recovery: retry with tight 0.05 um miter-grazing tolerance before failing
-                parent_chk_fb = gdstk.offset([parent_poly_c], 0.05, join="miter", precision=1e-4) or parent_chk_polys
-                max_fb_dist = max(L_cut_um * 2.5, 10.0)
-                for tp, _, cp_c, isl_p in row_pos:
-                    valid_n = [
-                        x for x in row_neg
-                        if float(np.linalg.norm(x[2].xy_um - cp_c.xy_um)) <= max_fb_dist
-                        and _segment_inside_polys(cp_c.xy_um, x[2].xy_um, parent_chk_fb, 7)
-                    ]
-                    if not valid_n:
-                        continue
+                if valid_n:
                     best_n = min(valid_n, key=lambda x: abs(x[0] - tp) * L_cut_um + 0.25 * x[1])
                     key = (id(cp_c), id(best_n[2]))
                     if key not in pairs_seen:
                         pairs_seen.add(key)
-                        seam_pairs.append((cp_c, best_n[2], isl_p))
+                        seam_pairs.append((cp_c, best_n[2], isl_p, None))
+                else:
+                    # Try strictly interior 2-segment seam-hinge around concave corner
+                    sorted_n = sorted(row_neg, key=lambda x: abs(x[0] - tp) * L_cut_um + 0.25 * x[1])
+                    for cand_n in sorted_n[:4]:
+                        hq = _find_seam_hinge(cp_c.xy_um, cand_n[2].xy_um, 0.5 * (tp + cand_n[0]))
+                        if hq is not None:
+                            key = (id(cp_c), id(cand_n[2]))
+                            if key not in pairs_seen:
+                                pairs_seen.add(key)
+                                seam_pairs.append((cp_c, cand_n[2], isl_p, hq))
+                            break
+            for tn, _, cn_c, isl_n in row_neg:
+                valid_p = [x for x in row_pos if _seg_inside_parent(x[2].xy_um, cn_c.xy_um)]
+                if valid_p:
+                    best_p = min(valid_p, key=lambda x: abs(x[0] - tn) * L_cut_um + 0.25 * x[1])
+                    key = (id(best_p[2]), id(cn_c))
+                    if key not in pairs_seen:
+                        pairs_seen.add(key)
+                        seam_pairs.append((best_p[2], cn_c, isl_n, None))
+                else:
+                    sorted_p = sorted(row_pos, key=lambda x: abs(x[0] - tn) * L_cut_um + 0.25 * x[1])
+                    for cand_p in sorted_p[:4]:
+                        hq = _find_seam_hinge(cand_p[2].xy_um, cn_c.xy_um, 0.5 * (tn + cand_p[0]))
+                        if hq is not None:
+                            key = (id(cand_p[2]), id(cn_c))
+                            if key not in pairs_seen:
+                                pairs_seen.add(key)
+                                seam_pairs.append((cand_p[2], cn_c, isl_n, hq))
+                            break
 
             if not seam_pairs:
                 n_seam_failed += 1
@@ -4235,29 +4598,45 @@ def build_gds_mesh(
                 continue
             n_seam_stitched += 1
             dw_eff = (L_cut_um * 1e-6) / max(len(seam_pairs), 1)
-            for c_a, c_b, isl_ref in seam_pairs:
-                dp_m = (c_b.xy_um - c_a.xy_um) * 1e-6
-                seg_l = max(float(np.linalg.norm(dp_m)), 1e-9)
-                u_2d = dp_m / seg_l
-                u_3d = np.array([u_2d[0], u_2d[1], 0.0], dtype=np.float64)
-                v_3d = np.array([-u_2d[1], u_2d[0], 0.0], dtype=np.float64)
+            for c_a, c_b, isl_ref, hinge_xy in seam_pairs:
                 nt_s = len(isl_ref.t_centers)
                 nz_s = len(c_a.z_nodes)
                 sig_s = isl_ref.sigma
-                for it in range(nt_s):
-                    kz = min(it if isl_ref.use_3d_z else 0, nz_s - 1, len(c_b.z_nodes) - 1)
-                    ct = float(isl_ref.t_centers[it])
-                    dt = float(isl_ref.t_edges[it + 1] - isl_ref.t_edges[it])
-                    r_br = seg_l / (sig_s * dw_eff * dt)
-                    filaments.append(ArbFilament(
-                        n0=int(c_a.z_nodes[kz]), n1=int(c_b.z_nodes[kz]),
-                        p0=np.array([c_a.xy_um[0] * 1e-6, c_a.xy_um[1] * 1e-6, ct]),
-                        p1=np.array([c_b.xy_um[0] * 1e-6, c_b.xy_um[1] * 1e-6, ct]),
-                        u_vec=u_3d, v_vec=v_3d,
-                        length=seg_l, width=dw_eff, thickness=dt,
-                        resistance=r_br, sigma=sig_s,
-                        is_via=False, is_tb_surf=(it == 0 or it == nt_s - 1), is_side_surf=False,
-                    ))
+                if hinge_xy is None:
+                    legs = [(c_a.z_nodes, c_a.xy_um, c_b.z_nodes, c_b.xy_um)]
+                else:
+                    n_hz = min(nz_s, len(c_b.z_nodes))
+                    z_mid_s = 0.5 * (float(isl_ref.t_edges[0]) + float(isl_ref.t_edges[-1]))
+                    h_z_nodes = []
+                    for kz in range(n_hz):
+                        nid_h = len(nodes_xyz)
+                        zc_h = float(isl_ref.t_centers[kz]) if isl_ref.use_3d_z else z_mid_s
+                        nodes_xyz.append(np.array([hinge_xy[0] * 1e-6, hinge_xy[1] * 1e-6, zc_h], dtype=np.float64))
+                        h_z_nodes.append(nid_h)
+                    legs = [
+                        (c_a.z_nodes, c_a.xy_um, h_z_nodes, hinge_xy),
+                        (h_z_nodes, hinge_xy, c_b.z_nodes, c_b.xy_um),
+                    ]
+                for zn_0, xy_0, zn_1, xy_1 in legs:
+                    dp_m = (xy_1 - xy_0) * 1e-6
+                    seg_l = max(float(np.linalg.norm(dp_m)), 1e-9)
+                    u_2d = dp_m / seg_l
+                    u_3d = np.array([u_2d[0], u_2d[1], 0.0], dtype=np.float64)
+                    v_3d = np.array([-u_2d[1], u_2d[0], 0.0], dtype=np.float64)
+                    for it in range(nt_s):
+                        kz = min(it if isl_ref.use_3d_z else 0, len(zn_0) - 1, len(zn_1) - 1)
+                        ct = float(isl_ref.t_centers[it])
+                        dt = float(isl_ref.t_edges[it + 1] - isl_ref.t_edges[it])
+                        r_br = seg_l / (sig_s * dw_eff * dt)
+                        filaments.append(ArbFilament(
+                            n0=int(zn_0[kz]), n1=int(zn_1[kz]),
+                            p0=np.array([xy_0[0] * 1e-6, xy_0[1] * 1e-6, ct]),
+                            p1=np.array([xy_1[0] * 1e-6, xy_1[1] * 1e-6, ct]),
+                            u_vec=u_3d, v_vec=v_3d,
+                            length=seg_l, width=dw_eff, thickness=dt,
+                            resistance=r_br, sigma=sig_s,
+                            is_via=False, is_tb_surf=(it == 0 or it == nt_s - 1), is_side_surf=False,
+                        ))
 
     # ========================================================================
     # Cross-Layer Via Pillar & Dense Via Array Extraction
@@ -4304,40 +4683,22 @@ def build_gds_mesh(
         if dz_m < 1e-11:
             dz_m = max(via_spec.thickness_um * 1e-6, 0.05e-6)
 
-        # Exact via resistance (v0.7.3 P0-8 & P0-9 unified rule):
-        # 1) Merged block from k_merged >= 2 raw via polygons: exact preserved parallel R = r_override_ohm!
-        # 2) Direct ohms/via for a single raw polygon: exact R = r_ohm_per_via (NO fabricated density guess!)
-        # 3) Braced piecewise-area via table { area_um2 => R_via, ..., default_sigma S/m }: match AREA directly!
-        # 4) Bulk volumetric conductivity: R = dz / (sigma * area)
-        vat = getattr(via_spec, "via_area_table", None)
+        # Exact via resistance via SINGLE authoritative P0-8/P0-9 function (`compute_via_resistance_ohm`):
         is_lumped_via = False
-        r_via_tot = None
         if r_override_ohm is not None:
-            # Merged via block from k_merged parallel raw vias: exact preserved total R & raw area!
-            # Use distributed parallel filaments (not a single hub) when k_merged > 1 to avoid shorting wide bars!
             r_via_tot = float(r_override_ohm)
+            sig_v = dz_m / max(r_via_tot * area_m2, 1e-18)
             is_lumped_via = (k_merged <= 1)
-        elif via_spec.r_ohm_per_via is not None:
-            # P0-9: Never fabricate via count from a hardcoded density heuristic!
-            # A single raw via polygon with ohms/via gets exact R = r_ohm_per_via.
-            r_via_tot = float(via_spec.r_ohm_per_via)
-            is_lumped_via = (a_um2 <= 4.0)
-            if a_um2 > 4.0:
+        else:
+            r_via_tot, sig_v = compute_via_resistance_ohm(via_spec, a_um2, dz_m, k_merged=1, rel_tol=0.15)
+            is_lumped_via = (a_um2 <= 4.0) and (
+                via_spec.r_ohm_per_via is not None or bool(getattr(via_spec, "via_area_table", None))
+            )
+            if via_spec.r_ohm_per_via is not None and a_um2 > 4.0:
                 warnings.append(
                     f"Single large via polygon on '{via_spec.name}' (area={a_um2:.2f} um^2) with ohms/via={r_via_tot:g}; "
                     f"using exact single-via R={r_via_tot:g} Ohm (no synthetic density scaling)"
                 )
-        elif vat:
-            # P0-8: Strictly compare via area (um^2) against via_area_table (NOT sqrt(area))!
-            r_tbl_hit = _lookup_via_area_table(vat, a_um2, rel_tol=0.15)
-            if r_tbl_hit is not None:
-                r_via_tot = float(r_tbl_hit)
-                is_lumped_via = (a_um2 <= 4.0)
-        if r_via_tot is not None:
-            sig_v = dz_m / max(r_via_tot * area_m2, 1e-18)
-        else:
-            sig_v = max(float(via_spec.sigma_S_m), 1e4)
-            r_via_tot = dz_m / (sig_v * area_m2)
 
         # Find all cells on lo_layer and hi_layer inside their respective via overlap footprints
         xy_lo = xy_by_layer[lo_layer]
@@ -4618,7 +4979,7 @@ def build_gds_mesh(
             continue
         prev_list.append((xy_um, lname))
 
-    def _find_best_island_for_label(xy_um: np.ndarray, lname: str) -> Optional[_IslandData]:
+    def _find_best_island_for_label(xy_um: np.ndarray, lname: str, max_dist_um: float = 20.0) -> Optional[_IslandData]:
         cand_islands = [isl for isl in islands if isl.layer == lname]
         if not cand_islands:
             return None
@@ -4632,6 +4993,12 @@ def build_gds_mesh(
                 if d < best_d:
                     best_d = d
                     best_isl = isl
+        if best_d > float(max_dist_um):
+            warnings.append(
+                f"LABEL_OUT_OF_RANGE: label at ({xy_um[0]:.2f}, {xy_um[1]:.2f}) um on '{lname}' is "
+                f"{best_d:.2f} um from nearest metal island (> {max_dist_um:.1f} um cap); refusing cross-chip snap."
+            )
+            return None
         return best_isl
 
     def _edge_shared_by_other_port(cur_txt: str, cur_layer: str, ea: np.ndarray, eb: np.ndarray) -> bool:
@@ -4779,7 +5146,7 @@ def build_gds_mesh(
 
                 if edge_recs:
                     tot_span_um = sum(float(r[0]["dy"][r[2]] if r[3] in ("L", "R") else r[0]["dx"][r[1]]) for r in edge_recs)
-                    use_unif = (tot_span_um > 16.0 and len(edge_recs) > 1)
+                    use_unif = bool(uniform_sources and tot_span_um > 16.0 and len(edge_recs) > 1)
                     pidx = -1
                     if not use_unif:
                         pidx = _get_pidx(np.array([best_proj[0] * 1e-6, best_proj[1] * 1e-6, z_mid]))
@@ -4937,7 +5304,7 @@ def build_gds_mesh(
                             valid_edge_cells.append((ix, iy, side, coord_um))
                 if valid_edge_cells:
                     tot_span_um = sum(float(dy_arr[c[1]] if c[2] in ("L", "R") else dx_arr[c[0]]) for c in valid_edge_cells)
-                    use_unif = (tot_span_um > 16.0 and len(valid_edge_cells) > 1)
+                    use_unif = bool(uniform_sources and tot_span_um > 16.0 and len(valid_edge_cells) > 1)
                     pidx = -1
                     if not use_unif:
                         pidx = _get_pidx(np.array([best_proj[0] * 1e-6, best_proj[1] * 1e-6, z_mid]))
@@ -5089,7 +5456,7 @@ def build_gds_mesh(
                             dw_list_um.append(dw_i)
 
                         tot_span_um = float(sum(dw_list_um))
-                        use_unif = (tot_span_um > 16.0 and n_bc > 1)
+                        use_unif = bool(uniform_sources and tot_span_um > 16.0 and n_bc > 1)
                         pidx = -1
                         if not use_unif:
                             pidx = _get_pidx(np.array([best_proj[0] * 1e-6, best_proj[1] * 1e-6, z_mid]))
@@ -5304,15 +5671,20 @@ def build_gds_mesh(
     }
 
     # P0-10: Run mandatory mesh topological & port-connectivity integrity check at build completion!
-    mesh_validation = validate_peec_mesh(mesh_out)
+    mesh_validation = validate_peec_mesh(mesh_out, port_defs=port_defs, seam_failed=n_seam_failed)
     missing_ports = sorted(lbl for lbl in (needed_labels or set()) if lbl not in port_nodes)
     mesh_validation["missing_ports"] = missing_ports
+    if missing_ports:
+        mesh_validation["valid"] = False
     if not mesh_validation["valid"] or missing_ports:
         warnings.append(
             f"MESH_VALIDATION_ISSUE: valid={mesh_validation['valid']} "
             f"disconnected_ports={mesh_validation['disconnected_ports']} "
             f"open_ports={mesh_validation['open_ports']} "
+            f"shorted_ports={mesh_validation.get('shorted_ports', [])} "
+            f"isolated_port_comp={mesh_validation.get('isolated_port_components', [])} "
             f"missing_ports={missing_ports} "
+            f"seam_failed={n_seam_failed} "
             f"isolated_nodes={mesh_validation['isolated_nodes']} "
             f"oob={mesh_validation['oob']} bad_r={mesh_validation['bad_r_fils']}"
         )
@@ -5321,9 +5693,13 @@ def build_gds_mesh(
         mesh_out, merged_cond_polys, parsed_proc,
         port_defs=port_defs, tol_um=1e-3, max_detour_ratio=2.5,
     )
-    if topo_audit["n_air_bridges"] > 0:
+    n_air_bridges = int(topo_audit.get("n_air_bridges", 0) or 0)
+    mesh_validation["air_bridges"] = n_air_bridges
+    mesh_validation["air_bridges_by_layer"] = dict(topo_audit.get("air_bridges_by_layer", {}) or {})
+    if n_air_bridges > 0:
+        mesh_validation["valid"] = False
         warnings.append(
-            f"TOPOLOGY_AUDIT_AIR_BRIDGES: {topo_audit['n_air_bridges']} horizontal filament(s) "
+            f"TOPOLOGY_AUDIT_AIR_BRIDGES: {n_air_bridges} horizontal filament(s) "
             f"crossed outside raw metal polygons: {topo_audit['air_bridges_by_layer']}"
         )
     if topo_audit["gnd_detour_warnings"]:
@@ -5366,13 +5742,33 @@ def build_gds_mesh(
     return mesh_out
 
 
-def validate_peec_mesh(mesh: dict) -> dict:
-    """Topology & numerical integrity check on a PEEC mesh dict (P0-10)."""
+def validate_peec_mesh(
+    mesh: dict,
+    port_defs: Optional[List[str]] = None,
+    seam_failed: int = 0,
+    n_air_bridges: Optional[int] = None,
+) -> dict:
+    """
+    Real topological & port-connectivity integrity check on a PEEC mesh dict (P0-10, B2, B4).
+
+    Uses two distinct union-find graphs:
+      - `uf_all` (all valid filaments): checks physical DC connectivity (open/isolated port detection,
+        and `port_pos_ref_dc_connected` / `port_pos_ref_same_comp` — note: DC continuity through real
+        finite-impedance conductor filaments is valid and expected for 1-port inductors, baluns, and stubs).
+      - `uf_short` (zero-length `l <= 1e-8 m` or ultra-low-R `< 1e-5 Ohm` virtual tie/shorting edges):
+        flags true electrical shorts (`shorted_ports`, `port_pos_ref_shorted`) when `pos` and `ref` share
+        any node ID or fall in the same zero-impedance equivalence class -> sets `valid = False`.
+    """
     nn = int(mesh["n_nodes"])
     fils = mesh["filaments"]
     pans = mesh["panels"]
     pnodes = mesh["port_nodes"]
     pweights = mesh.get("port_weights", {}) or {}
+    if n_air_bridges is None:
+        _ta_existing = (mesh.get("gds_stats") or {}).get("topology_audit") or {}
+        n_air_bridges_eff = int(_ta_existing.get("n_air_bridges", 0) or 0)
+    else:
+        n_air_bridges_eff = int(n_air_bridges)
 
     deg = np.zeros(nn, dtype=np.int32)
     zero_len = 0
@@ -5411,21 +5807,113 @@ def validate_peec_mesh(mesh: dict) -> dict:
             open_ports.append(k)
     isolated_nodes = int(np.sum(deg == 0))
 
-    # Count connected components via union-find
+    # Dual union-find:
+    # 1) uf_all (all filaments) -> physical connectivity / open-port & DC-path audit
+    # 2) uf_short (zero-length <= 1e-8 m or ultra-low-R < 1e-5 Ohm tie/short edges) -> dead-short port audit
     parent = list(range(nn))
-    def _find(x):
+    parent_short = list(range(nn))
+
+    def _find(x: int) -> int:
         while parent[x] != x:
             parent[x] = parent[parent[x]]
             x = parent[x]
         return x
+
+    def _find_short(x: int) -> int:
+        while parent_short[x] != x:
+            parent_short[x] = parent_short[parent_short[x]]
+            x = parent_short[x]
+        return x
+
     for f in fils:
         if 0 <= f.n0 < nn and 0 <= f.n1 < nn:
             ra, rb = _find(f.n0), _find(f.n1)
             if ra != rb:
                 parent[ra] = rb
+            is_short_edge = (
+                (not (math.isfinite(f.length) and float(f.length) > 1e-8))
+                or (math.isfinite(f.resistance) and float(f.resistance) < 1e-5)
+            )
+            if is_short_edge:
+                sa, sb = _find_short(f.n0), _find_short(f.n1)
+                if sa != sb:
+                    parent_short[sa] = sb
+
+    comp_phys_fils: Dict[int, int] = defaultdict(int)
+    for f in fils:
+        if 0 <= f.n0 < nn and 0 <= f.n1 < nn and (not f.is_via) and float(f.length) > 1e-8:
+            comp_phys_fils[_find(f.n0)] += 1
     n_comp = len(set(_find(i) for i in range(nn))) if nn > 0 else 0
 
-    ok = (oob == 0 and zero_len == 0 and bad_r == 0 and bad_pan == 0 and not disconnected_ports and isolated_nodes == 0)
+    port_components: Dict[str, int] = {}
+    isolated_port_components: List[str] = []
+    for k, v in pnodes.items():
+        if 0 <= v < nn:
+            rc = _find(int(v))
+            port_components[k] = int(rc)
+            if comp_phys_fils.get(rc, 0) == 0:
+                isolated_port_components.append(k)
+                if k not in open_ports:
+                    open_ports.append(k)
+
+    def _label_nids(lbl: str) -> set:
+        s: set = set()
+        wlist = pweights.get(lbl)
+        if wlist:
+            for nid_w, _ in wlist:
+                if 0 <= int(nid_w) < nn:
+                    s.add(int(nid_w))
+        if lbl in pnodes and 0 <= int(pnodes[lbl]) < nn:
+            s.add(int(pnodes[lbl]))
+        return s
+
+    # B2: Distinguish true electrical dead-shorts (same node OR zero-length/ultra-low-R tie in uf_short)
+    # from legitimate physical DC conductive continuity (e.g. 1-port spiral inductor / balun winding in uf_all).
+    shorted_ports: List[str] = []
+    port_pos_ref_shorted: Dict[str, bool] = {}
+    port_pos_ref_dc_connected: Dict[str, bool] = {}
+    port_pos_ref_same_comp: Dict[str, bool] = {}
+    if port_defs:
+        for spec in port_defs:
+            pname = spec.split("=", 1)[0].strip() if "=" in spec else spec.strip()
+            rhs = spec.split("=", 1)[1].strip() if "=" in spec else spec.strip()
+            if ":" in rhs:
+                pos_s, ref_s = rhs.split(":", 1)
+                pos_lbls = [t.strip() for t in pos_s.split(",") if t.strip()]
+                ref_lbls = [t.strip() for t in ref_s.split(",") if t.strip()]
+                pos_nids: set = set()
+                for t in pos_lbls:
+                    pos_nids.update(_label_nids(t))
+                ref_nids: set = set()
+                for t in ref_lbls:
+                    ref_nids.update(_label_nids(t))
+                is_shorted = False
+                if pos_nids and ref_nids:
+                    if pos_nids & ref_nids:
+                        is_shorted = True
+                    else:
+                        pos_sc = {_find_short(n) for n in pos_nids}
+                        ref_sc = {_find_short(n) for n in ref_nids}
+                        if pos_sc & ref_sc:
+                            is_shorted = True
+                port_pos_ref_shorted[pname] = bool(is_shorted)
+                if is_shorted:
+                    shorted_ports.append(pname)
+                pos_cs = {_find(n) for n in pos_nids} if pos_nids else {port_components[t] for t in pos_lbls if t in port_components}
+                ref_cs = {_find(n) for n in ref_nids} if ref_nids else {port_components[t] for t in ref_lbls if t in port_components}
+                if pos_cs and ref_cs:
+                    dc_conn = bool(pos_cs & ref_cs)
+                    port_pos_ref_dc_connected[pname] = dc_conn
+                    # Legacy key: physical DC conductive path continuity (NOT electrical dead-short!)
+                    port_pos_ref_same_comp[pname] = dc_conn
+
+    ok = (
+        oob == 0 and zero_len == 0 and bad_r == 0 and bad_pan == 0
+        and not disconnected_ports and not open_ports
+        and not shorted_ports and not isolated_port_components
+        and isolated_nodes == 0 and int(seam_failed) == 0
+        and int(n_air_bridges_eff) == 0
+    )
     return {
         "valid": ok,
         "n_nodes": nn,
@@ -5438,8 +5926,16 @@ def validate_peec_mesh(mesh: dict) -> dict:
         "bad_r_fils": bad_r,
         "bad_panels": bad_pan,
         "isolated_nodes": isolated_nodes,
+        "seam_failed": int(seam_failed),
+        "air_bridges": int(n_air_bridges_eff),
         "disconnected_ports": disconnected_ports,
         "open_ports": open_ports,
+        "shorted_ports": shorted_ports,
+        "isolated_port_components": isolated_port_components,
+        "port_components": port_components,
+        "port_pos_ref_shorted": port_pos_ref_shorted,
+        "port_pos_ref_dc_connected": port_pos_ref_dc_connected,
+        "port_pos_ref_same_comp": port_pos_ref_same_comp,
     }
 
 # ============================================================================
@@ -5802,12 +6298,10 @@ def build_mom_archetype_mesh(
         fl, tl = vinfo["from_layer"], vinfo["to_layer"]
         if fl not in layer_nodes or tl not in layer_nodes or not layer_nodes[fl] or not layer_nodes[tl]:
             continue
-        v_sig = float(vinfo["sigma_S_m"])
         v_h = float(vinfo["thickness_um"]) * 1e-6
         z_bot_v = (layers_info[fl]["z_bot_um"] + layers_info[fl]["thickness_um"]) * 1e-6
         z_top_v = layers_info[tl]["z_bot_um"] * 1e-6
-        vat = vinfo.get("via_area_table")
-        r_opv = vinfo.get("r_ohm_per_via")
+        dz_v_arch = max(abs(z_top_v - z_bot_v), max(v_h, 0.05e-6))
 
         for vr in vrects:
             vx_m = 0.5 * (vr.x0 + vr.x1) * gs * 1e-6
@@ -5820,26 +6314,33 @@ def build_mom_archetype_mesh(
             nb = min(layer_nodes[fl], key=lambda t: (t[0] - vx_m) ** 2 + (t[1] - vy_m) ** 2)[2]
             nt = min(layer_nodes[tl], key=lambda t: (t[0] - vx_m) ** 2 + (t[1] - vy_m) ** 2)[2]
 
-            r_v = None
-            if r_opv is not None and not vinfo.get("uses_count", False):
-                r_v = float(r_opv)
-            elif vat:
-                r_v = _lookup_via_area_table(vat, v_area_um2, rel_tol=0.15)
-            if r_v is None:
-                r_v = v_h / (v_sig * v_area)
+            # P0-8 & P0-9: Unified authoritative via resistance rule using exact merged raw via count
+            k_via = max(1, int(getattr(vr, "via_count", 1)))
+            raw_a = float(getattr(vr, "raw_via_area_um2", 0.0)) * (gs * gs)
+            eff_a = (raw_a * k_via) if raw_a > 0.0 else v_area_um2
+            raw_alist = ([raw_a] * k_via) if (k_via > 1 and raw_a > 0.0) else None
+            r_v, v_sig_eff = compute_via_resistance_ohm(
+                vinfo, eff_a, dz_v_arch, k_merged=k_via, raw_areas_um2=raw_alist, rel_tol=0.15,
+            )
 
             filaments.append(ArbFilament(
                 n0=nb, n1=nt,
                 p0=np.array([vx_m, vy_m, z_bot_v]),
                 p1=np.array([vx_m, vy_m, z_top_v]),
                 u_vec=uz, v_vec=np.array([1.0, 0.0, 0.0]),
-                length=max(abs(z_top_v - z_bot_v), 0.05e-6), width=vw, thickness=vh,
-                resistance=r_v, sigma=v_sig,
+                length=dz_v_arch, width=vw, thickness=vh,
+                resistance=r_v, sigma=v_sig_eff,
                 is_via=True, is_tb_surf=False, is_side_surf=False,
             ))
 
-    # 3. Identify the 2 terminal port nodes on top-most riser layer (metal8 if present, else metal7/metal6)
-    port_layer = "metal8" if "metal8" in layer_nodes else ("metal7" if "metal7" in layer_nodes else "metal6")
+    # 3. Identify the 2 terminal port nodes on the highest populated metal layer (PDK-agnostic, P1-27!)
+    populated_layers = [ln for ln, nlist in layer_nodes.items() if nlist and ln in layers_info]
+    if not populated_layers:
+        raise ValueError(f"MOM archetype {arch.arch_id} produced zero metal nodes.")
+    port_layer = max(
+        populated_layers,
+        key=lambda ln: float(layers_info[ln]["z_bot_um"]) + 0.5 * float(layers_info[ln]["thickness_um"]),
+    )
     tp_m = (arch.tap_pos_local[0] * gs * 1e-6, arch.tap_pos_local[1] * gs * 1e-6)
     tn_m = (arch.tap_neg_local[0] * gs * 1e-6, arch.tap_neg_local[1] * gs * 1e-6)
     nid_vdd = min(layer_nodes[port_layer], key=lambda t: (t[0] - tp_m[0]) ** 2 + (t[1] - tp_m[1]) ** 2)[2]
@@ -6232,16 +6733,15 @@ def build_rf_mom_unit_mesh(
         vw_m = max((vr.x1 - vr.x0) * gs * 1e-6, 0.1e-6)
         vh_m = max((vr.y1 - vr.y0) * gs * 1e-6, 0.1e-6)
         v_area = vw_m * vh_m
-        # Exact .proc via resistance (honors r_ohm_per_via for each parallel via in a merged stripe!)
-        if vs.r_ohm_per_via is not None and vs.r_ohm_per_via > 0.0:
-            # Estimate number of single vias along the stripe from merge_dist_um (typical pitch ~ merge_dist)
-            v_pitch_m = max((float(vs.merge_dist_um) if vs.merge_dist_um else 0.20) * gs * 1e-6, 0.15e-6)
-            n_est_vias = max(1.0, (vw_m * vh_m) / (v_pitch_m * v_pitch_m))
-            r_v_tot = float(vs.r_ohm_per_via) / n_est_vias
-            v_sig = dz_v / max(r_v_tot * v_area, 1e-18)
-        else:
-            v_sig = max(float(vs.sigma_S_m), 1e6)
-            r_v_tot = dz_v / (v_sig * v_area)
+        v_area_um2 = v_area * 1e12
+        # P0-8 & P0-9: Unified authoritative via resistance using exact raw via count from discovery (ZERO synthetic area/merge_dist^2 guessing!)
+        k_via = max(1, int(getattr(vr, "via_count", 1)))
+        raw_a = float(getattr(vr, "raw_via_area_um2", 0.0)) * (gs * gs)
+        eff_a = (raw_a * k_via) if raw_a > 0.0 else v_area_um2
+        raw_alist = ([raw_a] * k_via) if (k_via > 1 and raw_a > 0.0) else None
+        r_v_tot, v_sig = compute_via_resistance_ohm(
+            vs, eff_a, dz_v, k_merged=k_via, raw_areas_um2=raw_alist, rel_tol=0.15,
+        )
 
         for nid_net in (0, 1):
             lo_n = [t for t in layer_net_nodes.get((lo_l, nid_net), []) if vx0_m <= t[0] <= vx1_m and vy0_m <= t[1] <= vy1_m]
@@ -6461,13 +6961,45 @@ def build_global_background_mesh(
         if not txt.upper().startswith("PDN"):
             rf_label_pts.append(xy)
 
-    # Separate metal8, metal9, via8 rectangles; drop redundant tiny M8 riser pads fully inside M8 PDN stubs
-    metal_rects: Dict[str, List[RectPoly]] = {"metal8": [], "metal9": []}
+    # P1-27: Dynamically resolve top routing metal, underpass metal, and connecting via from .proc
+    # (preserves exact metal8/metal9/via8 behavior while supporting arbitrary PDK layer naming!)
+    metals_sorted = [
+        c.name for c in sorted(
+            (c for c in pp.conductors.values() if getattr(c, "is_metal_like", True)),
+            key=lambda c: c.z_bot_um + 0.5 * c.thickness_um,
+        )
+    ]
+    present_glob_m = {r.layer_name for r in disc.global_rects if r.layer_name in pp.conductors}
+    present_sorted_m = [m for m in metals_sorted if m in present_glob_m]
+    if "metal8" in pp.conductors and "metal9" in pp.conductors and ({"metal8", "metal9"} & present_glob_m):
+        m_under, m_top = "metal8", "metal9"
+    elif len(present_sorted_m) >= 2:
+        m_under, m_top = present_sorted_m[-2], present_sorted_m[-1]
+    elif len(metals_sorted) >= 2:
+        m_under, m_top = metals_sorted[-2], metals_sorted[-1]
+    elif metals_sorted:
+        m_under = m_top = metals_sorted[-1]
+    else:
+        raise ValueError("build_global_background_mesh: no metal conductors found in ParsedProcess.")
+
+    present_glob_v = {r.layer_name for r in disc.global_rects if r.layer_name in pp.vias}
+    via_top: Optional[str] = None
+    for vn, vs in pp.vias.items():
+        if {vs.from_layer, vs.to_layer} == {m_under, m_top}:
+            if vn in present_glob_v or via_top is None:
+                via_top = vn
+                if vn in present_glob_v:
+                    break
+    if via_top is None and "via8" in pp.vias:
+        via_top = "via8"
+
+    # Separate m_under, m_top, via_top rectangles; drop redundant tiny under-metal riser pads inside PDN stubs
+    metal_rects: Dict[str, List[RectPoly]] = {m_under: [], m_top: []}
     via_rects: List[RectPoly] = []
-    m8_raw = [r for r in disc.global_rects if r.layer_name == "metal8"]
-    m9_raw = [r for r in disc.global_rects if r.layer_name == "metal9"]
+    m8_raw = [r for r in disc.global_rects if r.layer_name == m_under]
+    m9_raw = [r for r in disc.global_rects if r.layer_name == m_top] if m_top != m_under else []
     for r in disc.global_rects:
-        if r.layer_name == "via8":
+        if via_top is not None and r.layer_name == via_top:
             via_rects.append(r)
 
     m8_large = [r for r in m8_raw if max(r.x1 - r.x0, r.y1 - r.y0) > 4.0]
@@ -6479,10 +7011,11 @@ def build_global_background_mesh(
             )
             if inside:
                 continue
-        metal_rects["metal8"].append(RectPoly(r.layer_name, r.x0, r.y0, r.x1, r.y1))
-    metal_rects["metal9"] = [RectPoly(r.layer_name, r.x0, r.y0, r.x1, r.y1) for r in m9_raw]
+        metal_rects[m_under].append(RectPoly(r.layer_name, r.x0, r.y0, r.x1, r.y1))
+    if m_top != m_under:
+        metal_rects[m_top] = [RectPoly(r.layer_name, r.x0, r.y0, r.x1, r.y1) for r in m9_raw]
 
-    # Classify each metal8 / metal9 rect as RF vs PDN
+    # Classify each m_under / m_top rect as RF vs PDN
     if disc.instances:
         pdn_x0 = min(it.center_um[0] for it in disc.instances) - 22.0
         pdn_x1 = max(it.center_um[0] for it in disc.instances) + 22.0
@@ -6502,16 +7035,16 @@ def build_global_background_mesh(
         in_pdn_box = (pdn_x0 <= rcx <= pdn_x1) and (pdn_y0 <= rcy <= pdn_y1)
         return touches_rf_lbl or (not in_pdn_box)
 
-    m9_rf_rects = [r for r in metal_rects["metal9"] if _is_rf_rect(r)]
-    m9_pdn_rects = [r for r in metal_rects["metal9"] if not _is_rf_rect(r)]
-    m8_rf_rects = [r for r in metal_rects["metal8"] if _is_rf_rect(r)]
-    m8_pdn_rects = [r for r in metal_rects["metal8"] if not _is_rf_rect(r)]
+    m9_rf_rects = [r for r in metal_rects[m_top] if _is_rf_rect(r)] if m_top != m_under else []
+    m9_pdn_rects = [r for r in metal_rects[m_top] if not _is_rf_rect(r)] if m_top != m_under else []
+    m8_rf_rects = [r for r in metal_rects[m_under] if _is_rf_rect(r)]
+    m8_pdn_rects = [r for r in metal_rects[m_under] if not _is_rf_rect(r)]
 
     # Node registry per layer
     nodes_xyz: List[np.ndarray] = []
     filaments: List[ArbFilament] = []
     panels: List[SurfacePanel] = []
-    layer_node_list: Dict[str, List[Tuple[float, float, int]]] = {"metal8": [], "metal9": []}
+    layer_node_list: Dict[str, List[Tuple[float, float, int]]] = {m_under: [], m_top: []}
     rf_fil_mask: List[bool] = []
     rf_pan_mask: List[bool] = []
     ux = np.array([1.0, 0.0, 0.0])
@@ -6534,18 +7067,18 @@ def build_global_background_mesh(
         return nid
 
     # =========================================================================
-    # PART 1: RF metal9 with 2D Cartesian Corner-Square + Independent-Lane Mesh
+    # PART 1: RF top metal with 2D Cartesian Corner-Square + Independent-Lane Mesh
     # =========================================================================
-    c9 = pp.conductors["metal9"]
+    c9 = pp.conductors[m_top]
     z9_bot, t9 = c9.z_bot_um * 1e-6, c9.thickness_um * 1e-6
     z9_top, z9_mid = z9_bot + t9, z9_bot + 0.5 * t9
 
     rf_port_nodes: Dict[str, int] = {}
     if use_2d_rf_corners and m9_rf_rects:
-        # Pre-register RF metal9 port label nodes so all lanes tie cleanly to uniform-source port node!
+        # Pre-register RF top-metal port label nodes so all lanes tie cleanly to uniform-source port node!
         for txt, lname, xy in disc.labels:
-            if lname == "metal9" and not txt.upper().startswith("PDN"):
-                rf_port_nodes[txt] = get_or_add_node("metal9", xy[0] * gs * 1e-6, xy[1] * gs * 1e-6, z9_mid, merge_tol_m=0.05e-6)
+            if lname == m_top and not txt.upper().startswith("PDN"):
+                rf_port_nodes[txt] = get_or_add_node(m_top, xy[0] * gs * 1e-6, xy[1] * gs * 1e-6, z9_mid, merge_tol_m=0.05e-6)
 
         pieces = _split_rf_rects_at_corners(m9_rf_rects)
         nl = max(n_lanes_rf, 3)
@@ -6584,13 +7117,13 @@ def build_global_background_mesh(
             nid = len(nodes_xyz)
             nodes_xyz.append(np.array([x_m, y_m, z9_mid], dtype=float))
             rf_m9_nodes.append((x_m, y_m, nid))
-            layer_node_list["metal9"].append((x_m, y_m, nid))
+            layer_node_list[m_top].append((x_m, y_m, nid))
             return nid
 
         for x0, y0, x1, y1, kind in pieces:
             w_nom_um = min(x1 - x0, y1 - y0) * gs
-            b9 = pp.eval_conductor_bias_um("metal9", w_nom_um, 3.0)
-            sig9 = pp.eval_conductor_sigma("metal9", w_nom_um, 3.0)
+            b9 = pp.eval_conductor_bias_um(m_top, w_nom_um, 3.0)
+            sig9 = pp.eval_conductor_sigma(m_top, w_nom_um, 3.0)
 
             if kind == "corner":
                 wm = max(0.2, (x1 - x0) * gs + 2.0 * b9) * 1e-6
@@ -6706,7 +7239,7 @@ def build_global_background_mesh(
                     if x0 - 0.2 <= vx <= x1 + 0.2 and y0 - 0.2 <= vy <= y1 + 0.2:
                         raw_sp.append(vx if horiz else vy)
                 for txt, lname, xy in disc.labels:
-                    if lname == "metal9" and (x0 - 0.2 <= xy[0] <= x1 + 0.2 and y0 - 0.2 <= xy[1] <= y1 + 0.2):
+                    if lname == m_top and (x0 - 0.2 <= xy[0] <= x1 + 0.2 and y0 - 0.2 <= xy[1] <= y1 + 0.2):
                         raw_sp.append(xy[0] if horiz else xy[1])
                 for r8 in m8_rf_rects:
                     if r8.x1 > x0 and r8.x0 < x1 and r8.y1 > y0 and r8.y0 < y1:
@@ -6814,27 +7347,30 @@ def build_global_background_mesh(
                                 rf_fil_mask.append(True)
 
     # =========================================================================
-    # PART 2: PDN (metal8 + metal9) & RF metal8 underpasses (and fallback RF metal9 if use_2d_rf_corners=False)
+    # PART 2: PDN (m_under + m_top) & RF underpasses (and fallback RF m_top if use_2d_rf_corners=False)
     # =========================================================================
+    active_bg_metals = [m_under] if m_top == m_under else [m_under, m_top]
     rem_rects: Dict[str, List[Tuple[RectPoly, bool]]] = {
-        "metal8": [(r, True) for r in m8_rf_rects] + [(r, False) for r in m8_pdn_rects],
-        "metal9": ([] if use_2d_rf_corners else [(r, True) for r in m9_rf_rects]) + [(r, False) for r in m9_pdn_rects],
+        m_under: [(r, True) for r in m8_rf_rects] + [(r, False) for r in m8_pdn_rects],
     }
+    if m_top != m_under:
+        rem_rects[m_top] = ([] if use_2d_rf_corners else [(r, True) for r in m9_rf_rects]) + [(r, False) for r in m9_pdn_rects]
 
-    # Collect junction points per layer (from via8, MOM taps, port labels, and cross-rectangle intersections!)
-    junc_pts: Dict[str, List[Tuple[float, float]]] = {"metal8": [], "metal9": []}
+    # Collect junction points per layer (from via_top, MOM taps, port labels, and cross-rectangle intersections!)
+    junc_pts: Dict[str, List[Tuple[float, float]]] = {m: [] for m in active_bg_metals}
     for vr in via_rects:
         vx, vy = 0.5 * (vr.x0 + vr.x1), 0.5 * (vr.y0 + vr.y1)
-        junc_pts["metal8"].append((vx, vy))
-        junc_pts["metal9"].append((vx, vy))
+        junc_pts[m_under].append((vx, vy))
+        if m_top != m_under:
+            junc_pts[m_top].append((vx, vy))
     for inst in disc.instances:
-        junc_pts["metal8"].append(inst.tap_pos_global)
-        junc_pts["metal8"].append(inst.tap_neg_global)
+        junc_pts[m_under].append(inst.tap_pos_global)
+        junc_pts[m_under].append(inst.tap_neg_global)
     for txt, lname, xy in disc.labels:
         if lname in junc_pts:
             junc_pts[lname].append(xy)
 
-    for mname in ("metal8", "metal9"):
+    for mname in active_bg_metals:
         rlist = [pair[0] for pair in rem_rects[mname]]
         n_r = len(rlist)
         for i in range(n_r):
@@ -6873,13 +7409,13 @@ def build_global_background_mesh(
                     else:
                         junc_pts[mname].append((0.5 * (ox0 + ox1), 0.5 * (oy0 + oy1)))
 
-    for mname in ("metal8", "metal9"):
+    for mname in active_bg_metals:
         c = pp.conductors[mname]
         z_bot = c.z_bot_um * 1e-6
         thick = c.thickness_um * 1e-6
         z_top = z_bot + thick
         z_mid = z_bot + 0.5 * thick
-        is_m9 = (mname == "metal9")
+        is_m9 = (mname == m_top)
 
         for r, is_rf in rem_rects[mname]:
             dx_um = r.x1 - r.x0
@@ -7033,82 +7569,85 @@ def build_global_background_mesh(
                         rf_pan_mask.append(is_rf)
 
     # =========================================================================
-    # PART 3: Exact Parallel via8 Hub Clustering (handles single via blocks & tiled arrays cleanly!)
+    # PART 3: Exact Parallel Top-Via Hub Clustering (handles single via blocks & tiled arrays cleanly!)
     # =========================================================================
-    v8info = layers_info["via8"]
-    v8_sig = float(v8info["sigma_S_m"])
-    v8_h = float(v8info["thickness_um"]) * 1e-6
-    z_bot_v8 = (layers_info["metal8"]["z_bot_um"] + layers_info["metal8"]["thickness_um"]) * 1e-6
-    z_top_v8 = layers_info["metal9"]["z_bot_um"] * 1e-6
-    v8_len = max(abs(z_top_v8 - z_bot_v8), 0.1e-6)
-
-    # Cluster nearby via8 rects (e.g. tiled arrays in multi-layer processes) sharing same (metal8, metal9) landing pad
     via_clusters: List[List[RectPoly]] = []
-    used_v = [False] * len(via_rects)
-    for i, vr in enumerate(via_rects):
-        if used_v[i]:
-            continue
-        used_v[i] = True
-        cl = [vr]
-        queue = [vr]
-        while queue:
-            cur = queue.pop()
-            for j, vj in enumerate(via_rects):
-                if used_v[j]:
-                    continue
-                # Adjacent via in same pad cluster (edge-to-edge gap <= 1.8 um)
-                if (vj.x0 <= cur.x1 + 1.8 and vj.x1 >= cur.x0 - 1.8 and
-                        vj.y0 <= cur.y1 + 1.8 and vj.y1 >= cur.y0 - 1.8):
-                    used_v[j] = True
-                    cl.append(vj)
-                    queue.append(vj)
-        via_clusters.append(cl)
+    if via_top is not None and via_top in layers_info and via_rects and layer_node_list[m_under] and layer_node_list[m_top]:
+        v8info = layers_info[via_top]
+        v8_sig = float(v8info["sigma_S_m"])
+        v8_h = float(v8info["thickness_um"]) * 1e-6
+        z_bot_v8 = (layers_info[m_under]["z_bot_um"] + layers_info[m_under]["thickness_um"]) * 1e-6
+        z_top_v8 = layers_info[m_top]["z_bot_um"] * 1e-6
+        v8_len = max(abs(z_top_v8 - z_bot_v8), 0.1e-6)
 
-    for cl in via_clusters:
-        x0_c = min(v.x0 for v in cl) * gs * 1e-6
-        x1_c = max(v.x1 for v in cl) * gs * 1e-6
-        y0_c = min(v.y0 for v in cl) * gs * 1e-6
-        y1_c = max(v.y1 for v in cl) * gs * 1e-6
-        vx_m, vy_m = 0.5 * (x0_c + x1_c), 0.5 * (y0_c + y1_c)
-        vw_c, vh_c = max(x1_c - x0_c, 0.2e-6), max(y1_c - y0_c, 0.2e-6)
-        # Exact parallel conductance of all individual via squares in this cluster (supports both bulk S/m & ohms/via PDKs!)
-        opv_map = parse_ohms_per_via_map(getattr(pp, "proc_path", ""))
-        if "via8" in opv_map:
-            r_hub = opv_map["via8"] / max(len(cl), 1)
-        else:
-            g_tot = 0.0
+        used_v = [False] * len(via_rects)
+        for i, vr in enumerate(via_rects):
+            if used_v[i]:
+                continue
+            used_v[i] = True
+            cl = [vr]
+            queue = [vr]
+            while queue:
+                cur = queue.pop()
+                for j, vj in enumerate(via_rects):
+                    if used_v[j]:
+                        continue
+                    if (vj.x0 <= cur.x1 + 1.8 and vj.x1 >= cur.x0 - 1.8 and
+                            vj.y0 <= cur.y1 + 1.8 and vj.y1 >= cur.y0 - 1.8):
+                        used_v[j] = True
+                        cl.append(vj)
+                        queue.append(vj)
+            via_clusters.append(cl)
+
+        v8_spec = pp.vias.get(via_top) or v8info
+        for cl in via_clusters:
+            x0_c = min(v.x0 for v in cl) * gs * 1e-6
+            x1_c = max(v.x1 for v in cl) * gs * 1e-6
+            y0_c = min(v.y0 for v in cl) * gs * 1e-6
+            y1_c = max(v.y1 for v in cl) * gs * 1e-6
+            vx_m, vy_m = 0.5 * (x0_c + x1_c), 0.5 * (y0_c + y1_c)
+            vw_c, vh_c = max(x1_c - x0_c, 0.2e-6), max(y1_c - y0_c, 0.2e-6)
+            k_cl_tot = sum(max(1, int(getattr(vr, "via_count", 1))) for vr in cl)
+            raw_cl_areas = []
             for vr in cl:
-                vw_i = (vr.x1 - vr.x0) * gs * 1e-6
-                vh_i = (vr.y1 - vr.y0) * gs * 1e-6
-                g_tot += (v8_sig * vw_i * vh_i) / v8_h
-            r_hub = 1.0 / max(g_tot, 1e-12)
-        nb = min(layer_node_list["metal8"], key=lambda t: (t[0] - vx_m) ** 2 + (t[1] - vy_m) ** 2)[2]
-        nt_n = min(layer_node_list["metal9"], key=lambda t: (t[0] - vx_m) ** 2 + (t[1] - vy_m) ** 2)[2]
-        filaments.append(ArbFilament(
-            n0=nb, n1=nt_n,
-            p0=np.array([vx_m, vy_m, z_bot_v8]), p1=np.array([vx_m, vy_m, z_top_v8]),
-            u_vec=uz, v_vec=ux, length=v8_len, width=vw_c, thickness=vh_c,
-            resistance=r_hub, sigma=v8_sig, is_via=True, is_tb_surf=False, is_side_surf=False,
-        ))
-        rf_fil_mask.append(False)
+                kv = max(1, int(getattr(vr, "via_count", 1)))
+                ra = float(getattr(vr, "raw_via_area_um2", 0.0)) * (gs * gs)
+                if ra <= 0.0:
+                    ra = max(((vr.x1 - vr.x0) * gs) * ((vr.y1 - vr.y0) * gs) / kv, 1e-4)
+                raw_cl_areas.extend([ra] * kv)
+            r_hub, v8_sig_eff = compute_via_resistance_ohm(
+                v8_spec, sum(raw_cl_areas), v8_len,
+                k_merged=k_cl_tot, raw_areas_um2=raw_cl_areas, rel_tol=0.15,
+            )
+            nb = min(layer_node_list[m_under], key=lambda t: (t[0] - vx_m) ** 2 + (t[1] - vy_m) ** 2)[2]
+            nt_n = min(layer_node_list[m_top], key=lambda t: (t[0] - vx_m) ** 2 + (t[1] - vy_m) ** 2)[2]
+            filaments.append(ArbFilament(
+                n0=nb, n1=nt_n,
+                p0=np.array([vx_m, vy_m, z_bot_v8]), p1=np.array([vx_m, vy_m, z_top_v8]),
+                u_vec=uz, v_vec=ux, length=v8_len, width=vw_c, thickness=vh_c,
+                resistance=r_hub, sigma=v8_sig_eff, is_via=True, is_tb_surf=False, is_side_surf=False,
+            ))
+            rf_fil_mask.append(False)
 
-    # Map each MOM cell instance's global VDD/VSS tap onto exact metal8 nodes!
+    # Map each MOM cell instance's global VDD/VSS tap onto exact under-metal (or top-metal) nodes!
+    tap_cand_nodes = layer_node_list[m_under] if layer_node_list[m_under] else layer_node_list[m_top]
     cell_node_pairs: List[Tuple[int, int]] = []
     for inst in disc.instances:
         tpx, tpy = inst.tap_pos_global[0] * gs * 1e-6, inst.tap_pos_global[1] * gs * 1e-6
         tnx, tny = inst.tap_neg_global[0] * gs * 1e-6, inst.tap_neg_global[1] * gs * 1e-6
-        n_pos = min(layer_node_list["metal8"], key=lambda t: (t[0] - tpx) ** 2 + (t[1] - tpy) ** 2)[2]
-        n_neg = min(layer_node_list["metal8"], key=lambda t: (t[0] - tnx) ** 2 + (t[1] - tny) ** 2)[2]
+        n_pos = min(tap_cand_nodes, key=lambda t: (t[0] - tpx) ** 2 + (t[1] - tpy) ** 2)[2]
+        n_neg = min(tap_cand_nodes, key=lambda t: (t[0] - tnx) ** 2 + (t[1] - tny) ** 2)[2]
         cell_node_pairs.append((n_pos, n_neg))
 
     # Map all GDS labels to global nodes (preserving exact RF port nodes!)
+    fallback_nodes = layer_node_list[m_top] if layer_node_list[m_top] else layer_node_list[m_under]
     label_nodes: Dict[str, int] = {}
     for txt, lname, xy in disc.labels:
         if txt in rf_port_nodes:
             label_nodes[txt] = rf_port_nodes[txt]
         else:
             lx, ly = xy[0] * gs * 1e-6, xy[1] * gs * 1e-6
-            cand = layer_node_list.get(lname, layer_node_list["metal9"])
+            cand = layer_node_list.get(lname) or fallback_nodes
             label_nodes[txt] = min(cand, key=lambda t: (t[0] - lx) ** 2 + (t[1] - ly) ** 2)[2]
 
     return {
@@ -7120,6 +7659,9 @@ def build_global_background_mesh(
         "rf_fil_mask": np.array(rf_fil_mask, dtype=bool),
         "rf_pan_mask": np.array(rf_pan_mask, dtype=bool),
         "geom_scale": gs,
+        "top_metal": m_top,
+        "under_metal": m_under,
+        "top_via": via_top,
         "n_via8_clusters": len(via_clusters),
         "n_via8_raw": len(via_rects),
     }

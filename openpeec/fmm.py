@@ -23,6 +23,7 @@ from __future__ import annotations
 import ctypes
 import math
 import os
+import warnings
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -40,6 +41,23 @@ def _load_fmm_p2p_lib():
     _i64p = ctypes.POINTER(ctypes.c_int64)
     _u8p = ctypes.POINTER(ctypes.c_uint8)
     _dp = ctypes.POINTER(ctypes.c_double)
+
+    lib.fmm_precompute_z_p2p_static_proj.argtypes = [
+        ctypes.c_int,
+        ctypes.c_int, _ip, _ip, _ip, _ip, _i64p, _ip,
+        _dp, _dp, _dp, _dp, _dp, _dp, _dp,
+        _dp, _dp, _dp, _dp, ctypes.c_int,
+    ]
+    lib.fmm_precompute_z_p2p_static_proj.restype = None
+
+    lib.fmm_assemble_z_p2p_freq_proj.argtypes = [
+        ctypes.c_int,
+        ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_int,
+        _dp, _dp, _dp, _dp, _ip, ctypes.c_int, ctypes.c_int, _dp, _dp, _dp,
+        ctypes.c_int, _ip, _ip, _ip, _ip, _i64p,
+        _dp, _dp, _dp, _dp, _dp, ctypes.c_int,
+    ]
+    lib.fmm_assemble_z_p2p_freq_proj.restype = None
 
     lib.fmm_precompute_z_p2p_static.argtypes = [
         ctypes.c_int, _ip, _ip, _ip, _ip, _i64p, _ip,
@@ -65,7 +83,7 @@ def _load_fmm_p2p_lib():
     lib.fmm_assemble_p_p2p_freq.argtypes = [
         _u8p, _dp, _dp, _dp, _dp, _dp, _dp, _dp, _dp,
         _ip, _ip, ctypes.c_int, ctypes.c_int, _dp,
-        _dp, _dp, _dp, _dp, _dp, ctypes.c_int,
+        _dp, _dp, _dp, _dp, _dp, _dp, ctypes.c_int,
         ctypes.c_int, _ip, _ip, _ip, _ip, _i64p,
         _dp, _dp, ctypes.c_int,
     ]
@@ -823,6 +841,8 @@ extern "C" __global__ void fmm_assemble_m2l_p_gpu(
     const double* __restrict__ gp_re_cs,
     const double* __restrict__ gp_im_cs,
     const double* __restrict__ c_inf_mat,
+    const double* __restrict__ c_inf_im_mat,
+    int has_c_inf_im,
     double* __restrict__ out_M2L_c128
 ) {
     int k = blockIdx.x;
@@ -838,6 +858,7 @@ extern "C" __global__ void fmm_assemble_m2l_p_gpu(
     int z_hi = (zt < zs) ? zs : zt;
     int zpair = z_lo * n_pz + z_hi;
     double c_inf = c_inf_mat[zpair];
+    double c_inf_im = has_c_inf_im ? c_inf_im_mat[zpair] : 0.0;
     const double* tab_re = gp_re + (long long)zpair * n_grid;
     const double* tab_im = gp_im + (long long)zpair * n_grid;
     const double* cs_re = (use_cubic_re && gp_re_cs) ? (gp_re_cs + (long long)zpair * (n_grid - 1) * 4) : nullptr;
@@ -853,8 +874,9 @@ extern "C" __global__ void fmm_assemble_m2l_p_gpu(
         double ry = h_level * (dy_b + 0.5 * (t_nodes[bt] - t_nodes[bs]));
         double rho = hypot(rx, ry);
         double R = sqrt(rho * rho + dz2);
-        double re = c_inf * (K_COUL_DEV / R) + (cs_re ? eval_cs_dev(rho, n_grid, rho_grid, cs_re) : interp_lin_dev(rho, n_grid, rho_grid, tab_re));
-        double im = cs_im ? eval_cs_dev(rho, n_grid, rho_grid, cs_im) : interp_lin_dev(rho, n_grid, rho_grid, tab_im);
+        double p0_coul = K_COUL_DEV / R;
+        double re = c_inf * p0_coul + (cs_re ? eval_cs_dev(rho, n_grid, rho_grid, cs_re) : interp_lin_dev(rho, n_grid, rho_grid, tab_re));
+        double im = c_inf_im * p0_coul + (cs_im ? eval_cs_dev(rho, n_grid, rho_grid, cs_im) : interp_lin_dev(rho, n_grid, rho_grid, tab_im));
         long long oidx = 2LL * ((long long)k * r * r + (long long)n_col * r + m_row);
         out_M2L_c128[oidx]     = re;
         out_M2L_c128[oidx + 1] = im;
@@ -938,6 +960,8 @@ extern "C" __global__ void fmm_assemble_m2l_p_canon_gpu(
     const double* __restrict__ gp_re_cs,
     const double* __restrict__ gp_im_cs,
     const double* __restrict__ c_inf_mat,
+    const double* __restrict__ c_inf_im_mat,
+    int has_c_inf_im,
     double* __restrict__ out_K_c128
 ) {
     int c = blockIdx.x;
@@ -967,12 +991,14 @@ extern "C" __global__ void fmm_assemble_m2l_p_canon_gpu(
         int z_hi = (zt < zs) ? zs : zt;
         int zpair = z_lo * n_pz + z_hi;
         double c_inf = c_inf_mat[zpair];
+        double c_inf_im = has_c_inf_im ? c_inf_im_mat[zpair] : 0.0;
         const double* tab_re = gp_re + (long long)zpair * n_grid;
         const double* tab_im = gp_im + (long long)zpair * n_grid;
         const double* cs_re = (use_cubic_re && gp_re_cs) ? (gp_re_cs + (long long)zpair * (n_grid - 1) * 4) : nullptr;
         const double* cs_im = (use_cubic_im && gp_im_cs) ? (gp_im_cs + (long long)zpair * (n_grid - 1) * 4) : nullptr;
-        double re = c_inf * (K_COUL_DEV / R) + (cs_re ? eval_cs_dev(rho, n_grid, rho_grid, cs_re) : interp_lin_dev(rho, n_grid, rho_grid, tab_re));
-        double im = cs_im ? eval_cs_dev(rho, n_grid, rho_grid, cs_im) : interp_lin_dev(rho, n_grid, rho_grid, tab_im);
+        double p0_coul = K_COUL_DEV / R;
+        double re = c_inf * p0_coul + (cs_re ? eval_cs_dev(rho, n_grid, rho_grid, cs_re) : interp_lin_dev(rho, n_grid, rho_grid, tab_re));
+        double im = c_inf_im * p0_coul + (cs_im ? eval_cs_dev(rho, n_grid, rho_grid, cs_im) : interp_lin_dev(rho, n_grid, rho_grid, tab_im));
         long long oidx = 2LL * ((long long)c * tot + tid);
         out_K_c128[oidx]     = re;
         out_K_c128[oidx + 1] = im;
@@ -1128,7 +1154,7 @@ class FMMQuadtree2D:
         atomic_id: Optional[np.ndarray] = None,
         leaf_size: int = 64,
         max_level: int = 10,
-        diam_ratio: float = 0.85,
+        diam_ratio: float = 0.75,
         build_slot_m2l: bool = True,
     ):
         xy = np.asarray(xy, dtype=np.float64)
@@ -1180,7 +1206,8 @@ class FMMQuadtree2D:
             if np.any(b_counts > 1):
                 dx_span = np.maximum.reduceat(xy_s[:, 0], b_starts) - np.minimum.reduceat(xy_s[:, 0], b_starts)
                 dy_span = np.maximum.reduceat(xy_s[:, 1], b_starts) - np.minimum.reduceat(xy_s[:, 1], b_starts)
-                b_diam = np.maximum(b_diam, np.hypot(dx_span, dy_span))
+                # P1-18: Bundle bounding diameter covers full element extent + centroid span (keeps loose-tree |u| bounded)
+                b_diam = b_diam + np.hypot(dx_span, dy_span)
             bundle_order = order.astype(np.int32)
         else:
             n_b = N
@@ -1525,6 +1552,222 @@ class FMMQuadtree2D:
         self.n_uniq_m2l = sum(len(lv.uniq_zt) for lv in self.levels)
         self.n_bm2l_pairs = sum(len(lv.bm2l_src_box) for lv in self.levels)
 
+        # Compact topology-only tree snapshot for exact sibling/parent P2P preconditioner coalescing
+        def _pack_tree_node(box: _QBox):
+            return (box.dir_lo, box.dir_hi, box.sub_lo, box.sub_hi, tuple(_pack_tree_node(ch) for ch in box.children))
+
+        self._precond_root = _pack_tree_node(root)
+        self._precond_plan_cache: Dict[int, Dict] = {}
+
+    def get_coalesced_precond_plan(self, target_size: int = 80) -> Dict:
+        """
+        Build (and cache) an exact P2P block-coalescing partition of [0..N) up to `target_size`.
+        Theorem: Every parent box's `direct_elems` has exact P2P blocks to all its descendants,
+        and all 4 sibling children of a parent satisfy |dx|<=1, |dy|<=1 (mutually 1-ring P2P).
+        Coalescing tiny quadtree leaves + parent non-leaf direct elements into ~64-96 DOF spatial
+        blocks guarantees 100% exact matrix entries already present in `p2p_c128` (zero missing
+        entries, zero extra FMM eval, zero extra VRAM) while matching H-ACA KD-tree preconditioner strength!
+        """
+        ts = max(16, int(target_size))
+        cached = self._precond_plan_cache.get(ts)
+        if cached is not None:
+            return cached
+
+        if self.n == 0:
+            plan = {"n_groups": 0, "group_perm_idx": [], "group_sizes": [], "copy_ops": []}
+            self._precond_plan_cache[ts] = plan
+            return plan
+
+        raw_groups: List[List[Tuple[int, int]]] = []
+
+        def _flush_chunks(chunks: List[Tuple[int, int]]):
+            cur: List[Tuple[int, int]] = []
+            cur_sz = 0
+            for lo, hi in chunks:
+                pos = lo
+                while pos < hi:
+                    rem = hi - pos
+                    if rem >= ts:
+                        if cur:
+                            raw_groups.append(cur)
+                            cur, cur_sz = [], 0
+                        raw_groups.append([(pos, pos + ts)])
+                        pos += ts
+                    else:
+                        if cur_sz + rem > ts and cur:
+                            raw_groups.append(cur)
+                            cur, cur_sz = [], 0
+                        cur.append((pos, hi))
+                        cur_sz += rem
+                        pos = hi
+            if cur:
+                raw_groups.append(cur)
+
+        def _walk(nd):
+            d_lo, d_hi, s_lo, s_hi, chs = nd
+            if not chs:
+                if d_hi > d_lo:
+                    _flush_chunks([(d_lo, d_hi)])
+                return
+            all_leaf_ch = all(len(c[4]) == 0 for c in chs)
+            if all_leaf_ch and (s_hi - s_lo) <= ts:
+                if s_hi > s_lo:
+                    raw_groups.append([(s_lo, s_hi)])
+                return
+            local_chunks: List[Tuple[int, int]] = []
+            if d_hi > d_lo:
+                local_chunks.append((d_lo, d_hi))
+            for ch in chs:
+                if len(ch[4]) == 0:
+                    if ch[1] > ch[0]:
+                        local_chunks.append((ch[0], ch[1]))
+                else:
+                    _walk(ch)
+            if local_chunks:
+                _flush_chunks(local_chunks)
+
+        _walk(self._precond_root)
+
+        def _build_copy_plan(groups_spec: List[List[Tuple[int, int]]]):
+            grp_id = np.full(self.n, -1, dtype=np.int32)
+            loc_pos = np.empty(self.n, dtype=np.int32)
+            perm_idx_list: List[np.ndarray] = []
+            sizes: List[int] = []
+            for gi, ivs in enumerate(groups_spec):
+                parts = []
+                cur = 0
+                for lo, hi in ivs:
+                    ln = hi - lo
+                    grp_id[lo:hi] = gi
+                    loc_pos[lo:hi] = np.arange(cur, cur + ln, dtype=np.int32)
+                    parts.append(np.arange(lo, hi, dtype=np.int32))
+                    cur += ln
+                perm_idx_list.append(np.concatenate(parts) if len(parts) > 1 else parts[0])
+                sizes.append(cur)
+
+            # Map each P2P block b into contiguous (row_run, col_run) scatter ops for its matching group(s)
+            copy_ops: List[List[Tuple[int, int, int, int, int, int, int, bool]]] = [[] for _ in range(len(groups_spec))]
+            filled = np.zeros(len(groups_spec), dtype=np.int64)
+            n_p2p = len(self.p2p_row_off)
+            for b in range(n_p2p):
+                r0 = int(self.p2p_row_off[b]); c0 = int(self.p2p_col_off[b])
+                m = int(self.p2p_m[b]); n = int(self.p2p_n[b])
+                rg = grp_id[r0:r0 + m]
+                cg = grp_id[c0:c0 + n]
+                u_rg = np.unique(rg)
+                if len(u_rg) == 1:
+                    g = int(u_rg[0])
+                    if g < 0:
+                        continue
+                    c_hits = np.flatnonzero(cg == g)
+                    if len(c_hits) == 0:
+                        continue
+                    common_gs = [g]
+                else:
+                    u_cg = np.unique(cg)
+                    common_gs = [int(g) for g in np.intersect1d(u_rg, u_cg) if g >= 0]
+                if not common_gs:
+                    continue
+                diag_blk = (r0 == c0)
+                for g in common_gs:
+                    rs = np.flatnonzero(rg == g)
+                    cs = np.flatnonzero(cg == g)
+                    # Split rs / cs into contiguous runs (almost always 1 run each!)
+                    r_splits = np.flatnonzero(np.diff(rs) != 1) + 1
+                    r_runs = np.split(rs, r_splits) if len(r_splits) else [rs]
+                    c_splits = np.flatnonzero(np.diff(cs) != 1) + 1
+                    c_runs = np.split(cs, c_splits) if len(c_splits) else [cs]
+                    for rr in r_runs:
+                        rs0, rs1 = int(rr[0]), int(rr[-1]) + 1
+                        lr0 = int(loc_pos[r0 + rs0])
+                        rlen = rs1 - rs0
+                        for cc in c_runs:
+                            cs0, cs1 = int(cc[0]), int(cc[-1]) + 1
+                            lc0 = int(loc_pos[c0 + cs0])
+                            clen = cs1 - cs0
+                            copy_ops[g].append((b, rs0, rs1, cs0, cs1, lr0, lc0, not diag_blk))
+                            filled[g] += (rlen * clen) if diag_blk else (2 * rlen * clen)
+            return perm_idx_list, sizes, copy_ops, filled
+
+        perm_idx_list, sizes, copy_ops, filled = _build_copy_plan(raw_groups)
+        # Defensive exactness check: verify 100% of every coalesced block is backed by exact P2P entries!
+        need_fix = any(int(filled[g]) < sizes[g] * sizes[g] for g in range(len(raw_groups)))
+        if need_fix:
+            fixed_groups: List[List[Tuple[int, int]]] = []
+            for g, ivs in enumerate(raw_groups):
+                if int(filled[g]) >= sizes[g] * sizes[g]:
+                    fixed_groups.append(ivs)
+                else:
+                    for iv in ivs:
+                        fixed_groups.append([iv])
+            perm_idx_list, sizes, copy_ops, filled = _build_copy_plan(fixed_groups)
+
+        plan = {
+            "n_groups": len(perm_idx_list),
+            "group_perm_idx": perm_idx_list,
+            "group_sizes": sizes,
+            "copy_ops": copy_ops,
+        }
+        self._precond_plan_cache[ts] = plan
+        return plan
+
+    def assemble_coalesced_diag_blocks(self, p2p_c128_cpu: np.ndarray, target_size: int = 80) -> Tuple[List[np.ndarray], List[np.ndarray]]:
+        """Assemble exact dense coalesced diagonal blocks (in permuted space) from `p2p_c128_cpu`."""
+        plan = self.get_coalesced_precond_plan(target_size=target_size)
+        n_grp = plan["n_groups"]
+        blocks: List[np.ndarray] = []
+        p_m = self.p2p_m
+        p_n = self.p2p_n
+        p_doff = self.p2p_data_off
+        for g in range(n_grp):
+            sz = plan["group_sizes"][g]
+            B = np.zeros((sz, sz), dtype=np.complex128)
+            for b, rs0, rs1, cs0, cs1, lr0, lc0, mirror in plan["copy_ops"][g]:
+                m = int(p_m[b]); n = int(p_n[b]); off = int(p_doff[b])
+                sub = p2p_c128_cpu[off:off + m * n].reshape(m, n)[rs0:rs1, cs0:cs1]
+                rlen = rs1 - rs0; clen = cs1 - cs0
+                B[lr0:lr0 + rlen, lc0:lc0 + clen] = sub
+                if mirror:
+                    B[lc0:lc0 + clen, lr0:lr0 + rlen] = sub.T
+            blocks.append(B)
+        return blocks, plan["group_perm_idx"]
+
+
+def compute_fmm_kh_max(tree: FMMQuadtree2D, f_max_hz: float, eps_max: float = 11.7) -> float:
+    """P1-17: Maximum electrical box size k*h across active M2L levels (level >= 2)."""
+    if f_max_hz <= 0.0 or tree.n_levels <= 2:
+        return 0.0
+    k_eff = (2.0 * math.pi * float(f_max_hz) / 299792458.0) * math.sqrt(max(float(eps_max), 1.0))
+    kh_max = 0.0
+    for lv in tree.levels:
+        if lv.level >= 2 and (len(lv.canon_dx) > 0 or len(lv.uniq_zt) > 0):
+            kh_max = max(kh_max, k_eff * float(lv.h))
+    return float(kh_max)
+
+
+def select_fmm_p_ord_for_kh(
+    base_p_ord: int,
+    L0_est: float,
+    f_max_hz: float,
+    eps_max: float = 11.7,
+    auto_p_ord: bool = True,
+) -> Tuple[int, float]:
+    """
+    P1-17: Estimate level-2 electrical box size k*h_lv2 = k * (L0 / 4) and auto-upgrade
+    Chebyshev order p_ord when k*h enters the oscillatory regime (> 1.5 -> p=5, > 3.0 -> p=6).
+    """
+    if f_max_hz <= 0.0 or L0_est <= 0.0:
+        return int(base_p_ord), 0.0
+    k_eff = (2.0 * math.pi * float(f_max_hz) / 299792458.0) * math.sqrt(max(float(eps_max), 1.0))
+    kh_est = k_eff * (0.25 * float(L0_est))
+    eff_p = int(base_p_ord)
+    if auto_p_ord:
+        if kh_est > 3.0:
+            eff_p = max(eff_p, 6)
+        elif kh_est > 1.5:
+            eff_p = max(eff_p, 5)
+    return eff_p, float(kh_est)
+
 
 # ============================================================================
 # GPU 2-Stage Cross-Layer Tucker + Per-Shift Canonical Half-Plane M2L SVD
@@ -1763,46 +2006,74 @@ class FMMOperatorGPU:
         self.n_uniq_m2l = tree.n_uniq_m2l
         dense_bytes = self.n * self.n * 16
         self.compression_ratio = dense_bytes / max(self.vram_bytes, 1)
-        self._buf_cache: Dict[int, Tuple[List[Optional[cp.ndarray]], List[Optional[cp.ndarray]]]] = {}
-        self._svd_buf_cache: Dict[int, Tuple[List[Optional[cp.ndarray]], List[Optional[cp.ndarray]]]] = {}
+        # Single-slot flat reusable work buffers (eliminates multi-n_ch VRAM leak!)
+        self._work_cap_ch: int = 0
+        self._work_flat_M: List[Optional[cp.ndarray]] = [None] * tree.n_levels
+        self._work_flat_L: List[Optional[cp.ndarray]] = [None] * tree.n_levels
+        self._svd_cap_ch: int = 0
+        self._svd_flat_Mt: List[Optional[cp.ndarray]] = [None] * tree.n_levels
+        self._svd_flat_Lt: List[Optional[cp.ndarray]] = [None] * tree.n_levels
 
     def _get_work_bufs(self, n_ch: int):
-        cached = self._buf_cache.get(n_ch)
         n_lv = self.tree.n_levels
         r = self.r_node
-        if cached is None:
-            M_bufs: List[Optional[cp.ndarray]] = [None] * n_lv
-            L_bufs: List[Optional[cp.ndarray]] = [None] * n_lv
+        if n_ch > self._work_cap_ch:
+            self._work_flat_M = [None] * n_lv
+            self._work_flat_L = [None] * n_lv
             for lv in range(2, n_lv):
                 ns = self.tree.levels[lv].n_slots
                 if ns > 0:
-                    M_bufs[lv] = cp.zeros((ns, r, n_ch), dtype=cp.complex128)
-                    L_bufs[lv] = cp.zeros((ns, r, n_ch), dtype=cp.complex128)
-            self._buf_cache[n_ch] = (M_bufs, L_bufs)
-            return M_bufs, L_bufs
-        M_bufs, L_bufs = cached
+                    self._work_flat_M[lv] = cp.empty(ns * r * n_ch, dtype=cp.complex128)
+                    self._work_flat_L[lv] = cp.empty(ns * r * n_ch, dtype=cp.complex128)
+            self._work_cap_ch = int(n_ch)
+        M_bufs: List[Optional[cp.ndarray]] = [None] * n_lv
+        L_bufs: List[Optional[cp.ndarray]] = [None] * n_lv
         for lv in range(2, n_lv):
-            if M_bufs[lv] is not None:
-                M_bufs[lv].fill(0)
-                L_bufs[lv].fill(0)
+            ns = self.tree.levels[lv].n_slots
+            if ns > 0 and self._work_flat_M[lv] is not None:
+                sz = ns * r * n_ch
+                vM = self._work_flat_M[lv][:sz].reshape(ns, r, n_ch)
+                vL = self._work_flat_L[lv][:sz].reshape(ns, r, n_ch)
+                vM.fill(0)
+                vL.fill(0)
+                M_bufs[lv] = vM
+                L_bufs[lv] = vL
         return M_bufs, L_bufs
 
     def _get_svd_work_bufs(self, n_ch: int):
-        cached = self._svd_buf_cache.get(n_ch)
         n_lv = self.tree.n_levels
-        if cached is None:
-            Mt_bufs: List[Optional[cp.ndarray]] = [None] * n_lv
-            Lt_bufs: List[Optional[cp.ndarray]] = [None] * n_lv
+        if n_ch > self._svd_cap_ch:
+            self._svd_flat_Mt = [None] * n_lv
+            self._svd_flat_Lt = [None] * n_lv
             for lv in range(2, n_lv):
                 sp = self.m2l_svd_gpu[lv] if self.m2l_svd_gpu is not None else None
                 nb = self.tree.levels[lv].n_boxes
                 if sp is not None and nb > 0:
                     R_l = sp["R_l"]
-                    Mt_bufs[lv] = cp.empty((nb, R_l, n_ch), dtype=cp.complex128)
-                    Lt_bufs[lv] = cp.empty((nb, R_l, n_ch), dtype=cp.complex128)
-            self._svd_buf_cache[n_ch] = (Mt_bufs, Lt_bufs)
-            return Mt_bufs, Lt_bufs
-        return cached
+                    self._svd_flat_Mt[lv] = cp.empty(nb * R_l * n_ch, dtype=cp.complex128)
+                    self._svd_flat_Lt[lv] = cp.empty(nb * R_l * n_ch, dtype=cp.complex128)
+            self._svd_cap_ch = int(n_ch)
+        Mt_bufs: List[Optional[cp.ndarray]] = [None] * n_lv
+        Lt_bufs: List[Optional[cp.ndarray]] = [None] * n_lv
+        for lv in range(2, n_lv):
+            sp = self.m2l_svd_gpu[lv] if self.m2l_svd_gpu is not None else None
+            nb = self.tree.levels[lv].n_boxes
+            if sp is not None and nb > 0 and self._svd_flat_Mt[lv] is not None:
+                R_l = sp["R_l"]
+                sz = nb * R_l * n_ch
+                Mt_bufs[lv] = self._svd_flat_Mt[lv][:sz].reshape(nb, R_l, n_ch)
+                Lt_bufs[lv] = self._svd_flat_Lt[lv][:sz].reshape(nb, R_l, n_ch)
+        return Mt_bufs, Lt_bufs
+
+    def release_work_buffers(self) -> None:
+        """Release transient GPU multipole/local scratch buffers (e.g. before GMRES fallback)."""
+        n_lv = self.tree.n_levels
+        self._work_flat_M = [None] * n_lv
+        self._work_flat_L = [None] * n_lv
+        self._svd_flat_Mt = [None] * n_lv
+        self._svd_flat_Lt = [None] * n_lv
+        self._work_cap_ch = 0
+        self._svd_cap_ch = 0
 
     def matvec_perm(self, X_perm: cp.ndarray, out_perm: Optional[cp.ndarray] = None) -> cp.ndarray:
         """Compute Y = A_fmm @ X in quadtree-permuted ordering. X_perm shape (N, nrhs) complex128."""
@@ -1962,12 +2233,10 @@ class FMMOperatorGPU:
     def rmatvec(self, X_orig: cp.ndarray) -> cp.ndarray:
         return cp.conj(self.matvec_orig(cp.conj(X_orig)))
 
-    def near_matvec_orig(self, X_orig: cp.ndarray) -> cp.ndarray:
-        """Compute Y = A_p2p @ X in original ordering (near-field P2P only, for Cell-Schur smoothing)."""
-        squeeze = (X_orig.ndim == 1)
-        X2 = X_orig[:, None] if squeeze else X_orig
-        nrhs = X2.shape[1]
-        X_perm = cp.ascontiguousarray(X2[self.perm_g])
+    def near_matvec_perm(self, X_perm: cp.ndarray) -> cp.ndarray:
+        """Compute Y = A_p2p @ X in quadtree-permuted ordering."""
+        assert X_perm.dtype == cp.complex128 and X_perm.ndim == 2
+        nrhs = X_perm.shape[1]
         Y_perm = cp.zeros((self.n, nrhs), dtype=cp.complex128)
         if self.n_p2p_blocks > 0:
             mod = _get_fmm_cuda_mod()
@@ -1979,6 +2248,14 @@ class FMMOperatorGPU:
                 self.near_g.view(cp.float64),
                 X_perm.view(cp.float64), Y_perm.view(cp.float64),
             ))
+        return Y_perm
+
+    def near_matvec_orig(self, X_orig: cp.ndarray) -> cp.ndarray:
+        """Compute Y = A_p2p @ X in original ordering (near-field P2P only, for Cell-Schur smoothing)."""
+        squeeze = (X_orig.ndim == 1)
+        X2 = X_orig[:, None] if squeeze else X_orig
+        X_perm = cp.ascontiguousarray(X2[self.perm_g])
+        Y_perm = self.near_matvec_perm(X_perm)
         Y_orig = cp.ascontiguousarray(Y_perm[self.inv_perm_g])
         return Y_orig[:, 0] if squeeze else Y_orig
 
@@ -2091,10 +2368,18 @@ class StaticZGroupFMM:
         galerkin_quad: bool = True,
         n_threads: int = 4,
         build_slot_m2l: bool = True,
+        proj_axis: int = -1,
     ):
         if not HAS_CUPY:
             raise RuntimeError(FMM_GPU_REQUIRED_MSG)
         self.name = name
+        if proj_axis < 0:
+            if name == "HX":
+                proj_axis = 0
+            elif name == "HY":
+                proj_axis = 1
+        self.proj_axis = int(proj_axis)
+        self._galerkin_quad = bool(galerkin_quad)
         self.orig_indices = np.ascontiguousarray(orig_indices, dtype=np.int32)
         self.n = len(self.orig_indices)
         self.p_ord = int(p_ord)
@@ -2121,10 +2406,12 @@ class StaticZGroupFMM:
             self.z_vals = np.ascontiguousarray(z_u, dtype=np.float64)
             zids_tree = np.array([z_map[zv] for zv in z_rnd], dtype=np.int32)
 
-        self.n_vec = 2 if name == "H" else 1
+        self.n_vec = 2 if name == "H" else (3 if name == "O3D" else 1)
 
+        # P1-18: Pass true planar element extent max(length, width) into quadtree loose-tree check
+        elem_diam = np.maximum(ll, ww)
         self.tree = FMMQuadtree2D(
-            mid[:, :2], ll, zids_tree,
+            mid[:, :2], elem_diam, zids_tree,
             atomic_id=atomic_id, leaf_size=leaf_size, max_level=max_level,
             build_slot_m2l=build_slot_m2l,
         )
@@ -2138,6 +2425,7 @@ class StaticZGroupFMM:
         self.w_p = np.ascontiguousarray(ww[perm], dtype=np.float64)
         self.t_p = np.ascontiguousarray(tt[perm], dtype=np.float64)
         self.zid_p = np.ascontiguousarray(zid_raw[perm], dtype=np.int32)
+        self.zids_tree_p = np.ascontiguousarray(zids_tree[perm], dtype=np.int32)
         self.orig_p = np.ascontiguousarray(self.orig_indices[perm], dtype=np.int32)
 
         self.t_nodes, T_child = cheb_m2m_matrices(self.p_ord)
@@ -2145,13 +2433,21 @@ class StaticZGroupFMM:
         self.T_child_g = cp.asarray(T_child)
         self.z_vals_g = cp.asarray(self.z_vals)
 
+        self.max_cheb_u = 0.0
         W_base = self._build_cheb_weights(galerkin_quad)
+        if self.max_cheb_u > 1.35:
+            warnings.warn(
+                f"StaticZGroupFMM({name}): max normalized Chebyshev coordinate |u|={self.max_cheb_u:.3f} > 1.35; "
+                "loose-tree extrapolation may degrade far-field accuracy.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         # Mask virtual zero-length filaments (z-split L_zz=0 connectors & port ties, l <= 1e-8 m)
         # so far-field P2M/L2P matches exact P2P zero-inductance guard bit-for-bit.
         l_far = np.where(self.l_p > 1e-8, self.l_p, 0.0)
-        if name == "X":
+        if name in ("X", "HX"):
             W_all = ((l_far * self.u_p[:, 0])[:, None] * W_base)[None, :, :]
-        elif name == "Y":
+        elif name in ("Y", "HY"):
             W_all = ((l_far * self.u_p[:, 1])[:, None] * W_base)[None, :, :]
         elif name == "Z":
             W_all = ((l_far * self.u_p[:, 2])[:, None] * W_base)[None, :, :]
@@ -2159,6 +2455,11 @@ class StaticZGroupFMM:
             Wx = (l_far * self.u_p[:, 0])[:, None] * W_base
             Wy = (l_far * self.u_p[:, 1])[:, None] * W_base
             W_all = np.stack([Wx, Wy], axis=0)
+        elif name == "O3D":
+            Wx = (l_far * self.u_p[:, 0])[:, None] * W_base
+            Wy = (l_far * self.u_p[:, 1])[:, None] * W_base
+            Wz = (l_far * self.u_p[:, 2])[:, None] * W_base
+            W_all = np.stack([Wx, Wy, Wz], axis=0)
         else:
             raise ValueError(f"Unknown Z FMM group name: {name}")
         self.W_g = cp.asarray(np.ascontiguousarray(W_all, dtype=np.float64))
@@ -2173,26 +2474,53 @@ class StaticZGroupFMM:
         self.near_rho = np.empty(tot, dtype=np.float64)
         self.near_dot = np.empty(tot, dtype=np.float64)
         if len(self.tree.p2p_row_off) > 0:
-            _FLIB.fmm_precompute_z_p2p_static(
-                len(self.tree.p2p_row_off),
-                self.tree.p2p_row_off.ctypes.data_as(_ip),
-                self.tree.p2p_col_off.ctypes.data_as(_ip),
-                self.tree.p2p_m.ctypes.data_as(_ip),
-                self.tree.p2p_n.ctypes.data_as(_ip),
-                self.tree.p2p_data_off.ctypes.data_as(_i64p),
-                self.orig_p.ctypes.data_as(_ip),
-                self.p0_p.ctypes.data_as(_dp), self.p1_p.ctypes.data_as(_dp),
-                self.u_p.ctypes.data_as(_dp), self.v_p.ctypes.data_as(_dp),
-                self.l_p.ctypes.data_as(_dp), self.w_p.ctypes.data_as(_dp), self.t_p.ctypes.data_as(_dp),
-                self.near_L.ctypes.data_as(_dp), self.near_R.ctypes.data_as(_dp),
-                self.near_rho.ctypes.data_as(_dp), self.near_dot.ctypes.data_as(_dp),
-                n_threads,
-            )
+            if self.proj_axis >= 0:
+                _FLIB.fmm_precompute_z_p2p_static_proj(
+                    int(self.proj_axis),
+                    len(self.tree.p2p_row_off),
+                    self.tree.p2p_row_off.ctypes.data_as(_ip),
+                    self.tree.p2p_col_off.ctypes.data_as(_ip),
+                    self.tree.p2p_m.ctypes.data_as(_ip),
+                    self.tree.p2p_n.ctypes.data_as(_ip),
+                    self.tree.p2p_data_off.ctypes.data_as(_i64p),
+                    self.orig_p.ctypes.data_as(_ip),
+                    self.p0_p.ctypes.data_as(_dp), self.p1_p.ctypes.data_as(_dp),
+                    self.u_p.ctypes.data_as(_dp), self.v_p.ctypes.data_as(_dp),
+                    self.l_p.ctypes.data_as(_dp), self.w_p.ctypes.data_as(_dp), self.t_p.ctypes.data_as(_dp),
+                    self.near_L.ctypes.data_as(_dp), self.near_R.ctypes.data_as(_dp),
+                    self.near_rho.ctypes.data_as(_dp), self.near_dot.ctypes.data_as(_dp),
+                    n_threads,
+                )
+            else:
+                _FLIB.fmm_precompute_z_p2p_static(
+                    len(self.tree.p2p_row_off),
+                    self.tree.p2p_row_off.ctypes.data_as(_ip),
+                    self.tree.p2p_col_off.ctypes.data_as(_ip),
+                    self.tree.p2p_m.ctypes.data_as(_ip),
+                    self.tree.p2p_n.ctypes.data_as(_ip),
+                    self.tree.p2p_data_off.ctypes.data_as(_i64p),
+                    self.orig_p.ctypes.data_as(_ip),
+                    self.p0_p.ctypes.data_as(_dp), self.p1_p.ctypes.data_as(_dp),
+                    self.u_p.ctypes.data_as(_dp), self.v_p.ctypes.data_as(_dp),
+                    self.l_p.ctypes.data_as(_dp), self.w_p.ctypes.data_as(_dp), self.t_p.ctypes.data_as(_dp),
+                    self.near_L.ctypes.data_as(_dp), self.near_R.ctypes.data_as(_dp),
+                    self.near_rho.ctypes.data_as(_dp), self.near_dot.ctypes.data_as(_dp),
+                    n_threads,
+                )
+
+        # Cache permuted diagonal L_ii for exact P1-7 n_x_clamped accounting
+        self.diag_L_p = np.zeros(self.n, dtype=np.float64)
+        for bi in self.tree.diag_p2p_indices:
+            r0 = int(self.tree.p2p_row_off[bi])
+            m = int(self.tree.p2p_m[bi])
+            off = int(self.tree.p2p_data_off[bi])
+            self.diag_L_p[r0:r0 + m] = np.diag(self.near_L[off:off + m * m].reshape(m, m))
 
     def _build_cheb_weights(self, galerkin_quad: bool) -> np.ndarray:
         N = self.n
         r = self.r_node
         if N == 0:
+            self.max_cheb_u = 0.0
             return np.zeros((0, r), dtype=np.float64)
         cx = self.tree.elem_box_cx
         cy = self.tree.elem_box_cy
@@ -2202,6 +2530,7 @@ class StaticZGroupFMM:
             mid = 0.5 * (self.p0_p + self.p1_p)
             ux = (mid[:, 0] - cx) * inv_half_h
             uy = (mid[:, 1] - cy) * inv_half_h
+            self.max_cheb_u = float(max(np.max(np.abs(ux)), np.max(np.abs(uy))))
             Sx = cheb_interp_1d(ux, self.t_nodes)
             Sy = cheb_interp_1d(uy, self.t_nodes)
             return (Sx[:, :, None] * Sy[:, None, :]).reshape(N, r)
@@ -2210,13 +2539,16 @@ class StaticZGroupFMM:
         mid = 0.5 * (self.p0_p + self.p1_p)
         half_d = 0.5 * (self.p1_p - self.p0_p)
         W = np.zeros((N, r), dtype=np.float64)
+        max_u = 0.0
         for xi in xi_gl:
             pts = mid + xi * half_d
             ux = (pts[:, 0] - cx) * inv_half_h
             uy = (pts[:, 1] - cy) * inv_half_h
+            max_u = max(max_u, float(np.max(np.abs(ux))), float(np.max(np.abs(uy))))
             Sx = cheb_interp_1d(ux, self.t_nodes)
             Sy = cheb_interp_1d(uy, self.t_nodes)
             W += 0.5 * (Sx[:, :, None] * Sy[:, None, :]).reshape(N, r)
+        self.max_cheb_u = max_u
         return W
 
     def build_freq_gpu(
@@ -2242,23 +2574,44 @@ class StaticZGroupFMM:
 
         near_c128 = np.empty(self.tree.tot_p2p_elems, dtype=np.complex128)
         if len(self.tree.p2p_row_off) > 0:
-            _FLIB.fmm_assemble_z_p2p_freq(
-                float(w), float(k0), float(rad_coeff), int(1 if bochner_rad else 0),
-                r_eff_p.ctypes.data_as(_dp), x_eff_p.ctypes.data_as(_dp), self.l_p.ctypes.data_as(_dp),
-                self.zid_p.ctypes.data_as(_ip), int(n_fz), len(rho_grid),
-                rho_grid.ctypes.data_as(_dp),
-                ga_re_c.ctypes.data_as(_dp), ga_im_c.ctypes.data_as(_dp),
-                len(self.tree.p2p_row_off),
-                self.tree.p2p_row_off.ctypes.data_as(_ip),
-                self.tree.p2p_col_off.ctypes.data_as(_ip),
-                self.tree.p2p_m.ctypes.data_as(_ip),
-                self.tree.p2p_n.ctypes.data_as(_ip),
-                self.tree.p2p_data_off.ctypes.data_as(_i64p),
-                self.near_L.ctypes.data_as(_dp), self.near_R.ctypes.data_as(_dp),
-                self.near_rho.ctypes.data_as(_dp), self.near_dot.ctypes.data_as(_dp),
-                near_c128.view(np.float64).ctypes.data_as(_dp),
-                n_threads,
-            )
+            if self.proj_axis >= 0:
+                _FLIB.fmm_assemble_z_p2p_freq_proj(
+                    int(self.proj_axis),
+                    float(w), float(k0), float(rad_coeff), int(1 if bochner_rad else 0),
+                    r_eff_p.ctypes.data_as(_dp), x_eff_p.ctypes.data_as(_dp),
+                    self.l_p.ctypes.data_as(_dp), self.u_p.ctypes.data_as(_dp),
+                    self.zid_p.ctypes.data_as(_ip), int(n_fz), len(rho_grid),
+                    rho_grid.ctypes.data_as(_dp),
+                    ga_re_c.ctypes.data_as(_dp), ga_im_c.ctypes.data_as(_dp),
+                    len(self.tree.p2p_row_off),
+                    self.tree.p2p_row_off.ctypes.data_as(_ip),
+                    self.tree.p2p_col_off.ctypes.data_as(_ip),
+                    self.tree.p2p_m.ctypes.data_as(_ip),
+                    self.tree.p2p_n.ctypes.data_as(_ip),
+                    self.tree.p2p_data_off.ctypes.data_as(_i64p),
+                    self.near_L.ctypes.data_as(_dp), self.near_R.ctypes.data_as(_dp),
+                    self.near_rho.ctypes.data_as(_dp), self.near_dot.ctypes.data_as(_dp),
+                    near_c128.view(np.float64).ctypes.data_as(_dp),
+                    n_threads,
+                )
+            else:
+                _FLIB.fmm_assemble_z_p2p_freq(
+                    float(w), float(k0), float(rad_coeff), int(1 if bochner_rad else 0),
+                    r_eff_p.ctypes.data_as(_dp), x_eff_p.ctypes.data_as(_dp), self.l_p.ctypes.data_as(_dp),
+                    self.zid_p.ctypes.data_as(_ip), int(n_fz), len(rho_grid),
+                    rho_grid.ctypes.data_as(_dp),
+                    ga_re_c.ctypes.data_as(_dp), ga_im_c.ctypes.data_as(_dp),
+                    len(self.tree.p2p_row_off),
+                    self.tree.p2p_row_off.ctypes.data_as(_ip),
+                    self.tree.p2p_col_off.ctypes.data_as(_ip),
+                    self.tree.p2p_m.ctypes.data_as(_ip),
+                    self.tree.p2p_n.ctypes.data_as(_ip),
+                    self.tree.p2p_data_off.ctypes.data_as(_i64p),
+                    self.near_L.ctypes.data_as(_dp), self.near_R.ctypes.data_as(_dp),
+                    self.near_rho.ctypes.data_as(_dp), self.near_dot.ctypes.data_as(_dp),
+                    near_c128.view(np.float64).ctypes.data_as(_dp),
+                    n_threads,
+                )
 
         use_cs = (ga_re_cs is not None and ga_im_cs is not None)
         rho_grid_g = cp.asarray(rho_grid)
@@ -2316,12 +2669,151 @@ class StaticZGroupFMM:
                     ))
                     m2l_mats_gpu[lv] = out_m
 
-        return FMMOperatorGPU(
+        op = FMMOperatorGPU(
             self.tree, self.p_ord, self.n_vec, self.W_g, self.T_child_g,
             self.level_gpu, m2l_mats_gpu, near_c128,
             self.p2p_idx_gpu, self.perm_g, self.inv_perm_g,
             m2l_svd_gpu=m2l_svd_gpu,
         )
+        # P1-7: Exact diagonal reactance clamp accounting
+        if x_eff_all is not None and self.n > 0:
+            if self.proj_axis == 0:
+                wt_ii = self.u_p[:, 0] ** 2
+            elif self.proj_axis == 1:
+                wt_ii = self.u_p[:, 1] ** 2
+            else:
+                wt_ii = np.ones(self.n, dtype=np.float64)
+            im_diag = float(w) * self.diag_L_p
+            x_add = wt_ii * x_eff_p
+            cmask = (im_diag > 0.0) & (im_diag + x_add < 0.25 * im_diag)
+            op.n_x_clamped = int(np.sum(cmask))
+            op.clamped_orig_indices = self.orig_p[cmask].copy()
+        else:
+            op.n_x_clamped = 0
+            op.clamped_orig_indices = np.empty(0, dtype=np.int32)
+        return op
+
+    def probe_far_error(
+        self,
+        op: FMMOperatorGPU,
+        w: float, k0: float,
+        n_fz: int, rho_grid: np.ndarray,
+        ga_re: np.ndarray, ga_im: np.ndarray,
+        n_rows: int = 8,
+        n_probe: int = 4,
+        seed: int = 202604,
+    ) -> float:
+        """
+        Randomized probe self-check estimating ||(Z_fmm - Z_exact) x|| / ||Z_fmm x||
+        over `n_rows` random target rows against exact vectorized far-field summation.
+        """
+        if self.n == 0 or self.tree.n_levels <= 2 or (self.tree.n_bm2l_pairs == 0 and self.tree.n_m2l_pairs == 0):
+            return 0.0
+        rng = np.random.default_rng(seed)
+        X_cpu = rng.choice(np.array([-1.0, 1.0], dtype=np.float64), size=(self.n, n_probe)).astype(np.complex128)
+        X_g = cp.asarray(X_cpu)
+        Y_tot_g = op.matvec_perm(X_g)
+        Y_near_g = op.near_matvec_perm(X_g)
+        Y_far_g = Y_tot_g - Y_near_g
+
+        k_rows = min(int(n_rows), self.n)
+        r_idx = rng.choice(self.n, size=k_rows, replace=False)
+        Y_fmm_sub = cp.asnumpy(Y_far_g[r_idx])
+        Y_tot_sub = cp.asnumpy(Y_tot_g[r_idx])
+        del X_g, Y_tot_g, Y_near_g, Y_far_g
+
+        mid_p = 0.5 * (self.p0_p + self.p1_p)
+        l_far = np.where(self.l_p > 1e-8, self.l_p, 0.0)
+        p2p_r = self.tree.p2p_row_off
+        p2p_c = self.tree.p2p_col_off
+        p2p_m = self.tree.p2p_m
+        p2p_n = self.tree.p2p_n
+        use_gl2 = bool(self._galerkin_quad and self.has_refl)
+        half_d = 0.5 * (self.p1_p - self.p0_p) if use_gl2 else None
+        xi_gl = (-1.0 / math.sqrt(3.0), 1.0 / math.sqrt(3.0))
+        mu_w = float(w) * 1.0e-7
+
+        Y_ex_sub = np.zeros((k_rows, n_probe), dtype=np.complex128)
+        for ri, gi in enumerate(r_idx):
+            gi_i = int(gi)
+            if l_far[gi_i] <= 0.0:
+                continue
+            # Build exact near-field exclusion mask for permuted row gi
+            near_mask = np.zeros(self.n, dtype=bool)
+            hit_r = np.where((p2p_r <= gi_i) & (gi_i < p2p_r + p2p_m))[0]
+            for bi in hit_r:
+                c0 = int(p2p_c[bi])
+                near_mask[c0:c0 + int(p2p_n[bi])] = True
+            hit_c = np.where((p2p_c <= gi_i) & (gi_i < p2p_c + p2p_n))[0]
+            for bi in hit_c:
+                r0 = int(p2p_r[bi])
+                near_mask[r0:r0 + int(p2p_m[bi])] = True
+            far_cols = np.where((~near_mask) & (l_far > 0.0))[0]
+            if len(far_cols) == 0:
+                continue
+
+            if self.name in ("X", "HX"):
+                wt = (l_far[gi_i] * self.u_p[gi_i, 0]) * (l_far[far_cols] * self.u_p[far_cols, 0])
+            elif self.name in ("Y", "HY"):
+                wt = (l_far[gi_i] * self.u_p[gi_i, 1]) * (l_far[far_cols] * self.u_p[far_cols, 1])
+            elif self.name == "Z":
+                wt = (l_far[gi_i] * self.u_p[gi_i, 2]) * (l_far[far_cols] * self.u_p[far_cols, 2])
+            elif self.name == "H":
+                wt = l_far[gi_i] * l_far[far_cols] * (
+                    self.u_p[gi_i, 0] * self.u_p[far_cols, 0] + self.u_p[gi_i, 1] * self.u_p[far_cols, 1]
+                )
+            else:
+                wt = l_far[gi_i] * l_far[far_cols] * (self.u_p[far_cols] @ self.u_p[gi_i])
+
+            # Midpoint exact kernel for all far columns (with 2x2 GL refinement on closer far pairs if galerkin_quad)
+            dr = mid_p[far_cols] - mid_p[gi_i]
+            rho = np.hypot(dr[:, 0], dr[:, 1])
+            R = np.sqrt(rho * rho + dr[:, 2] * dr[:, 2])
+            ang = float(k0) * R
+            ker = (mu_w / R) * (np.sin(ang) + 1j * np.cos(ang))
+            if self.has_refl:
+                zt = int(self.zid_p[gi_i])
+                zs_far = self.zid_p[far_cols]
+                for zs_u in np.unique(zs_far):
+                    m_z = (zs_far == zs_u)
+                    z_lo, z_hi = (zt, int(zs_u)) if zt <= int(zs_u) else (int(zs_u), zt)
+                    ker[m_z] += (
+                        np.interp(rho[m_z], rho_grid, ga_re[z_lo, z_hi])
+                        + 1j * np.interp(rho[m_z], rho_grid, ga_im[z_lo, z_hi])
+                    )
+            if use_gl2:
+                close_m = R < 5.0 * np.maximum(self.tree.elem_box_h[gi_i], self.tree.elem_box_h[far_cols])
+                if np.any(close_m):
+                    c_idx = np.where(close_m)[0]
+                    fc_c = far_cols[c_idx]
+                    k_gl = np.zeros(len(fc_c), dtype=np.complex128)
+                    zt = int(self.zid_p[gi_i])
+                    zs_c = self.zid_p[fc_c]
+                    u_zs_c = np.unique(zs_c)
+                    for xia in xi_gl:
+                        pa = mid_p[gi_i] + xia * half_d[gi_i]
+                        for xib in xi_gl:
+                            pb = mid_p[fc_c] + xib * half_d[fc_c]
+                            d_ab = pb - pa
+                            rh_ab = np.hypot(d_ab[:, 0], d_ab[:, 1])
+                            R_ab = np.sqrt(rh_ab * rh_ab + d_ab[:, 2] * d_ab[:, 2])
+                            ang_ab = float(k0) * R_ab
+                            kv = (mu_w / R_ab) * (np.sin(ang_ab) + 1j * np.cos(ang_ab))
+                            for zs_u in u_zs_c:
+                                m_z = (zs_c == zs_u)
+                                z_lo, z_hi = (zt, int(zs_u)) if zt <= int(zs_u) else (int(zs_u), zt)
+                                kv[m_z] += (
+                                    np.interp(rh_ab[m_z], rho_grid, ga_re[z_lo, z_hi])
+                                    + 1j * np.interp(rh_ab[m_z], rho_grid, ga_im[z_lo, z_hi])
+                                )
+                            k_gl += 0.25 * kv
+                    ker[c_idx] = k_gl
+            Y_ex_sub[ri] = (wt * ker) @ X_cpu[far_cols]
+
+        denom = max(float(np.linalg.norm(Y_tot_sub)), float(np.linalg.norm(Y_ex_sub)), 1e-30)
+        if float(np.linalg.norm(Y_ex_sub)) <= 1e-12 * denom:
+            return 0.0
+        return float(np.linalg.norm(Y_fmm_sub - Y_ex_sub) / denom)
 
 
 # ============================================================================
@@ -2386,8 +2878,17 @@ class StaticPaugFMM:
         self.t_nodes_g = cp.asarray(self.t_nodes)
         self.T_child_g = cp.asarray(T_child)
         self.z_vals_g = cp.asarray(self.z_vals)
+        self._galerkin_quad = bool(galerkin_quad)
+        self.max_cheb_u = 0.0
 
         W_base = self._build_cheb_weights(galerkin_quad)
+        if self.max_cheb_u > 1.35:
+            warnings.warn(
+                f"StaticPaugFMM: max normalized Chebyshev coordinate |u|={self.max_cheb_u:.3f} > 1.35; "
+                "loose-tree extrapolation may degrade far-field accuracy.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         self.W_g = cp.asarray(np.ascontiguousarray(W_base[None, :, :], dtype=np.float64))
 
         self.perm_g, self.inv_perm_g, self.p2p_idx_gpu, self.level_gpu = _upload_tree_static_gpu(
@@ -2416,6 +2917,7 @@ class StaticPaugFMM:
         N = self.n
         r = self.r_node
         if N == 0:
+            self.max_cheb_u = 0.0
             return np.zeros((0, r), dtype=np.float64)
         cx = self.tree.elem_box_cx
         cy = self.tree.elem_box_cy
@@ -2424,6 +2926,7 @@ class StaticPaugFMM:
         if not galerkin_quad:
             ux = (self.centers_p[:, 0] - cx) * inv_half_h
             uy = (self.centers_p[:, 1] - cy) * inv_half_h
+            self.max_cheb_u = float(max(np.max(np.abs(ux)), np.max(np.abs(uy))))
             Sx = cheb_interp_1d(ux, self.t_nodes)
             Sy = cheb_interp_1d(uy, self.t_nodes)
             return (Sx[:, :, None] * Sy[:, None, :]).reshape(N, r)
@@ -2436,14 +2939,17 @@ class StaticPaugFMM:
         if np.any(mask_c):
             du_xy[mask_c] = 0.0
             dv_xy[mask_c] = 0.0
+        max_u = 0.0
         for a in xi_gl:
             for b in xi_gl:
                 pts = self.centers_p[:, :2] + a * du_xy + b * dv_xy
                 ux = (pts[:, 0] - cx) * inv_half_h
                 uy = (pts[:, 1] - cy) * inv_half_h
+                max_u = max(max_u, float(np.max(np.abs(ux))), float(np.max(np.abs(uy))))
                 Sx = cheb_interp_1d(ux, self.t_nodes)
                 Sy = cheb_interp_1d(uy, self.t_nodes)
                 W += 0.25 * (Sx[:, :, None] * Sy[:, None, :]).reshape(N, r)
+        self.max_cheb_u = max_u
         return W
 
     def build_freq_gpu(
@@ -2457,6 +2963,7 @@ class StaticPaugFMM:
         use_cubic_spline: bool = False,
         m2l_svd_tol: float = 1e-5,
         n_threads: int = 4,
+        c_inf_im_mat: Optional[np.ndarray] = None,
     ) -> FMMOperatorGPU:
         pself_p = cell_pself_aug[self.tree.perm]
         ps_re = np.ascontiguousarray(pself_p.real, dtype=np.float64)
@@ -2465,6 +2972,7 @@ class StaticPaugFMM:
         gp_re_c = np.ascontiguousarray(gp_re, dtype=np.float64)
         gp_im_c = np.ascontiguousarray(gp_im, dtype=np.float64)
         cinf_c = np.ascontiguousarray(c_inf_mat, dtype=np.float64)
+        cinf_im_c = np.ascontiguousarray(c_inf_im_mat, dtype=np.float64) if c_inf_im_mat is not None else None
         gp_re_cs_c = np.ascontiguousarray(gp_re_cs, dtype=np.float64) if gp_re_cs is not None else None
         gp_im_cs_c = np.ascontiguousarray(gp_im_cs, dtype=np.float64) if gp_im_cs is not None else None
 
@@ -2483,6 +2991,7 @@ class StaticPaugFMM:
                 gp_re_cs_c.ctypes.data_as(_dp) if gp_re_cs_c is not None else ctypes.cast(0, _dp),
                 gp_im_cs_c.ctypes.data_as(_dp) if gp_im_cs_c is not None else ctypes.cast(0, _dp),
                 cinf_c.ctypes.data_as(_dp),
+                cinf_im_c.ctypes.data_as(_dp) if cinf_im_c is not None else ctypes.cast(0, _dp),
                 int(1 if use_cubic_spline else 0),
                 len(self.tree.p2p_row_off),
                 self.tree.p2p_row_off.ctypes.data_as(_ip),
@@ -2497,12 +3006,14 @@ class StaticPaugFMM:
 
         use_cs_re = bool(use_cubic_spline and gp_re_cs_c is not None)
         use_cs_im = bool(use_cubic_spline and gp_im_cs_c is not None)
+        has_cinf_im = cinf_im_c is not None
         rho_grid_g = cp.asarray(rho_grid)
         gp_re_g = cp.asarray(gp_re_c)
         gp_im_g = cp.asarray(gp_im_c)
         gp_re_cs_g = cp.asarray(gp_re_cs_c) if use_cs_re else cp.zeros(1, dtype=cp.float64)
         gp_im_cs_g = cp.asarray(gp_im_cs_c) if use_cs_im else cp.zeros(1, dtype=cp.float64)
         cinf_g = cp.asarray(cinf_c)
+        cinf_im_g = cp.asarray(cinf_im_c) if has_cinf_im else cp.zeros(1, dtype=cp.float64)
         mod = _get_fmm_cuda_mod()
         r = self.r_node
 
@@ -2528,7 +3039,8 @@ class StaticPaugFMM:
                         np.int32(n_pz_all), np.int32(len(rho_grid)),
                         np.int32(1 if use_cs_re else 0),
                         np.int32(1 if use_cs_im else 0),
-                        rho_grid_g, gp_re_g, gp_im_g, gp_re_cs_g, gp_im_cs_g, cinf_g,
+                        rho_grid_g, gp_re_g, gp_im_g, gp_re_cs_g, gp_im_cs_g,
+                        cinf_g, cinf_im_g, np.int32(1 if has_cinf_im else 0),
                         K_full.view(cp.float64),
                     ))
                     m2l_svd_gpu[lv] = _compress_m2l_level_gpu(K_full, float(m2l_svd_tol), n_z_lv, r)
@@ -2548,7 +3060,8 @@ class StaticPaugFMM:
                         np.int32(n_pz_all), np.int32(len(rho_grid)),
                         np.int32(1 if use_cs_re else 0),
                         np.int32(1 if use_cs_im else 0),
-                        rho_grid_g, gp_re_g, gp_im_g, gp_re_cs_g, gp_im_cs_g, cinf_g,
+                        rho_grid_g, gp_re_g, gp_im_g, gp_re_cs_g, gp_im_cs_g,
+                        cinf_g, cinf_im_g, np.int32(1 if has_cinf_im else 0),
                         out_m.view(cp.float64),
                     ))
                     m2l_mats_gpu[lv] = out_m
@@ -2559,3 +3072,78 @@ class StaticPaugFMM:
             self.p2p_idx_gpu, self.perm_g, self.inv_perm_g,
             m2l_svd_gpu=m2l_svd_gpu,
         )
+
+    def probe_far_error(
+        self,
+        op: FMMOperatorGPU,
+        rho_grid: np.ndarray,
+        gp_re: np.ndarray, gp_im: np.ndarray,
+        c_inf_mat: np.ndarray,
+        c_inf_im_mat: Optional[np.ndarray] = None,
+        n_rows: int = 8,
+        n_probe: int = 4,
+        seed: int = 202605,
+    ) -> float:
+        """
+        Randomized probe self-check estimating ||(P_fmm - P_exact) q|| / ||P_fmm q||
+        over `n_rows` random target rows against exact vectorized far-field summation.
+        """
+        if self.n == 0 or self.tree.n_levels <= 2 or (self.tree.n_bm2l_pairs == 0 and self.tree.n_m2l_pairs == 0):
+            return 0.0
+        rng = np.random.default_rng(seed)
+        X_cpu = rng.choice(np.array([-1.0, 1.0], dtype=np.float64), size=(self.n, n_probe)).astype(np.complex128)
+        X_g = cp.asarray(X_cpu)
+        Y_tot_g = op.matvec_perm(X_g)
+        Y_near_g = op.near_matvec_perm(X_g)
+        Y_far_g = Y_tot_g - Y_near_g
+
+        k_rows = min(int(n_rows), self.n)
+        r_idx = rng.choice(self.n, size=k_rows, replace=False)
+        Y_fmm_sub = cp.asnumpy(Y_far_g[r_idx])
+        Y_tot_sub = cp.asnumpy(Y_tot_g[r_idx])
+        del X_g, Y_tot_g, Y_near_g, Y_far_g
+
+        p2p_r = self.tree.p2p_row_off
+        p2p_c = self.tree.p2p_col_off
+        p2p_m = self.tree.p2p_m
+        p2p_n = self.tree.p2p_n
+        k_coul = 8.987551792261171e9
+
+        Y_ex_sub = np.zeros((k_rows, n_probe), dtype=np.complex128)
+        for ri, gi in enumerate(r_idx):
+            gi_i = int(gi)
+            near_mask = np.zeros(self.n, dtype=bool)
+            hit_r = np.where((p2p_r <= gi_i) & (gi_i < p2p_r + p2p_m))[0]
+            for bi in hit_r:
+                c0 = int(p2p_c[bi])
+                near_mask[c0:c0 + int(p2p_n[bi])] = True
+            hit_c = np.where((p2p_c <= gi_i) & (gi_i < p2p_c + p2p_n))[0]
+            for bi in hit_c:
+                r0 = int(p2p_r[bi])
+                near_mask[r0:r0 + int(p2p_m[bi])] = True
+            far_cols = np.where(~near_mask)[0]
+            if len(far_cols) == 0:
+                continue
+
+            dr = self.centers_p[far_cols] - self.centers_p[gi_i]
+            rho = np.hypot(dr[:, 0], dr[:, 1])
+            R = np.sqrt(rho * rho + dr[:, 2] * dr[:, 2])
+            p0 = k_coul / R
+            zt = int(self.zid_p[gi_i])
+            zs_far = self.zid_p[far_cols]
+            ker = np.empty(len(far_cols), dtype=np.complex128)
+            for zs_u in np.unique(zs_far):
+                m_z = (zs_far == zs_u)
+                z_lo, z_hi = (zt, int(zs_u)) if zt <= int(zs_u) else (int(zs_u), zt)
+                c_re = float(c_inf_mat[z_lo, z_hi])
+                c_im = float(c_inf_im_mat[z_lo, z_hi]) if c_inf_im_mat is not None else 0.0
+                ker[m_z] = (
+                    c_re * p0[m_z] + np.interp(rho[m_z], rho_grid, gp_re[z_lo, z_hi])
+                    + 1j * (c_im * p0[m_z] + np.interp(rho[m_z], rho_grid, gp_im[z_lo, z_hi]))
+                )
+            Y_ex_sub[ri] = ker @ X_cpu[far_cols]
+
+        denom = max(float(np.linalg.norm(Y_tot_sub)), float(np.linalg.norm(Y_ex_sub)), 1e-30)
+        if float(np.linalg.norm(Y_ex_sub)) <= 1e-12 * denom:
+            return 0.0
+        return float(np.linalg.norm(Y_fmm_sub - Y_ex_sub) / denom)

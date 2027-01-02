@@ -29,6 +29,15 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import gdstk
 import numpy as np
 
+_LAST_DETAIL: str = ""
+
+
+def _ok(msg: str) -> None:
+    """Record human-readable summary for standalone runner while returning None for 0-warning pytest."""
+    global _LAST_DETAIL
+    _LAST_DETAIL = str(msg)
+    return None
+
 
 # ============================================================================
 # Shared minimal synthetic PDK & GDS helpers (zero external foundry files!)
@@ -44,7 +53,7 @@ def _write_minimal_proc(
     m2_sigma: float = 5.0e7,
     mid_thick: float = 0.50,
 ) -> str:
-    """Write a minimal valid plain-text .proc stackup file matching stackup.py parser."""
+    """Write a minimal valid plain-text .proc file matching stackup.py parser."""
     lines = [
         "assume microns",
         "# Minimal synthetic .proc for OpenPEEC P0 unit tests",
@@ -158,7 +167,7 @@ def _make_empty_discovery():
 # P0-1 ~ P0-16 (+ P1-9, P1-10, t/delta gate) Unit Tests
 # ============================================================================
 
-def test_p0_01_hoer_love_far_field_cancellation(tmpdir: str) -> str:
+def test_p0_01_hoer_love_far_field_cancellation(tmpdir: str) -> None:
     """P0-1: Hoer-Love far-field collinear cancellation across C++ kernels (zero sign-flip, <1e-4 err)."""
     from openpeec._kernels import load_kernel
 
@@ -245,10 +254,10 @@ def test_p0_01_hoer_love_far_field_cancellation(tmpdir: str) -> str:
     rel_v = abs(float(L_out_v[0, 1]) - m_vref) / m_vref
     assert math.isfinite(float(L_out_v[0, 1])) and float(L_out_v[0, 1]) > 0.0 and rel_v < 1e-4, \
         f"P0-1 vertical collinear via cancellation: got={L_out_v[0,1]:.3e} vs ref={m_vref:.3e} (rel={rel_v:.2e})"
-    return f"6 horiz + vertical far collinear pairs: worst_rel={max(worst_rel, rel_v):.2e}"
+    return _ok(f"6 horiz + vertical far collinear pairs: worst_rel={max(worst_rel, rel_v):.2e}")
 
 
-def test_p0_02_fullchip_haca_45deg_xy_overwrite(tmpdir: str) -> str:
+def test_p0_02_fullchip_haca_45deg_xy_overwrite(tmpdir: str) -> None:
     """P0-2: solve_fullchip_haca must accumulate (+=) X and Y groups on 45-deg filaments."""
     from openpeec.stackup import load_process
     from openpeec.solver_dense import solve_mesh_dense_gpu
@@ -273,10 +282,10 @@ def test_p0_02_fullchip_haca_45deg_xy_overwrite(tmpdir: str) -> str:
     rec_raw = float(rh.get("rec_raw_max", rh.get("rec_max", 0.0)))
     assert s_rms < 1e-3, f"P0-2: Full-chip H-ACA 45-deg vs Dense S-RMS={s_rms:.4e} >= 1e-3 (X/Y overwrite bug!)"
     assert rec_raw < 1e-5, f"P0-2: Full-chip H-ACA 45-deg rec_raw={rec_raw:.2e} >= 1e-5"
-    return f"Dense_vs_FullChipHACA_45deg S-RMS={s_rms:.2e}, rec_raw={rec_raw:.2e}"
+    return _ok(f"Dense_vs_FullChipHACA_45deg S-RMS={s_rms:.2e}, rec_raw={rec_raw:.2e}")
 
 
-def test_p0_03_fullchip_fmm_45deg_xy_overwrite(tmpdir: str) -> str:
+def test_p0_03_fullchip_fmm_45deg_xy_overwrite(tmpdir: str) -> None:
     """P0-3: solve_fullchip_fmm must use disjoint H/Z groups and += accumulation on 45-deg filaments."""
     import openpeec.solver_fmm as sfmm
     from openpeec.stackup import load_process
@@ -305,11 +314,11 @@ def test_p0_03_fullchip_fmm_45deg_xy_overwrite(tmpdir: str) -> str:
         rec_raw = float(rf.get("rec_raw_max", rf.get("rec_max", 0.0)))
         assert s_rms < 1e-3, f"P0-3: Full-chip FMM 45-deg vs Dense S-RMS={s_rms:.4e} >= 1e-3 (X/Y overwrite bug!)"
         assert rec_raw < 1e-4, f"P0-3: Full-chip FMM 45-deg rec_raw={rec_raw:.2e} >= 1e-4"
-        return f"GPU live Dense_vs_FullChipFMM_45deg S-RMS={s_rms:.2e}, rec_raw={rec_raw:.2e}"
-    return "disjoint 'H' partition + '+=' verified (CPU-only host)"
+        return _ok(f"GPU live Dense_vs_FullChipFMM_45deg S-RMS={s_rms:.2e}, rec_raw={rec_raw:.2e}")
+    return _ok("disjoint 'H' partition + '+=' verified (CPU-only host)")
 
 
-def test_p0_04_cpu_mbf_magnetic_double_count(tmpdir: str) -> str:
+def test_p0_04_cpu_mbf_magnetic_double_count(tmpdir: str) -> None:
     """P0-4: Pure CPU H-ACA preconditioner must copy near_blocks before in-place magnetic MBF updates."""
     import openpeec.solver_haca as sh
     from openpeec.stackup import load_process
@@ -329,10 +338,10 @@ def test_p0_04_cpu_mbf_magnetic_double_count(tmpdir: str) -> str:
     r2 = sh.solve_mesh_haca_gpu(mesh, pp, freqs[::-1], port_defs=ports, n_threads=1, aca_tol_z=1e-6, aca_tol_p=1e-6, gmres_tol=1e-8)
     diff = float(np.max(np.abs(r1["S"][0] - r2["S"][1])))
     assert diff < 1e-8, f"P0-4: H-ACA order-dependent mutation diff={diff:.2e}"
-    return f"HMatrixGPU CPU near_blocks .copy() isolation verified, freq-order diff={diff:.2e}"
+    return _ok(f"HMatrixGPU CPU near_blocks .copy() isolation verified, freq-order diff={diff:.2e}")
 
 
-def test_p0_05_dense_haca_fallback_preserves_z0(tmpdir: str) -> str:
+def test_p0_05_dense_haca_fallback_preserves_z0(tmpdir: str) -> None:
     """P0-5: Dense -> H-ACA fallback must forward non-50 Ohm z0 (e.g. z0=100 Ohm)."""
     import openpeec.solver_dense as sd
     import openpeec.solver_haca as sh
@@ -367,20 +376,20 @@ def test_p0_05_dense_haca_fallback_preserves_z0(tmpdir: str) -> str:
             assert captured_kwargs.get("z0") == 100.0, f"P0-5: z0 dropped on H-ACA fallback! got z0={captured_kwargs.get('z0')}"
             s_diff = float(np.max(np.abs(r_fb["S"] - r_ref["S"])))
             assert s_diff < 1e-4, f"P0-5: fallback S differs from z0=100 ref by {s_diff:.3e}"
-            return f"GPU OOM fallback forwarded z0={captured_kwargs.get('z0')}, S_diff={s_diff:.2e}"
+            return _ok(f"GPU OOM fallback forwarded z0={captured_kwargs.get('z0')}, S_diff={s_diff:.2e}")
         else:
             src_fb = inspect.getsource(sd.solve_mesh_dense_gpu)
             n_haca_calls = src_fb.count("solve_mesh_haca_gpu(")
             n_z0_fwd = src_fb.count("z0=z0")
             assert n_haca_calls >= 3 and n_z0_fwd >= n_haca_calls, \
                 f"P0-5: Dense fallback has {n_haca_calls} H-ACA calls but only {n_z0_fwd} pass z0=z0!"
-            return f"all {n_haca_calls}/{n_haca_calls} Dense->H-ACA fallback paths forward z0=z0 (CPU-only host)"
+            return _ok(f"all {n_haca_calls}/{n_haca_calls} Dense->H-ACA fallback paths forward z0=z0 (CPU-only host)")
     finally:
         sh.solve_mesh_haca_gpu = orig_haca
         sd.GPUFullWaveBackend.__init__ = orig_init
 
 
-def test_p0_06_dense_fp32_nan_guard(tmpdir: str) -> str:
+def test_p0_06_dense_fp32_nan_guard(tmpdir: str) -> None:
     """P0-6: Dense FP32-LU NaN/Inf must trigger FP64 recovery (never silently pass NaN > 1e-5 == False)."""
     import openpeec.solver_dense as sd
 
@@ -416,11 +425,11 @@ def test_p0_06_dense_fp32_nan_guard(tmpdir: str) -> str:
         V_cpu = sd.cp.asnumpy(V_g)
         assert np.all(np.isfinite(V_cpu)), f"P0-6: NaN slipped through _solve_mixed_gmres! V={V_cpu}"
         assert solver.timings["n_fallbacks_fp64"] >= 1, "P0-6: FP64 fallback was not triggered on FP32 NaN!"
-        return f"GPU runtime FP32-NaN recovered via FP64 (n_fallbacks_fp64={solver.timings['n_fallbacks_fp64']})"
-    return "source isfinite + FloatingPointError guard verified (CPU-only host)"
+        return _ok(f"GPU runtime FP32-NaN recovered via FP64 (n_fallbacks_fp64={solver.timings['n_fallbacks_fp64']})")
+    return _ok("source isfinite + FloatingPointError guard verified (CPU-only host)")
 
 
-def test_p0_07_slot_healing_occupied_aperture(tmpdir: str) -> str:
+def test_p0_07_slot_healing_occupied_aperture(tmpdir: str) -> None:
     """P0-7: Slot healing must NEVER close a hole occupied by an isolated same-layer pad/island."""
     from openpeec.mesher import _heal_cmp_slots_layer
 
@@ -437,10 +446,10 @@ def test_p0_07_slot_healing_occupied_aperture(tmpdir: str) -> str:
     plane_out = max(merged_check, key=lambda p: abs(p.area()))
     assert not bool(gdstk.inside([(11.5, 11.5)], [plane_out])[0]), "P0-7: Signal pad point is inside healed ground plane!"
     assert bool(gdstk.inside([(26.5, 26.5)], [plane_out])[0]), "Empty CMP slot was not healed!"
-    return f"occupied aperture preserved (2 disjoint nets), empty slot healed (n_healed={n_healed})"
+    return _ok(f"occupied aperture preserved (2 disjoint nets), empty slot healed (n_healed={n_healed})")
 
 
-def test_p0_08_via_area_table_uses_area_not_sqrt(tmpdir: str) -> str:
+def test_p0_08_via_area_table_uses_area_not_sqrt(tmpdir: str) -> None:
     """P0-8: Via area table lookup must compare area (um^2), NOT sqrt(area)."""
     from openpeec.stackup import load_process
     from openpeec.mesher import build_gds_mesh
@@ -466,10 +475,10 @@ def test_p0_08_via_area_table_uses_area_not_sqrt(tmpdir: str) -> str:
     assert vfils, "No via filaments generated!"
     r_tot = 1.0 / sum(1.0 / f.resistance for f in vfils)
     assert abs(r_tot - 2.0) / 2.0 < 0.05, f"P0-8: Via area table missed (sqrt bug)! Expected R=2.0 Ohm, got {r_tot:.3f} Ohm"
-    return f"0.5x0.5um (area=0.25um^2) via R={r_tot:.4f} Ohm (expected 2.0000 Ohm)"
+    return _ok(f"0.5x0.5um (area=0.25um^2) via R={r_tot:.4f} Ohm (expected 2.0000 Ohm)")
 
 
-def test_p0_09_large_via_no_synthetic_density_guess(tmpdir: str) -> str:
+def test_p0_09_large_via_no_synthetic_density_guess(tmpdir: str) -> None:
     """P0-9: Single large via polygon (>4 um^2) with ohms/via must NOT be divided by synthetic density guess."""
     from openpeec.stackup import load_process
     from openpeec.mesher import build_gds_mesh
@@ -495,10 +504,10 @@ def test_p0_09_large_via_no_synthetic_density_guess(tmpdir: str) -> str:
     assert vfils, "No via filaments generated!"
     r_tot = 1.0 / sum(1.0 / f.resistance for f in vfils)
     assert abs(r_tot - 0.05) / 0.05 < 0.05, f"P0-9: Synthetic density guess corrupted 3x3um via! Expected 0.05 Ohm, got {r_tot:.5f} Ohm"
-    return f"single 3x3um via R={r_tot:.5f} Ohm (expected 0.05000 Ohm, zero density fabrication)"
+    return _ok(f"single 3x3um via R={r_tot:.5f} Ohm (expected 0.05000 Ohm, zero density fabrication)")
 
 
-def test_p0_10_seam_stitch_and_mesh_validation(tmpdir: str) -> str:
+def test_p0_10_seam_stitch_and_mesh_validation(tmpdir: str) -> None:
     """P0-10: build_gds_mesh must invoke validate_peec_mesh, report seam stats, and flag missing/open ports."""
     from openpeec.stackup import load_process
     from openpeec.mesher import build_gds_mesh, validate_peec_mesh
@@ -526,10 +535,10 @@ def test_p0_10_seam_stitch_and_mesh_validation(tmpdir: str) -> str:
     m_bad["port_nodes"] = dict(m["port_nodes"], OPEN_P=m["n_nodes"])
     mv_bad = validate_peec_mesh(m_bad)
     assert not mv_bad["valid"] and "OPEN_P" in mv_bad["open_ports"], f"P0-10: disconnected port missed: {mv_bad}"
-    return f"mesh_validation invoked, missing={mv['missing_ports']}, open_port detected"
+    return _ok(f"mesh_validation invoked, missing={mv['missing_ports']}, open_port detected")
 
 
-def test_p0_11_centered_label_and_wide_cutcell_port(tmpdir: str) -> str:
+def test_p0_11_centered_label_and_wide_cutcell_port(tmpdir: str) -> None:
     """P0-11 (+ P1-10 + Case 2B): Centered label must not snap sideways; chamfered wide cut-cell edge must attach distributed port."""
     from openpeec.stackup import load_process
     from openpeec.mesher import build_gds_mesh
@@ -566,10 +575,10 @@ def test_p0_11_centered_label_and_wide_cutcell_port(tmpdir: str) -> str:
     pw_left = mB["port_weights"].get("G_LEFT", [])
     assert len(pw_left) >= 4, f"P1-10/Case2B: Wide 32um cutcell edge collapsed to single node (len={len(pw_left)})!"
     assert abs(sum(w for _, w in pw_left) - 1.0) < 1e-6, "Case2B weights do not sum to 1.0!"
-    return f"centered_x={x_avg:.2f}um (sym!), cutcell_wide_edge_nodes={len(pw_left)}"
+    return _ok(f"centered_x={x_avg:.2f}um (sym!), cutcell_wide_edge_nodes={len(pw_left)}")
 
 
-def test_p0_12_proc_first_infinity_substrate_retained(tmpdir: str) -> str:
+def test_p0_12_proc_first_infinity_substrate_retained(tmpdir: str) -> None:
     """P0-12: .proc file starting with `layer infinity 11.9 10.0 S/m` must retain silicon substrate."""
     from openpeec.stackup import load_process
     from openpeec.green import NLayerGreen
@@ -586,10 +595,10 @@ def test_p0_12_proc_first_infinity_substrate_retained(tmpdir: str) -> str:
     g_a, g_p = green.evaluate_reflected_table(20.0e9, z_m1, z_m1, np.array([10.0e-6]), 4.0)
     g_val = complex(g_p[0])
     assert np.isfinite(g_val) and abs(g_val.imag) > 1e-9, f"P0-12: Green lossy substrate gave non-finite or lossless G_phi={g_val}"
-    return f"bottom_sub=(eps={bot.eps_r}, sig={bot.sigma} S/m), Im(G_phi_ref)={g_val.imag:.3e}"
+    return _ok(f"bottom_sub=(eps={bot.eps_r}, sig={bot.sigma} S/m), Im(G_phi_ref)={g_val.imag:.3e}")
 
 
-def test_p0_13_honest_reciprocity_and_unclamped_afs(tmpdir: str) -> str:
+def test_p0_13_honest_reciprocity_and_unclamped_afs(tmpdir: str) -> None:
     """P0-13: Report true pre-symmetrization reciprocity and NEVER clamp exact EM samples in AFS."""
     from openpeec.afs import adaptive_frequency_sweep
     import openpeec.postprocess as pp_mod
@@ -622,10 +631,10 @@ def test_p0_13_honest_reciprocity_and_unclamped_afs(tmpdir: str) -> str:
     S_out = res["S"]
     sv_out_max = max(float(np.max(np.linalg.svd(S_out[k], compute_uv=False))) for k in range(len(freqs)))
     assert sv_out_max > 1.03, f"P0-13: exact sample inside output S was overwritten/clamped! sv_out_max={sv_out_max:.5f}"
-    return f"rec_raw_max={res['rec_raw_max']:.4f}, sv_raw_max={res['sv_raw_max']:.5f} (exact un-clamped!), n_clamped={res['n_clamped']}"
+    return _ok(f"rec_raw_max={res['rec_raw_max']:.4f}, sv_raw_max={res['sv_raw_max']:.5f} (exact un-clamped!), n_clamped={res['n_clamped']}")
 
 
-def test_p0_14_discovery_reads_gds_paths_and_nonrect(tmpdir: str) -> str:
+def test_p0_14_discovery_reads_gds_paths_and_nonrect(tmpdir: str) -> None:
     """P0-14: discovery.py must read GDS PATH elements and preserve non-rectangular polygons with warnings."""
     from openpeec.stackup import load_process
     from openpeec.discovery import discover_from_gds
@@ -648,10 +657,10 @@ def test_p0_14_discovery_reads_gds_paths_and_nonrect(tmpdir: str) -> str:
     assert has_oct_rect, f"P0-14: Non-rectangular 45-deg octagon silently dropped! rects={len(disc.global_rects)}"
     nonrect_n = len(getattr(disc, "nonrect_polygons", []))
     assert nonrect_n >= 1, "P0-14: nonrect_polygons did not record the non-rectangular polygon!"
-    return f"global_rects={len(disc.global_rects)} (PATH+octagon preserved), nonrect_recorded={nonrect_n}"
+    return _ok(f"global_rects={len(disc.global_rects)} (PATH+octagon preserved), nonrect_recorded={nonrect_n}")
 
 
-def test_p0_15_rf_mom_junction_real_geometry(tmpdir: str) -> str:
+def test_p0_15_rf_mom_junction_real_geometry(tmpdir: str) -> None:
     """P0-15: RF-MOM same-layer T-junction must use real metal width/thickness/sigma (not 0.15x0.20 um fake via)."""
     from openpeec.stackup import load_process
     from openpeec.discovery import RectPoly, DiscoveredArchetype
@@ -679,10 +688,10 @@ def test_p0_15_rf_mom_junction_real_geometry(tmpdir: str) -> str:
     assert not fake_juncs, f"P0-15: Found {len(fake_juncs)} synthetic 0.15x0.20 um fake junction filaments (R={fake_juncs[0].resistance:.3f} Ohm)!"
     max_r = max(f.resistance for f in um.filaments)
     assert max_r < 0.05, f"P0-15: Unexpectedly high resistance {max_r:.4f} Ohm on thick M2 bus junction!"
-    return f"0 fake junctions, max_fil_R={max_r:.5f} Ohm (real M2 2.0um thick geometry)"
+    return _ok(f"0 fake junctions, max_fil_R={max_r:.5f} Ohm (real M2 2.0um thick geometry)")
 
 
-def test_p0_16_mom_connectivity_taps_and_router_port_defs(tmpdir: str) -> str:
+def test_p0_16_mom_connectivity_taps_and_router_port_defs(tmpdir: str) -> None:
     """P0-16: MOM taps must use 3D connectivity (not blind x-median), and solve_unit_cell_gpu must honor port_defs."""
     from openpeec.stackup import load_process
     from openpeec.discovery import _extract_cell_taps, RectPoly
@@ -715,10 +724,10 @@ def test_p0_16_mom_connectivity_taps_and_router_port_defs(tmpdir: str) -> str:
     assert "port_defs" in sig_mbf.parameters, "P0-16: solve_unit_cell_gpu does not accept port_defs!"
     r_src = inspect.getsource(router_mod)
     assert "port_defs=port_defs" in r_src and "solve_unit_cell_gpu(" in r_src, "P0-16: router.py does not pass port_defs to solve_unit_cell_gpu!"
-    return f"taps separated by connectivity: pos=({tap_pos[0]:.2f},{tap_pos[1]:.2f}), neg=({tap_neg[0]:.2f},{tap_neg[1]:.2f}); port_defs wired"
+    return _ok(f"taps separated by connectivity: pos=({tap_pos[0]:.2f},{tap_pos[1]:.2f}), neg=({tap_neg[0]:.2f},{tap_neg[1]:.2f}); port_defs wired")
 
 
-def test_p1_09_duplicate_same_name_multipad(tmpdir: str) -> str:
+def test_p1_09_duplicate_same_name_multipad(tmpdir: str) -> None:
     """P1-9: Multiple distinct pads sharing the same label name ('GND') must ALL be attached."""
     from openpeec.stackup import load_process
     from openpeec.mesher import build_gds_mesh
@@ -743,10 +752,10 @@ def test_p1_09_duplicate_same_name_multipad(tmpdir: str) -> str:
     z11 = 50.0 * (1.0 + s11) / (1.0 - s11)
     r_dc = float(z11.real)
     assert abs(r_dc - 5.0) < 0.8, f"P1-9: Expected parallel R_dc ~ 5.0 Ohm (both GNDs connected), got {r_dc:.3f} Ohm!"
-    return f"2 same-name GND pads attached (n_labels_matched=3), R_dc={r_dc:.3f} Ohm (expected ~5.0 Ohm)"
+    return _ok(f"2 same-name GND pads attached (n_labels_matched=3), R_dc={r_dc:.3f} Ohm (expected ~5.0 Ohm)")
 
 
-def test_thin_metal_skin_depth_gate(tmpdir: str) -> str:
+def test_thin_metal_skin_depth_gate(tmpdir: str) -> None:
     """Thin-metal Z-slicing gate: nt_thin>1 only activates when t / delta(f_max) > 1.2."""
     from openpeec.stackup import load_process
     from openpeec.mesher import build_gds_mesh
@@ -772,10 +781,10 @@ def test_thin_metal_skin_depth_gate(tmpdir: str) -> str:
     mid_zs = sorted(set(round(float(f.p0[2]) * 1e6, 4) for f in m["filaments"] if (not f.is_via) and z_mid_lo - 0.01 <= f.p0[2] * 1e6 <= z_mid_hi + 0.01))
     assert len(m1_zs) == 1, f"Thin M1 (t/delta=0.62) over-split into {len(m1_zs)} Z-slices: {m1_zs}"
     assert len(mid_zs) == 2, f"M_MID (t/delta=1.72) should split into 2 Z-slices, got {len(mid_zs)}: {mid_zs}"
-    return f"M1(t/delta=0.62)->nt={len(m1_zs)}, M_MID(t/delta=1.72)->nt={len(mid_zs)}"
+    return _ok(f"M1(t/delta=0.62)->nt={len(m1_zs)}, M_MID(t/delta=1.72)->nt={len(mid_zs)}")
 
 
-TESTS: List[Tuple[str, str, Callable[[str], str]]] = [
+TESTS: List[Tuple[str, str, Callable[[str], Optional[str]]]] = [
     ("P0-1",  "Hoer-Love far-field collinear cancellation (C++ kernels)", test_p0_01_hoer_love_far_field_cancellation),
     ("P0-2",  "Full-chip H-ACA 45-deg X/Y overwrite -> accumulate (+=)",  test_p0_02_fullchip_haca_45deg_xy_overwrite),
     ("P0-3",  "Full-chip FMM 45-deg X/Y overwrite -> disjoint H group",   test_p0_03_fullchip_fmm_45deg_xy_overwrite),
@@ -819,7 +828,7 @@ def main():
         for tid, desc, fn in TESTS:
             t0 = time.perf_counter()
             try:
-                detail = fn(tmpdir)
+                global _LAST_DETAIL; _LAST_DETAIL = ''; _ret = fn(tmpdir); detail = _LAST_DETAIL if _ret is None else _ret
                 dt = time.perf_counter() - t0
                 n_pass += 1
                 print(f"  [PASS] {tid:6s} ({dt:5.2f}s) | {desc} -> {detail}", flush=True)

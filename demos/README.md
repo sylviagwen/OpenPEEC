@@ -1,4 +1,4 @@
-# OpenPEEC v0.7.3 — Open-Source IHP SG13G2 Demo Suite
+# OpenPEEC v0.7.5 — Open-Source IHP SG13G2 Demo Suite
 
 100% open-source, zero-NDA, one-click reproducible electromagnetic verification suite built on the **IHP SG13G2 130 nm SiGe BiCMOS Open-PDK** (Apache-2.0 stackup) and published open-source silicon / 3D FEM benchmarks.
 

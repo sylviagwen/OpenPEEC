@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Demo 01: Real Fabricated IHP SG13G2 6.2 nH Spiral Inductor (0.5-14 GHz, 28 pts)
-Compares OpenPEEC v0.7.3 against:
+Compares OpenPEEC v0.7.5 against:
   - Real silicon wafer VNA measurement (de-embedded)
   - Open-source AWS Palace 3D FEM (1 um conformal 3D passivation)
 """
@@ -16,11 +16,14 @@ sys.path.insert(0, str(DEMO_DIR.parent))
 
 from _common import (  # noqa: E402
     STACKUP_DIR,
+    audit_demo_qa,
     audit_passivity_reciprocity,
     compare_sparams,
     extract_diff_inductor_lq,
+    parse_touchstone_qa_header,
     read_touchstone,
     run_openpeec_cli,
+    write_demo_qa_json,
 )
 
 
@@ -60,13 +63,19 @@ def main() -> dict:
             fr, Sr = read_touchstone(ref_p)
             comps[key] = compare_sparams(f_p, S_p, fr, Sr)
 
+    qa = audit_demo_qa(f_p, S_p, solver_res=parse_touchstone_qa_header(out_snp) or None)
+    write_demo_qa_json(out_snp, qa, extra={"id": "demo_01_silicon_spiral_vna", **perf, "comparisons": comps})
+
     print(
         f"[Demo 01 RESULT] wall={perf['wall_s']:.2f}s | peak_RAM={perf['peak_ram_gb']:.2f} GB | "
         f"sv_max={sv_max:.6f} | rec_max={rec_max:.1e} | Q_peak={Q_p.max():.2f} | "
         f"vs_VNA={comps.get('vs_vna_measured', {}).get('s_rms_pct', '-')}% | "
         f"vs_Palace={comps.get('vs_palace_fem', {}).get('s_rms_pct', '-')}%"
     )
-    return {"id": "demo_01_silicon_spiral_vna", **perf, "sv_max": sv_max, "rec_max": rec_max, "comparisons": comps}
+    if not qa["qa_passed"]:
+        print(f"[Demo 01 QA_FAIL] {qa['qa_failures']}", file=sys.stderr, flush=True)
+        raise SystemExit(3)
+    return {"id": "demo_01_silicon_spiral_vna", **perf, "sv_max": sv_max, "rec_max": rec_max, "comparisons": comps, "qa": qa}
 
 
 if __name__ == "__main__":

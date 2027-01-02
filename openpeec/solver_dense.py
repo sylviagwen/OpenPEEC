@@ -27,7 +27,7 @@ import scipy.sparse as spsp
 from ._xp import cp, cpsp, lu_factor, lu_solve, HAS_CUPY
 
 from scipy.special import jv
-from .green import MU0, EPS0, NLayerGreen, _proper_kz
+from .green import MU0, EPS0, NLayerGreen, _proper_kz, compute_required_rho_max, build_green_rho_grid
 # adaptive_aaa_sweep defined below
 import ctypes
 import os as _os
@@ -60,7 +60,7 @@ if _GREEN_LIB is not None:
             _c_ip, _c_ip, _c_dp, _c_dp, _c_dp, _c_dp,
             _c_dp,
             _c_ip, _c_ip, _c_dp, _c_dp,
-            _c_ip, _c_ip, _c_dp, _c_dp, _c_dp, _c_dp,
+            _c_ip, _c_ip, _c_dp, _c_dp, _c_dp, _c_dp, _c_dp,
             _c_dp, _c_dp,
             ctypes.c_int,
         ]
@@ -643,9 +643,9 @@ extern "C" __global__ void assemble_Zf_gpu(
     }
     if (i == j) {
         re += r_eff[i];
-        if (x_eff) {
+        if (x_eff && im > 0.0) {
             double x_add = x_eff[i];
-            if (im > 0.0 && im + x_add < 0.25 * im) x_add = -0.75 * im;
+            if (im + x_add < 0.25 * im) x_add = -0.75 * im;
             im += x_add;
         }
     }
@@ -702,7 +702,8 @@ extern "C" __global__ void assemble_Ptot_gpu(
     const double* __restrict__ rho_grid,
     const double* __restrict__ gp_re,     // (n_pz, n_pz, n_grid)
     const double* __restrict__ gp_im,
-    const double* __restrict__ c_inf_mat, // (n_pz, n_pz)
+    const double* __restrict__ c_inf_mat, // (n_pz, n_pz) Re(C_inf)
+    const double* __restrict__ c_inf_im_mat, // (n_pz, n_pz) Im(C_inf), nullable
     const double* __restrict__ k_pair_mat,// (n_pz, n_pz)
     int static_direct,
     double* __restrict__ out_P            // interleaved complex128 (2 * np * np)
@@ -717,7 +718,8 @@ extern "C" __global__ void assemble_Ptot_gpu(
     int zi = pan_zid[i];
     int zj = pan_zid[j];
     int zpair = zi * n_pz + zj;
-    double c_inf = c_inf_mat[zpair];
+    double c_inf_re = c_inf_mat[zpair];
+    double c_inf_im = c_inf_im_mat ? c_inf_im_mat[zpair] : 0.0;
     double k_pair = k_pair_mat[zpair];
     const double* tab_re = gp_re + zpair * n_grid;
     const double* tab_im = gp_im + zpair * n_grid;
@@ -725,18 +727,20 @@ extern "C" __global__ void assemble_Ptot_gpu(
     double p0 = P0_unit[idx_ij];
     double dir_re, dir_im;
     if (static_direct) {
-        dir_re = c_inf * p0;
-        dir_im = 0.0;
+        dir_re = c_inf_re * p0;
+        dir_im = c_inf_im * p0;
     } else if (i == j) {
-        dir_re = c_inf * p0;
-        dir_im = -c_inf * k_pair / (4.0 * M_PI_VAL * EPS0_VAL);
+        double k_s = k_pair / (4.0 * M_PI_VAL * EPS0_VAL);
+        dir_re = c_inf_re * p0 + c_inf_im * k_s;
+        dir_im = c_inf_im * p0 - c_inf_re * k_s;
     } else {
         double ang = k_pair * R_pp[idx_ij];
         double s_ang, c_ang;
         sincos(ang, &s_ang, &c_ang);
-        double cp0 = c_inf * p0;
-        dir_re = cp0 * c_ang;
-        dir_im = -cp0 * s_ang;
+        double re_p = p0 * c_ang;
+        double im_p = -p0 * s_ang;
+        dir_re = c_inf_re * re_p - c_inf_im * im_p;
+        dir_im = c_inf_re * im_p + c_inf_im * re_p;
     }
 
     double cix = centers[3*i], ciy = centers[3*i+1], ciz = centers[3*i+2];
@@ -959,7 +963,7 @@ if _FAST_LIB is not None:
     if hasattr(_FAST_LIB, "assemble_Ptot_cpp"):
         _FAST_LIB.assemble_Ptot_cpp.argtypes = [
             ctypes.c_int, _c_dp2, _c_dp2, _c_dp2, _c_dp2, _c_dp2, _c_dp2, _c_dp2,
-            _c_ip2, ctypes.c_int, ctypes.c_int, _c_dp2, _c_dp2, _c_dp2, _c_dp2, _c_dp2,
+            _c_ip2, ctypes.c_int, ctypes.c_int, _c_dp2, _c_dp2, _c_dp2, _c_dp2, _c_dp2, _c_dp2,
             ctypes.c_int, _c_dp2, ctypes.c_int,
         ]
 
@@ -1025,7 +1029,7 @@ def compute_skin_impedance_delta(
         fw_re, fw_im = _half_layer_skin_complex_np(w_arr, delta)
         nv = ~is_via_arr
         tb_v = nv & is_tb_arr
-        sd_v = nv & is_side_arr & (w_arr <= 4.0 * t_arr)
+        sd_v = nv & is_side_arr & (w_arr <= 6.0 * t_arr)
         both_v = tb_v & sd_v
         tb_only = tb_v & (~sd_v)
         sd_only = (~tb_v) & sd_v
@@ -1072,7 +1076,7 @@ def compute_skin_impedance_delta(
 def parse_port_specs(port_defs: Optional[List[str]], port_nodes: Dict[str, int]) -> List[Tuple[str, List[str], List[str]]]:
     """
     Parse port definitions into [(port_name, pos_pins, ref_pins), ...].
-    Supports standard planar EM port syntaxes:
+    Supports standard port syntaxes:
       - "P1"                   -> ("P1", ["P1"], [])
       - "P1=P1"                -> ("P1", ["P1"], [])
       - "P01=Ap:GAP"           -> ("P01", ["Ap"], ["GAP"])
@@ -1116,7 +1120,7 @@ def build_port_merge_and_excitation(
     - Single-node multi-pin terminals (e.g., G1T,G1B in 'P1=P1:G1T,G1B') are merged via union-find
       into one equipotential KCL node (preserving exact CPW/GCPW differential-pair semantics).
     - Distributed uniform-current terminals (mesh['port_weights'][lbl] = [(nid_k, w_k), ...],
-      sum(w_k)=1.0, uniform-current distributed source formulation) inject weighted
+      sum(w_k)=1.0, exact uniform current-density boundary condition) inject weighted
       currents I_k = w_k * I_p and sense V_p = sum(w_k * V_k) with ZERO shorting across wide
       conductor edges, preserving strict passivity (sv_max <= 1) and reciprocity (S = S^T).
 
@@ -1252,6 +1256,10 @@ class GPUFullWaveBackend:
             "n_p_fp64_promoted": 0,
             "n_small_fp64_direct": 0,
             "gmres_iters": [],
+            "gmres_res": [],
+            "gmres_converged": True,
+            "n_x_clamped": 0,
+            "n_x_clamped_per_freq": [],
         }
 
         fils = mesh["filaments"]
@@ -1329,6 +1337,7 @@ class GPUFullWaveBackend:
                 int(_nt),
             )
         cp.cuda.Stream.null.synchronize()
+        self.L_diag_h = cp.asnumpy(cp.diag(self.L_f_g)).astype(np.float64, copy=True)
         self.timings["setup_L_gpu"] = time.perf_counter() - t0
 
         # 2) Panel arrays -> GPU -> assemble P0_unit, R_pp directly in VRAM!
@@ -1384,19 +1393,13 @@ class GPUFullWaveBackend:
         self.fil_zid_g = cp.asarray(fil_zid_h)
         self.pan_zid_g = cp.asarray(pan_zid_h)
 
-        # Max horizontal distance directly from GPU arrays
-        max_rho_f = float(cp.max(self.rho_ff_g))
-        max_rho_p = float(np.max(np.hypot(pc_h[:, 0:1] - pc_h[None, :, 0], pc_h[:, 1:2] - pc_h[None, :, 1])))
-        rho_max = max(max_rho_p, max_rho_f) * 1.05 + 1e-6
-        r_near = np.geomspace(0.0002e-6, min(4.0e-6, 0.25 * rho_max), 72)
-        if rho_max > 16.0e-6:
-            r_mid = np.geomspace(r_near[-1], min(80.0e-6, 0.50 * rho_max), 56)[1:]
-            n_far_pts = max(128, min(320, int(np.ceil((rho_max - r_mid[-1]) / 8.0e-6)) + 1))
-            r_far = np.linspace(r_mid[-1], rho_max, n_far_pts)[1:]
-            self.rho_grid_h = np.ascontiguousarray(np.concatenate([[0.0], r_near, r_mid, r_far]), dtype=np.float64)
-        else:
-            r_far = np.linspace(r_near[-1], rho_max, 96)[1:]
-            self.rho_grid_h = np.ascontiguousarray(np.concatenate([[0.0], r_near, r_far]), dtype=np.float64)
+        # Max horizontal distance covering centers, filament endpoints, AND panel self/near-GL diagonals!
+        rho_max = compute_required_rho_max(
+            p_centers=pc_h, p_lu=plu_h, p_lv=plv_h,
+            fil_p0=p0_h, fil_p1=p1_h,
+            min_rho_max=1.0e-6,
+        )
+        self.rho_grid_h = build_green_rho_grid(rho_max, r_start=0.0002e-6)
         self.n_grid = len(self.rho_grid_h)
         self.rho_grid_g = cp.asarray(self.rho_grid_h)
 
@@ -1553,8 +1556,9 @@ class GPUFullWaveBackend:
         ga_re = np.zeros((self.n_fz, self.n_fz, self.n_grid), dtype=np.float64)
         ga_im = np.zeros((self.n_fz, self.n_fz, self.n_grid), dtype=np.float64)
         kA_2 = w * w * MU0 * EPS0 * self.eps_ref_A
+        rho_max_g = float(self.rho_grid_h[-1]) if self.n_grid > 0 else 0.0
         for z_tail, pairs in ga_groups.items():
-            kr, dk = green._build_contour(w, z_tail)
+            kr, dk = green._build_contour(w, z_tail, rho_max=rho_max_g)
             kr, wt, J0, kz_list, te_data, _ = _prepare_contour(kr, dk, need_tm=False)
             kz_A = _proper_kz(kA_2, kr)
             spec = np.empty((len(kr), len(pairs)), dtype=np.complex128)
@@ -1570,40 +1574,43 @@ class GPUFullWaveBackend:
 
         # 2) Panel exact-asymptotic tables: exact (z_tail, k_hi) matching evaluate_reflected_table_exact
         gp_groups = {}
-        c_inf_mat = np.zeros((self.n_pz, self.n_pz), dtype=np.float64)
+        c_inf_re_mat = np.zeros((self.n_pz, self.n_pz), dtype=np.float64)
+        c_inf_im_mat = np.zeros((self.n_pz, self.n_pz), dtype=np.float64)
         k_pair_mat = np.zeros((self.n_pz, self.n_pz), dtype=np.float64)
         for ia in range(self.n_pz):
             for ib in range(ia, self.n_pz):
                 za = _snap(self.pan_z_unique[ia])
                 zb = _snap(self.pan_z_unique[ib])
                 dz_sep = abs(za - zb)
-                c_inf = green.exact_c_inf(za, zb)
-                eps_asym = 1.0 / max(c_inf, 1e-12)
+                c_inf_real = float(green.exact_c_inf(za, zb))
+                c_inf_c = green.exact_c_inf_complex(za, zb, f_eff)
+                eps_asym = 1.0 / max(c_inf_real, 1e-12)
                 kp = w * np.sqrt(MU0 * EPS0 * eps_asym)
-                c_inf_mat[ia, ib] = c_inf_mat[ib, ia] = c_inf
+                c_inf_re_mat[ia, ib] = c_inf_re_mat[ib, ia] = c_inf_c.real
+                c_inf_im_mat[ia, ib] = c_inf_im_mat[ib, ia] = c_inf_c.imag
                 k_pair_mat[ia, ib] = k_pair_mat[ib, ia] = kp
                 z_tail = max(dz_sep, 1.5e-6)
                 k_hi = min(1.5e8, max(2.5e7, 22.0 / max(dz_sep, 0.15e-6)))
                 key = (round(z_tail, 12), round(k_hi, 1))
-                gp_groups.setdefault(key, []).append((ia, ib, za, zb, dz_sep, c_inf, eps_asym))
+                gp_groups.setdefault(key, []).append((ia, ib, za, zb, dz_sep, c_inf_c, eps_asym))
 
         gp_re = np.zeros((self.n_pz, self.n_pz, self.n_grid), dtype=np.float64)
         gp_im = np.zeros((self.n_pz, self.n_pz, self.n_grid), dtype=np.float64)
         for (z_tail, k_hi), pairs in gp_groups.items():
-            kr, dk = green._build_contour_multiscale(w, z_tail, k_hi=k_hi)
+            kr, dk = green._build_contour_multiscale(w, z_tail, k_hi=k_hi, rho_max=rho_max_g)
             kr, wt, J0, kz_list, te_data, tm_data = _prepare_contour(kr, dk, need_tm=True)
             w_over_jkr2 = w / (1j * kr * kr)
             spec = np.empty((len(kr), len(pairs)), dtype=np.complex128)
-            for pi, (ia, ib, za, zb, dz_sep, c_inf, eps_asym) in enumerate(pairs):
+            for pi, (ia, ib, za, zb, dz_sep, c_inf_c, eps_asym) in enumerate(pairs):
                 V_te = _eval_V(za, zb, kz_list, te_data)
                 V_tm = _eval_V(za, zb, kz_list, tm_data)
                 G_phi_full = w_over_jkr2 * (V_te - V_tm)
                 if self.v5_passivity:
-                    G_phi_direct = c_inf * np.exp(-kr * dz_sep) / (2.0 * EPS0 * kr)
+                    G_phi_direct = c_inf_c * np.exp(-kr * dz_sep) / (2.0 * EPS0 * kr)
                 else:
                     kp_2 = w * w * MU0 * EPS0 * eps_asym + 0j
                     kz_p = _proper_kz(kp_2, kr)
-                    G_phi_direct = c_inf * np.exp(-1j * kz_p * dz_sep) / (2j * EPS0 * kz_p)
+                    G_phi_direct = c_inf_c * np.exp(-1j * kz_p * dz_sep) / (2j * EPS0 * kz_p)
                 spec[:, pi] = (G_phi_full - G_phi_direct) * wt
             res = J0 @ spec
             for pi, (ia, ib, _, _, _, _, _) in enumerate(pairs):
@@ -1616,10 +1623,16 @@ class GPUFullWaveBackend:
             f_eff, self.R_vec_h, self.sigma_vec_h, self.w_arr_h, self.t_arr_h,
             is_via_h, self.tb_mask_h, self.side_mask_h, use_half_skin=bool(self.use_half_skin),
         )
-        return (f_eff, w, kA, r_eff_h, x_eff_h, ga_re, ga_im, gp_re, gp_im, c_inf_mat, k_pair_mat)
+        return (f_eff, w, kA, r_eff_h, x_eff_h, ga_re, ga_im, gp_re, gp_im, c_inf_re_mat, c_inf_im_mat, k_pair_mat)
 
     def _assemble_on_gpu(self, pkg):
-        f_eff, w, kA, r_eff_h, x_eff_h, ga_re_h, ga_im_h, gp_re_h, gp_im_h, c_inf_h, k_pair_h = pkg
+        f_eff, w, kA, r_eff_h, x_eff_h, ga_re_h, ga_im_h, gp_re_h, gp_im_h, c_inf_re_h, c_inf_im_h, k_pair_h = pkg
+
+        # P1-7: Transparently count diagonal skin-reactance clamps (exact match to kernel condition)
+        im_diag_h = w * self.L_diag_h
+        n_xc = int(np.sum((im_diag_h > 0.0) & (im_diag_h + x_eff_h < 0.25 * im_diag_h)))
+        self.timings["n_x_clamped"] += n_xc
+        self.timings["n_x_clamped_per_freq"].append(n_xc)
 
         t0 = time.perf_counter()
         r_eff_g = cp.asarray(r_eff_h)
@@ -1628,7 +1641,8 @@ class GPUFullWaveBackend:
         ga_im_g = cp.asarray(ga_im_h)
         gp_re_g = cp.asarray(gp_re_h)
         gp_im_g = cp.asarray(gp_im_h)
-        c_inf_g = cp.asarray(c_inf_h)
+        c_inf_re_g = cp.asarray(c_inf_re_h)
+        c_inf_im_g = cp.asarray(c_inf_im_h)
         k_pair_g = cp.asarray(k_pair_h)
         self.timings["h2d_tables"] += time.perf_counter() - t0
 
@@ -1674,7 +1688,7 @@ class GPUFullWaveBackend:
                 (self.np_cnt, self.P0_unit_g, self.R_pp_g,
                  self.pc_g, self.pu_g, self.pv_g, self.plu_g, self.plv_g,
                  self.pan_zid_g, self.n_pz, self.n_grid, self.rho_grid_g,
-                 gp_re_g, gp_im_g, c_inf_g, k_pair_g, np.int32(1 if self.v5_passivity else 0), self.P_tot_g.view(cp.float64))
+                 gp_re_g, gp_im_g, c_inf_re_g, c_inf_im_g, k_pair_g, np.int32(1 if self.v5_passivity else 0), self.P_tot_g.view(cp.float64))
             )
         else:
             _nt = max(1, int(_os.environ.get("OMP_NUM_THREADS", str(self.green_workers))))
@@ -1682,7 +1696,8 @@ class GPUFullWaveBackend:
             _ip_c = ctypes.POINTER(ctypes.c_int)
             gp_re_c = np.ascontiguousarray(gp_re_h, dtype=np.float64)
             gp_im_c = np.ascontiguousarray(gp_im_h, dtype=np.float64)
-            c_inf_c = np.ascontiguousarray(c_inf_h, dtype=np.float64)
+            c_inf_re_c = np.ascontiguousarray(c_inf_re_h, dtype=np.float64)
+            c_inf_im_c = np.ascontiguousarray(c_inf_im_h, dtype=np.float64)
             k_pair_c = np.ascontiguousarray(k_pair_h, dtype=np.float64)
             _FAST_LIB.assemble_Ptot_cpp(
                 int(self.np_cnt), self.P0_unit_g.ctypes.data_as(_dp_c), self.R_pp_g.ctypes.data_as(_dp_c),
@@ -1690,7 +1705,7 @@ class GPUFullWaveBackend:
                 self.plu_g.ctypes.data_as(_dp_c), self.plv_g.ctypes.data_as(_dp_c),
                 self.pan_zid_g.ctypes.data_as(_ip_c), int(self.n_pz), int(self.n_grid),
                 self.rho_grid_g.ctypes.data_as(_dp_c), gp_re_c.ctypes.data_as(_dp_c), gp_im_c.ctypes.data_as(_dp_c),
-                c_inf_c.ctypes.data_as(_dp_c), k_pair_c.ctypes.data_as(_dp_c),
+                c_inf_re_c.ctypes.data_as(_dp_c), c_inf_im_c.ctypes.data_as(_dp_c), k_pair_c.ctypes.data_as(_dp_c),
                 int(1 if self.v5_passivity else 0), self.P_tot_g.view(np.float64).ctypes.data_as(_dp_c), int(_nt),
             )
         cp.cuda.Stream.null.synchronize()
@@ -1921,9 +1936,11 @@ class GPUFullWaveBackend:
                 break
 
         self.timings["gmres_iters"].append(total_iters)
+        self.timings["gmres_res"].append(float(max_res))
 
-        # P0-6 safety net: guarantee finiteness and accuracy red line — NaN/Inf ALWAYS forces FP64!
-        if (not np.isfinite(max_res)) or (max_res > 1e-7) or (not bool(cp.all(cp.isfinite(X_sol)))):
+        # P0-6 & A5 safety net: strictly honor self.gmres_tol and finiteness — fall back to exact FP64 direct LU!
+        _mixed_tol_thr = max(float(self.gmres_tol), 1e-12)
+        if (not np.isfinite(max_res)) or (max_res > _mixed_tol_thr) or (not bool(cp.all(cp.isfinite(X_sol)))):
             self.timings["n_fallbacks_fp64"] += 1
             return self._solve_fp64(w)
 
@@ -1978,8 +1995,12 @@ class GPUFullWaveBackend:
         # Flatten all (freq, contour_group) tasks into contiguous buffers for 1 OpenMP call
         _dp = ctypes.POINTER(ctypes.c_double)
         _ip = ctypes.POINTER(ctypes.c_int)
+        n_f = len(freqs_list)
+        rho_max_g = float(self.rho_grid_h[-1]) if self.n_grid > 0 else 0.0
+        c_inf_re_all = [c_inf_mat_base.copy() for _ in range(n_f)]
+        c_inf_im_all = [np.zeros((self.n_pz, self.n_pz), dtype=np.float64) for _ in range(n_f)]
         if self.v6_hankel_tail and hasattr(_GREEN_LIB, "eval_hankel64_tasks_omp"):
-            # V6 Exact 45-deg Deformed Diagonal Hankel-64 Tail (ZERO Bessel aliasing for 1nm MIM .. 10mm lines!)
+            # V6/v0.7.4 Exact 45-deg Deformed Diagonal Hankel-64 Tail (P1-1 stable contour + P1-2 complex C_inf!)
             ga_h64: Dict[float, list] = {}
             for _zt, plist in ga_groups.items():
                 for (ia, ib, za, zb) in plist:
@@ -2000,28 +2021,15 @@ class GPUFullWaveBackend:
             task_pair_off, task_pair_len = [], []
             bkr_re_ch, bkr_im_ch, bdk_re_ch, bdk_im_ch = [], [], [], []
             s_ch, ds_ch = [], []
-            za_list, zb_list, cinf_list, epsa_list = [], [], [], []
+            za_list, zb_list, cinf_re_list, cinf_im_list, epsa_list = [], [], [], [], []
             task_meta = []
             b_cur = t_cur = pair_cursor = 0
-            t1_gl = 0.5 * (green._gl_x1 + 1.0)
-            t2_gl = 0.5 * (green._gl_x2 + 1.0)
             gp_mode = 2 if self.v5_passivity else 1
 
             for fi, freq_hz in enumerate(freqs_list):
                 f_eff = max(float(freq_hz), 1e3)
                 w = 2.0 * np.pi * f_eff
-                k0 = w * np.sqrt(MU0 * EPS0)
-                k_diel = k0 * np.sqrt(green.eps_max)
-                k_lossy = max(
-                    abs(np.sqrt(w * w * MU0 * (EPS0 * ly.eps_r * (1.0 - 1j * ly.tan_delta) - 1j * ly.sigma / w)))
-                    for ly in green.layers
-                )
-                k_a = max(1.3 * k_diel, 1.3 * k_lossy, 200.0)
-                k_b = min(0.25 * k_a, 4000.0)
-                k_split = 2.0 * k_a
-                p0, p1, p2 = 0.0 + 0j, k_a + 1j * k_b, k_split + 0j
-                kr_b = np.concatenate([p0 + (p1 - p0) * t1_gl, p1 + (p2 - p1) * t2_gl])
-                dk_b = np.concatenate([0.5 * (p1 - p0) * green._gl_w1, 0.5 * (p2 - p1) * green._gl_w2])
+                kr_b, dk_b, k_split = green._build_base_contour_hankel(w, rho_max=rho_max_g)
                 n_b = len(kr_b)
                 b_off_f = b_cur
                 bkr_re_ch.append(kr_b.real); bkr_im_ch.append(kr_b.imag)
@@ -2050,7 +2058,8 @@ class GPUFullWaveBackend:
                     task_toff.append(t_off); task_tlen.append(t_len)
                     task_pair_off.append(pair_cursor); task_pair_len.append(len(pairs))
                     for (ia, ib, za, zb) in pairs:
-                        za_list.append(za); zb_list.append(zb); cinf_list.append(0.0); epsa_list.append(1.0)
+                        za_list.append(za); zb_list.append(zb)
+                        cinf_re_list.append(0.0); cinf_im_list.append(0.0); epsa_list.append(1.0)
                     task_meta.append((fi, 0, pair_cursor, [(ia, ib) for (ia, ib, _, _) in pairs]))
                     pair_cursor += len(pairs)
 
@@ -2060,8 +2069,12 @@ class GPUFullWaveBackend:
                     task_boff.append(b_off_f); task_blen.append(n_b); task_ksplit.append(k_split)
                     task_toff.append(t_off); task_tlen.append(t_len)
                     task_pair_off.append(pair_cursor); task_pair_len.append(len(pairs))
-                    for (ia, ib, za, zb, c_inf, eps_asym) in pairs:
-                        za_list.append(za); zb_list.append(zb); cinf_list.append(c_inf); epsa_list.append(eps_asym)
+                    for (ia, ib, za, zb, _c_inf_real, eps_asym) in pairs:
+                        c_inf_c = green.exact_c_inf_complex(za, zb, f_eff)
+                        c_inf_re_all[fi][ia, ib] = c_inf_re_all[fi][ib, ia] = c_inf_c.real
+                        c_inf_im_all[fi][ia, ib] = c_inf_im_all[fi][ib, ia] = c_inf_c.imag
+                        za_list.append(za); zb_list.append(zb)
+                        cinf_re_list.append(c_inf_c.real); cinf_im_list.append(c_inf_c.imag); epsa_list.append(eps_asym)
                     task_meta.append((fi, gp_mode, pair_cursor, [(ia, ib) for (ia, ib, _, _, _, _) in pairs]))
                     pair_cursor += len(pairs)
 
@@ -2083,7 +2096,8 @@ class GPUFullWaveBackend:
             arr_plen = np.ascontiguousarray(task_pair_len, dtype=np.int32)
             arr_za = np.ascontiguousarray(za_list, dtype=np.float64)
             arr_zb = np.ascontiguousarray(zb_list, dtype=np.float64)
-            arr_cinf = np.ascontiguousarray(cinf_list, dtype=np.float64)
+            arr_cinf_re = np.ascontiguousarray(cinf_re_list, dtype=np.float64)
+            arr_cinf_im = np.ascontiguousarray(cinf_im_list, dtype=np.float64)
             arr_epsa = np.ascontiguousarray(epsa_list, dtype=np.float64)
             all_out_re = np.empty((pair_cursor, self.n_grid), dtype=np.float64)
             all_out_im = np.empty((pair_cursor, self.n_grid), dtype=np.float64)
@@ -2104,7 +2118,7 @@ class GPUFullWaveBackend:
                 arr_s.ctypes.data_as(_dp), arr_ds.ctypes.data_as(_dp),
                 arr_poff.ctypes.data_as(_ip), arr_plen.ctypes.data_as(_ip),
                 arr_za.ctypes.data_as(_dp), arr_zb.ctypes.data_as(_dp),
-                arr_cinf.ctypes.data_as(_dp), arr_epsa.ctypes.data_as(_dp),
+                arr_cinf_re.ctypes.data_as(_dp), arr_cinf_im.ctypes.data_as(_dp), arr_epsa.ctypes.data_as(_dp),
                 all_out_re.ctypes.data_as(_dp), all_out_im.ctypes.data_as(_dp),
                 self.green_workers,
             )
@@ -2121,7 +2135,7 @@ class GPUFullWaveBackend:
                 f_eff = max(float(freq_hz), 1e3)
                 w = 2.0 * np.pi * f_eff
                 for z_tail, pairs in ga_groups.items():
-                    kr, dk = green._build_contour(w, z_tail)
+                    kr, dk = green._build_contour(w, z_tail, rho_max=rho_max_g)
                     n_kr = len(kr)
                     task_w.append(w); task_mode.append(0)
                     task_kr_off.append(kr_cursor); task_kr_len.append(n_kr)
@@ -2135,7 +2149,7 @@ class GPUFullWaveBackend:
                     pair_cursor += len(pairs)
 
                 for (z_tail, k_hi), pairs in gp_groups.items():
-                    kr_b, dk_b = green._build_contour(w, z_tail)
+                    kr_b, dk_b = green._build_contour(w, z_tail, rho_max=rho_max_g)
                     k_end = float(np.real(kr_b[-1]))
                     if k_hi > k_end * 1.15:
                         if not hasattr(self, "_gl40"):
@@ -2228,7 +2242,11 @@ class GPUFullWaveBackend:
                 f_eff, self.R_vec_h, self.sigma_vec_h, self.w_arr_h, self.t_arr_h,
                 is_via_h, self.tb_mask_h, self.side_mask_h, use_half_skin=bool(self.use_half_skin),
             )
-            pkgs.append((f_eff, w, kA, r_eff_h, x_eff_h, ga_re_all[fi], ga_im_all[fi], gp_re_all[fi], gp_im_all[fi], c_inf_mat_base, k_pair_mat))
+            pkgs.append((
+                f_eff, w, kA, r_eff_h, x_eff_h,
+                ga_re_all[fi], ga_im_all[fi], gp_re_all[fi], gp_im_all[fi],
+                c_inf_re_all[fi], c_inf_im_all[fi], k_pair_mat,
+            ))
         return pkgs
 
     def solve_batch(self, freqs_batch: np.ndarray) -> np.ndarray:
@@ -2370,81 +2388,63 @@ def adaptive_aaa_sweep(
     tol: float = 5e-4,
 ) -> Tuple[np.ndarray, np.ndarray, dict]:
     """
-    Adaptively sample frequencies on freqs_target and interpolate full S-matrix via AAA rational fit.
-    solve_batch_fn(f_batch) returns complex S-matrix array of shape (len(f_batch), n_ports, n_ports).
+    P1-15: Unified Adaptive Frequency Sweep delegating directly to openpeec.afs.adaptive_frequency_sweep
+    (conjugate-symmetric Vector-AAA, causal RHP/Froissart pole guard, exact-sample honest QC).
+    Eliminates duplicate unguarded AAA implementations across solvers.
     """
-    n_tot = len(freqs_target)
-    if n_tot <= n_init:
-        S_all = solve_batch_fn(freqs_target)
-        return S_all, freqs_target, {"n_exact": n_tot, "converged": True, "max_diff": 0.0}
+    from .afs import adaptive_frequency_sweep
 
-    # Initial uniform indices spanning [0, n_tot - 1]
-    sampled_idx = sorted(set(np.linspace(0, n_tot - 1, n_init).round().astype(int).tolist()))
-    S_sampled_map = {}
+    freqs_arr = np.asarray(freqs_target, dtype=np.float64)
+    n_tot = len(freqs_arr)
+    if n_tot <= min(int(n_init), 6):
+        S_all = solve_batch_fn(freqs_arr)
+        from .postprocess import compute_raw_sparam_metrics
+        rm = compute_raw_sparam_metrics(S_all)
+        return S_all, freqs_arr, {
+            "n_exact": n_tot,
+            "converged": True,
+            "max_diff": 0.0,
+            "sv_raw_max": rm["sv_raw_max"],
+            "sv_interp_raw_max": rm["sv_raw_max"],
+            "rec_raw_max": rm["rec_raw_max"],
+            "rec_raw_abs": rm["rec_raw_abs"],
+            "n_clamped": 0,
+            "clamped_freq_indices": [],
+            "clamped_freqs_hz": [],
+            "n_rhp_poles": 0,
+            "afs_engine": "openpeec.afs",
+        }
 
-    f_init = freqs_target[sampled_idx]
-    S_init = solve_batch_fn(f_init)
-    n_ports = S_init.shape[1]
-    for idx, sval in zip(sampled_idx, S_init):
-        S_sampled_map[idx] = sval
-
-    prev_S_interp = None
-    max_diff = 1.0
-    for it in range(6):
-        s_idx = np.array(sorted(S_sampled_map.keys()), dtype=int)
-        z_s = freqs_target[s_idx]
-        f_s = np.array([S_sampled_map[i].ravel() for i in s_idx], dtype=np.complex128)
-
-        S_flat = barycentric_rational_fit(z_s, f_s, freqs_target)
-        S_interp = S_flat.reshape(n_tot, n_ports, n_ports)
-        # Pin exact solved points
-        for idx, sval in S_sampled_map.items():
-            S_interp[idx] = sval
-
-        if prev_S_interp is not None:
-            diff_curve = np.max(np.abs(S_interp - prev_S_interp).reshape(n_tot, -1), axis=1)
-            max_diff = float(np.max(diff_curve))
-            if max_diff < tol or len(S_sampled_map) >= max_samples:
-                return S_interp, z_s, {"n_exact": len(S_sampled_map), "converged": max_diff < tol, "max_diff": max_diff}
-
-            # Pick batch_add unsampled points with largest change (spaced out to avoid clustering on 1 point)
-            cand = np.argsort(diff_curve)[::-1]
-            new_idx = []
-            for ci in cand:
-                if ci in S_sampled_map:
-                    continue
-                if all(abs(ci - ni) >= 2 for ni in new_idx):
-                    new_idx.append(int(ci))
-                if len(new_idx) >= min(batch_add, max_samples - len(S_sampled_map)):
-                    break
-        else:
-            # First refinement: place points at midpoints where curvature/slope is largest
-            d2 = np.zeros(n_tot)
-            d2[1:-1] = np.linalg.norm((S_interp[2:] - 2 * S_interp[1:-1] + S_interp[:-2]).reshape(n_tot - 2, -1), axis=1)
-            cand = np.argsort(d2)[::-1]
-            new_idx = []
-            for ci in cand:
-                if ci in S_sampled_map:
-                    continue
-                if all(abs(ci - ni) >= 3 for ni in new_idx):
-                    new_idx.append(int(ci))
-                if len(new_idx) >= min(batch_add, max_samples - len(S_sampled_map)):
-                    break
-
-        if not new_idx:
-            break
-        prev_S_interp = S_interp
-        S_new = solve_batch_fn(freqs_target[new_idx])
-        for idx, sval in zip(new_idx, S_new):
-            S_sampled_map[idx] = sval
-
-    s_idx = np.array(sorted(S_sampled_map.keys()), dtype=int)
-    z_s = freqs_target[s_idx]
-    f_s = np.array([S_sampled_map[i].ravel() for i in s_idx], dtype=np.complex128)
-    S_interp = barycentric_rational_fit(z_s, f_s, freqs_target).reshape(n_tot, n_ports, n_ports)
-    for idx, sval in S_sampled_map.items():
-        S_interp[idx] = sval
-    return S_interp, z_s, {"n_exact": len(S_sampled_map), "converged": max_diff < tol, "max_diff": max_diff}
+    eff_init = min(max(4, int(n_init)), max(4, n_tot - 1), int(max_samples))
+    res = adaptive_frequency_sweep(
+        solve_one_freq=lambda f: solve_batch_fn(np.array([float(f)], dtype=np.float64))[0],
+        solve_batch_freq=solve_batch_fn,
+        freqs_out=freqs_arr,
+        tol=float(tol),
+        min_samples=min(eff_init + 1, int(max_samples), n_tot),
+        max_samples=min(int(max_samples), n_tot),
+        n_init=eff_init,
+        enforce_passivity=True,
+        enforce_reciprocity=True,
+    )
+    info = {
+        "n_exact": int(res["n_samples"]),
+        "n_samples": int(res["n_samples"]),
+        "sampled_freqs_ghz": [round(float(x / 1e9), 4) for x in res["sampled_freqs_hz"]],
+        "converged": bool(res["converged"]),
+        "max_diff": float(res["est_max_srms"]),
+        "est_max_srms": float(res["est_max_srms"]),
+        "sv_raw_max": float(res["sv_raw_max"]),
+        "sv_interp_raw_max": float(res["sv_interp_raw_max"]),
+        "rec_raw_max": float(res["rec_raw_max"]),
+        "rec_raw_abs": float(res["rec_raw_abs"]),
+        "n_clamped": int(res["n_clamped"]),
+        "clamped_freq_indices": list(res.get("clamped_freq_indices", [])),
+        "clamped_freqs_hz": list(res.get("clamped_freqs_hz", [])),
+        "n_rhp_poles": int(res.get("n_rhp_poles", 0)),
+        "afs_engine": "openpeec.afs",
+    }
+    return res["S"], res["sampled_freqs_hz"], info
 
 
 # ============================================================================
@@ -2475,20 +2475,35 @@ def solve_mesh_dense_gpu(
     v5_passivity: bool = True,
     z0: float = 50.0,
     allow_haca_fallback: bool = True,
+    accuracy: str = "standard",
+    haca_fallback_kw: Optional[Dict] = None,
 ) -> Dict:
     """Solve any single-device or compact PEEC mesh on GPU with V6.31 Dense Backend (auto FP64 H-ACA fallback on VRAM pressure, NEVER silent fp32!)."""
     t0 = time.perf_counter()
     freqs_hz = np.asarray(freqs_hz, dtype=np.float64)
-    # Defect 3: auto-enable use_half_skin=True for thick top RF metals (>= 1.5 um)
+    # P1-6: Always enable per-filament Kramers-Kronig half-skin by default (naturally returns 1.0+0j when 0.5*d/delta <= 0.15)
     if use_half_skin is None:
-        max_t_um = max((c.thickness_um for c in getattr(pp, "conductors", {}).values()), default=0.0)
-        use_half_skin = bool(max_t_um >= 1.5)
+        use_half_skin = True
+    acc_tier = str(accuracy or "standard").strip().lower()
+
+    def _build_haca_fb_kw() -> Dict:
+        # P0-5: Preserve full accuracy/high tolerances during Dense -> H-ACA internal fallback!
+        fb = dict(haca_fallback_kw or {})
+        fb.pop("z0", None)
+        fb.setdefault("n_threads", max(1, int(green_workers)))
+        fb.setdefault("use_half_skin", use_half_skin)
+        if acc_tier == "high":
+            fb.setdefault("aca_tol_z", 5e-5)
+            fb.setdefault("aca_tol_p", 5e-5)
+            fb.setdefault("gmres_tol", 5e-7)
+        return fb
+
     # Defect 3: forbid silent fp32 on multi-port circuits; warn if explicitly requested
     n_ports_est = len(port_defs) if port_defs else len(mesh.get("port_nodes", {}))
     if precision == "fp32" and n_ports_est >= 4:
         import warnings as _w
         _w.warn(
-            f"precision='fp32' on {n_ports_est}-port circuit risks passivity violation (sv_max > 1.0) and transient SPICE divergence; "
+            f"precision='fp32' on {n_ports_est}-port circuit risks passivity violation (sv_max > 1.0) and circuit simulation divergence; "
             f"upgrading to FP64 H-ACA or mixed precision is strongly recommended."
         )
     # Defect 3: proactive VRAM check -> seamlessly route to strictly-passive FP64 H-ACA instead of OOM or fp32!
@@ -2502,12 +2517,10 @@ def solve_mesh_dense_gpu(
             from .solver_haca import solve_mesh_haca_gpu
             cp.get_default_memory_pool().free_all_blocks()
             hres = solve_mesh_haca_gpu(
-                mesh, pp, freqs_hz, port_defs=port_defs,
-                z0=z0,
-                n_threads=max(1, int(green_workers)),
-                use_half_skin=use_half_skin,
+                mesh, pp, freqs_hz, port_defs=port_defs, z0=z0, **_build_haca_fb_kw()
             )
             hres["fallback_from_dense"] = f"VRAM est={est_gb:.2f}GB > free={free_gb:.2f}GB -> FP64 H-ACA"
+            hres["accuracy"] = acc_tier
             return hres
 
     from .green import NLayerGreen
@@ -2523,12 +2536,10 @@ def solve_mesh_dense_gpu(
         cp.get_default_memory_pool().free_all_blocks()
         from .solver_haca import solve_mesh_haca_gpu
         hres = solve_mesh_haca_gpu(
-            mesh, pp, freqs_hz, port_defs=port_defs,
-            z0=z0,
-            n_threads=max(1, int(green_workers)),
-            use_half_skin=use_half_skin,
+            mesh, pp, freqs_hz, port_defs=port_defs, z0=z0, **_build_haca_fb_kw()
         )
         hres["fallback_from_dense"] = "CUDA OOM in Dense init -> FP64 H-ACA"
+        hres["accuracy"] = acc_tier
         return hres
     n_freq = len(freqs_hz)
     try:
@@ -2539,7 +2550,7 @@ def solve_mesh_dense_gpu(
             sw_info = {"fast_sweep": True, **info}
         else:
             S_arr = backend.solve_batch(freqs_hz)
-            sw_info = {"fast_sweep": False, "n_exact": n_freq}
+            sw_info = {"fast_sweep": False, "n_exact": n_freq, "converged": True, "n_clamped": 0, "clamped_freq_indices": [], "clamped_freqs_hz": []}
     except cp.cuda.memory.OutOfMemoryError:
         if not allow_haca_fallback:
             raise
@@ -2547,25 +2558,32 @@ def solve_mesh_dense_gpu(
         cp.get_default_memory_pool().free_all_blocks()
         from .solver_haca import solve_mesh_haca_gpu
         hres = solve_mesh_haca_gpu(
-            mesh, pp, freqs_hz, port_defs=port_defs,
-            z0=z0,
-            n_threads=max(1, int(green_workers)),
-            use_half_skin=use_half_skin,
+            mesh, pp, freqs_hz, port_defs=port_defs, z0=z0, **_build_haca_fb_kw()
         )
         hres["fallback_from_dense"] = "CUDA OOM in Dense solve -> FP64 H-ACA"
+        hres["accuracy"] = acc_tier
         return hres
 
-    # P0-13: Compute honest raw pre-symmetrization reciprocity & passivity BEFORE symmetrizing!
+    # P0-13 & P1-15: Preserve honest pre-symmetrization & unclamped exact-sample metrics!
     from .postprocess import compute_raw_sparam_metrics
-    raw_m = compute_raw_sparam_metrics(S_arr)
-    for fi in range(n_freq):
-        S_arr[fi] = 0.5 * (S_arr[fi] + S_arr[fi].T)
+    if sw_info.get("fast_sweep") and "rec_raw_max" in sw_info:
+        raw_m = {
+            "sv_raw_max": float(sw_info["sv_raw_max"]),
+            "rec_raw_max": float(sw_info["rec_raw_max"]),
+            "rec_raw_abs": float(sw_info["rec_raw_abs"]),
+        }
+        n_clamped = int(sw_info.get("n_clamped", 0))
+    else:
+        raw_m = compute_raw_sparam_metrics(S_arr)
+        for fi in range(n_freq):
+            S_arr[fi] = 0.5 * (S_arr[fi] + S_arr[fi].T)
+        n_clamped = 0
 
     vram_gb = float(cp.get_default_memory_pool().total_bytes() / (1024.0 ** 3))
     cp.get_default_memory_pool().free_all_blocks()
     wall_s = time.perf_counter() - t0
     sv_max = max(float(np.max(np.linalg.svd(S_arr[k], compute_uv=False))) for k in range(n_freq))
-    return {
+    out_d = {
         "S": S_arr,
         "freqs_hz": freqs_hz,
         "port_names": backend.port_names,
@@ -2573,14 +2591,24 @@ def solve_mesh_dense_gpu(
         "n_filaments": backend.nf,
         "n_panels": backend.np_cnt,
         "n_ports": S_arr.shape[1],
-        "sv_max": round(sv_max, 6),
+        "n_exact_freqs": int(sw_info.get("n_exact", n_freq)),
+        "sv_max": float(sv_max),
         "sv_raw_max": raw_m["sv_raw_max"],
+        "sv_interp_raw_max": float(sw_info.get("sv_interp_raw_max", raw_m["sv_raw_max"])),
         "rec_max": raw_m["rec_raw_max"],
         "rec_raw_max": raw_m["rec_raw_max"],
         "rec_raw_abs": raw_m["rec_raw_abs"],
         "max_reciprocity": raw_m["rec_raw_max"],
+        "n_clamped": n_clamped,
+        "clamped_freq_indices": list(sw_info.get("clamped_freq_indices", [])),
+        "clamped_freqs_hz": list(sw_info.get("clamped_freqs_hz", [])),
+        "n_x_clamped": int(backend.timings.get("n_x_clamped", 0)),
         "peak_vram_gb": round(vram_gb, 4),
         "wall_s": round(wall_s, 3),
         "sweep_info": sw_info,
+        "accuracy": acc_tier,
         "timings": backend.timings,
     }
+    if sw_info.get("fast_sweep"):
+        out_d["afs_info"] = sw_info
+    return out_d

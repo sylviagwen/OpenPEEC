@@ -1,5 +1,5 @@
 """
-Unified Command-Line Interface for OpenPEEC v0.7.3.
+Unified Command-Line Interface for OpenPEEC v0.7.5.
 
 Subcommands:
   openpeec doctor              Environment, kernel ABI, GPU/CPU, and 1-second physics self-test
@@ -26,7 +26,7 @@ import time
 import traceback
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-__VERSION__ = "0.7.3"
+__VERSION__ = "0.7.5"
 
 
 class OpenPEECUserError(Exception):
@@ -217,22 +217,46 @@ def _configure_runtime_env(
 # Frequency, Port, and GDS Helpers
 # ---------------------------------------------------------------------------
 def _parse_single_freq_hz(token: str, default_unit: str = "G") -> float:
-    s = token.strip().upper().replace("HZ", "")
+    s = token.strip().upper()
     if not s:
         raise OpenPEECUserError(f"频率参数格式无效：'{token}'", hint="示例：--freq 0:90:1 或 --freq 0.1,1,10,50,90")
-    mult_map = {"": 1.0, "K": 1e3, "M": 1e6, "G": 1e9, "T": 1e12}
-    if s[-1] in mult_map and s[-1].isalpha():
-        unit = s[-1]
-        num_s = s[:-1]
-    else:
-        unit = default_unit
-        num_s = s
+    # Ordered suffix matching: full SI suffixes first (THZ/GHZ/MHZ/KHZ/HZ),
+    # then shorthand (T/G/M/K); explicit HZ strictly uses multiplier 1.0 (never default_unit)!
+    suffix_mults = (
+        ("THZ", 1e12),
+        ("GHZ", 1e9),
+        ("MHZ", 1e6),
+        ("KHZ", 1e3),
+        ("HZ", 1.0),
+        ("T", 1e12),
+        ("G", 1e9),
+        ("M", 1e6),
+        ("K", 1e3),
+    )
+    default_mult_map = {
+        "": 1.0, "HZ": 1.0,
+        "K": 1e3, "KHZ": 1e3,
+        "M": 1e6, "MHZ": 1e6,
+        "G": 1e9, "GHZ": 1e9,
+        "T": 1e12, "THZ": 1e12,
+    }
+    mult: Optional[float] = None
+    num_s = s
+    for suf, mval in suffix_mults:
+        if s.endswith(suf):
+            cand = s[:-len(suf)].strip()
+            if cand:
+                num_s = cand
+                mult = mval
+                break
+    if mult is None:
+        mult = default_mult_map.get((default_unit or "").strip().upper(), 1e9)
     try:
-        val = float(num_s) * mult_map[unit]
+        val = float(num_s) * mult
     except ValueError:
         raise OpenPEECUserError(
             f"无法解析频率值：'{token}'",
-            hint="支持单位 Hz/K/M/G（省略单位默认 GHz），例如 `--freq 0:50:1` 或 `--freq 0.1,1,10,50`。",
+            hint="支持单位 Hz/kHz/MHz/GHz/THz（或 K/M/G/T；省略单位默认 GHz），例如 `--freq 0:50:1` 或 `--freq 1Hz:10Hz:1Hz`。",
         )
     if val < 0.0 or not math.isfinite(val):
         raise OpenPEECUserError(f"频率不能为负数或非有限数：{token}")
@@ -246,7 +270,7 @@ def parse_freq_args(
     nfreq: Optional[int],
 ) -> Tuple[Any, str]:
     """
-    Parse frequency specification arguments into sorted unique numpy float64 Hz array.
+    Parse CLI frequency arguments into sorted unique numpy float64 Hz array.
     Supports:
       - --freq 0:90:1           (start:stop:step in GHz -> 0, 1, ..., 90 GHz)
       - --freq 0:90G:1G         (explicit units)
@@ -279,9 +303,11 @@ def parse_freq_args(
             if f1 < f0:
                 raise OpenPEECUserError(f"终止频率 ({parts[1]}) 必须 >= 起始频率 ({parts[0]})。")
             n_steps = int(math.floor((f1 - f0) / step + 1e-9))
+            if n_steps + 1 > 20001:
+                raise OpenPEECUserError(f"频点数过多 ({n_steps + 1})，请增大步进（如 `--freq 0:90:0.5`）。")
             freqs = f0 + np.arange(n_steps + 1, dtype=np.float64) * step
-            if len(freqs) == 0 or abs(freqs[-1] - f1) > 1e-6 * max(step, 1.0):
-                if freqs[-1] < f1 - 1e-6 * step:
+            if len(freqs) == 0 or abs(freqs[-1] - f1) > 1e-6 * step:
+                if len(freqs) == 0 or freqs[-1] < f1 - 1e-6 * step:
                     freqs = np.append(freqs, f1)
             if len(freqs) > 20001:
                 raise OpenPEECUserError(f"频点数过多 ({len(freqs)})，请增大步进（如 `--freq 0:90:0.5`）。")
@@ -325,7 +351,7 @@ def parse_freq_args(
 
 def parse_cli_port_specs(port_args: Optional[List[str]], ports_str: Optional[List[str]]) -> Optional[List[str]]:
     """
-    Parse repeatable `-p/--port` and `--ports` arguments into a port specification list.
+    Parse repeatable `-p/--port` and `--ports` arguments into port spec list.
     Supports:
       - `-p p1=RFIN:GND -p p2=RFOUT:GND`
       - `-p P1=RFIN:GN,GS` (multi-pin ground reference preserved intact!)
@@ -373,7 +399,7 @@ def _validate_and_load_inputs(
     if not os.path.isfile(proc_path):
         raise OpenPEECUserError(
             f"找不到工艺栈 .proc 文件：{proc_path}",
-            hint="请通过 `--proc <path/to/process.proc>` 指定有效的纯文本 .proc 工艺栈文件。",
+            hint="请通过 `--proc <path/to/process.proc>` 指定有效的纯文本 .proc 文件。",
         )
     for df in (def_files or []):
         if not os.path.isfile(df):
@@ -441,7 +467,7 @@ def _validate_and_load_inputs(
     return lib, chosen, pp
 
 
-def _collect_gds_labels_with_layers(top_cell, pp) -> Dict[str, Dict[str, Any]]:
+def _collect_gds_labels_with_layers(top_cell, pp, unit_to_um: float = 1.0) -> Dict[str, Dict[str, Any]]:
     """Collect text labels in top cell (plus 1-level refs if top has none) mapped to .proc layer names."""
     cond_l_to_name: Dict[int, str] = {}
     cond_ldt_to_name: Dict[Tuple[int, int], str] = {}
@@ -476,7 +502,7 @@ def _collect_gds_labels_with_layers(top_cell, pp) -> Dict[str, Dict[str, Any]]:
         if txt not in out:
             out[txt] = {
                 "name": txt,
-                "xy_um": (round(float(lb.origin[0]), 2), round(float(lb.origin[1]), 2)),
+                "xy_um": (round(float(lb.origin[0]) * unit_to_um, 2), round(float(lb.origin[1]) * unit_to_um, 2)),
                 "layer_num": int(lb.layer),
                 "texttype": int(lb.texttype),
                 "layer_name": _layer_label(int(lb.layer), int(lb.texttype)),
@@ -599,6 +625,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     from . import __version__, HAS_CUPY, device_summary, kernel_status, detect_abi_tag
     from ._kernels import detect_glibc_version
 
+    if (args.device or "").lower() == "gpu" and not HAS_CUPY:
+        raise OpenPEECUserError(
+            "已指定 `--device gpu`，但当前 Python 环境的 CuPy/CUDA 运行时不可用（禁止静默回退 CPU）。",
+            hint="请确认在支持 CUDA/CuPy 的虚拟环境中运行，或改用 `--device auto` / `--device cpu`。",
+            exit_code=2,
+        )
+
     dinfo = device_summary()
     kstat = kernel_status()
     root_pct, root_free = _root_disk_pct()
@@ -631,7 +664,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         if not ks["loaded"]:
             all_k_ok = False
         detail = ks["path"] if ks["loaded"] else (ks["error"] or "missing")
-        print(f"    [{tag}] {kname:<14s} -> {detail}", flush=True)
+        abi_s = f" (ABI v{ks['abi_version']})" if ks.get("abi_version") is not None else ""
+        print(f"    [{tag}] {kname:<14s} -> {detail}{abi_s}", flush=True)
 
     if not all_k_ok:
         print("[FAIL] C++ 内核未全部就绪，请检查 prebuilt 目录或运行 `bash openpeec/kernels/build.sh`。", flush=True)
@@ -718,8 +752,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 def cmd_check(args: argparse.Namespace) -> int:
     _configure_runtime_env(device="cpu", threads=args.threads, quiet=True)
     lib, top, pp = _validate_and_load_inputs(args.gds, args.proc, args.definitions_file, args.top)
+    unit_to_um = float(lib.unit) / 1e-6
     port_specs = parse_cli_port_specs(args.port, args.ports)
-    label_map = _collect_gds_labels_with_layers(top, pp)
+    label_map = _collect_gds_labels_with_layers(top, pp, unit_to_um=unit_to_um)
 
     from .precheck import precheck
     from .router import inspect_gds
@@ -728,9 +763,11 @@ def cmd_check(args: argparse.Namespace) -> int:
         args.gds, pp, ports=port_specs, cell_name=top.name,
         def_files=args.definitions_file or [],
         out_clean_gds=args.clean_gds, verbose=False,
+        gds_lib=lib,
     )
     info = inspect_gds(
         args.gds, pp, cell_name=top.name, port_defs=port_specs,
+        gds_lib=lib,
     )
 
     # Estimate target engine & resources (reflecting actual host GPU availability via nvidia-smi)
@@ -811,7 +848,7 @@ def cmd_check(args: argparse.Namespace) -> int:
 
     if args.json:
         payload = rep.to_dict()
-        payload["inspect"] = {k: v for k, v in info.items() if k != "_disc"}
+        payload["inspect"] = {k: v for k, v in info.items() if k not in ("_disc", "_lib")}
         payload["recommended_engine"] = rec_route
         payload["estimated_memory"] = mem_est
         payload["estimated_time"] = time_est
@@ -841,7 +878,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     )
     freqs_hz, freq_desc = parse_freq_args(args.freq, args.fmin, args.fmax, args.nfreq)
     lib, top, pp = _validate_and_load_inputs(args.gds, args.proc, args.definitions_file, args.top)
-    label_map = _collect_gds_labels_with_layers(top, pp)
+    unit_to_um = float(lib.unit) / 1e-6
+    label_map = _collect_gds_labels_with_layers(top, pp, unit_to_um=unit_to_um)
 
     explicit_ports = parse_cli_port_specs(args.port, args.ports)
     if explicit_ports:
@@ -867,6 +905,14 @@ def cmd_run(args: argparse.Namespace) -> int:
     from .postprocess import audit_sparams
     from .solver_dense import parse_port_specs
 
+    # P1-27: Never silently fall back to CPU when the user explicitly requests `--device gpu`
+    if (args.device or "").lower() == "gpu" and not HAS_CUPY:
+        raise OpenPEECUserError(
+            "已指定 `--device gpu`，但当前 Python 环境的 CuPy/CUDA 运行时不可用（禁止静默回退 CPU）。",
+            hint="请确认在支持 CUDA/CuPy 的虚拟环境中运行，或改用 `--device auto` / `--device cpu`。",
+            exit_code=2,
+        )
+
     if args.mode == "fmm" and not HAS_CUPY:
         raise OpenPEECUserError(
             FMM_GPU_REQUIRED_MSG,
@@ -874,11 +920,12 @@ def cmd_run(args: argparse.Namespace) -> int:
             exit_code=2,
         )
 
-    # Pre-solve Precheck Gate
+    # Pre-solve Precheck Gate (reuses already-parsed gds_lib -> 1 GDS parse total!)
     if not args.skip_check:
         rep = precheck(
             args.gds, pp, ports=port_defs, cell_name=top.name,
             def_files=args.definitions_file or [], verbose=False,
+            gds_lib=lib,
         )
         if rep.status == "BLOCKER":
             blk_txt = "\n".join(f"  [X] {b}" for b in rep.blockers)
@@ -915,11 +962,13 @@ def cmd_run(args: argparse.Namespace) -> int:
     # Dry-run mode: precheck + mesh + topology audit + resource estimate, no solve
     if args.dry_run:
         t_m0 = time.perf_counter()
-        info = inspect_gds(args.gds, pp, cell_name=top.name, port_defs=port_defs)
+        info = inspect_gds(args.gds, pp, cell_name=top.name, port_defs=port_defs, gds_lib=lib)
         mesh_kw: Dict[str, Any] = {"rf_adaptive_refine": True, "f_max_hz": float(max(freqs_hz))}
+        if getattr(args, "equipotential_ports", False):
+            mesh_kw["uniform_sources"] = False
         if any(c.thickness_um >= 1.5 for c in pp.conductors.values()):
             mesh_kw["adaptive_lanes"] = True
-        mesh = build_gds_mesh(args.gds, top.name, pp, port_defs=port_defs, **mesh_kw)
+        mesh = build_gds_mesh(args.gds, top.name, pp, port_defs=port_defs, gds_lib=lib, **mesh_kw)
         dt_mesh = time.perf_counter() - t_m0
 
         # Validate port specs against meshed port_nodes
@@ -975,12 +1024,15 @@ def cmd_run(args: argparse.Namespace) -> int:
             parsed_proc=pp,
             mode=args.mode,
             accuracy=getattr(args, "accuracy", "standard"),
+            mesh_kw=({"uniform_sources": False} if getattr(args, "equipotential_ports", False) else None),
             z0=float(args.z0),
             afs=use_afs,
+            fast_sweep=use_afs,
             green_workers=eff_threads,
             n_threads=eff_threads,
             out_snp=args.out,
             verbose=(not args.quiet),
+            gds_lib=lib,
         )
     except KeyError as exc:
         raise OpenPEECUserError(
@@ -990,15 +1042,19 @@ def cmd_run(args: argparse.Namespace) -> int:
     except RuntimeError as exc:
         raise OpenPEECUserError(str(exc), exit_code=2)
 
-    # Post-mesh topology summary & Post-solve QA card (P0-13 honest pre-symmetrization & unclamped QC)
-    topo = res.get("gds_stats", {}).get("topology_audit", {})
-    qa = audit_sparams(freqs_hz, res["S"], ref_snp_path=args.ref_snp, solver_res=res)
+    # Post-mesh topology summary & Post-solve QA card (P0-13 + P0-10 honest pre-symmetrization, unclamped & topology QC)
+    gds_stats = res.get("gds_stats", {}) or {}
+    topo = gds_stats.get("topology_audit", {}) or {}
+    mesh_val = gds_stats.get("mesh_validation", {}) or {}
+    seam_st = gds_stats.get("seam_stitch_stats", {}) or {}
+    qa = audit_sparams(freqs_hz, res["S"], ref_snp_path=args.ref_snp, solver_res=res, z0=float(args.z0))
     n_p = int(res["S"].shape[1])
     port_names = res.get("port_names") or [f"P{i+1}" for i in range(n_p)]
     peak_ram = float(res.get("peak_ram_gb") or (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024.0 * 1024.0)))
     peak_vram = float(res.get("peak_vram_gb", res.get("global_peak_vram_gb", 0.0)) or 0.0)
     gmres_res = res.get("gmres_max_res", res.get("max_gmres_rel_res", res.get("gmres_max_rel_res", res.get("max_rel_res"))))
     afs_info = res.get("afs_info")
+    sw_info = res.get("sweep_info") or {}
     total_wall = time.perf_counter() - t_wall0
 
     # Warn gently if output filename extension .sNp doesn't match n_ports
@@ -1010,20 +1066,86 @@ def cmd_run(args: argparse.Namespace) -> int:
         )
 
     has_explicit_ref = bool(port_defs) and all(":" in str(p) for p in port_defs)
+    allow_nonpassive_unref = bool(getattr(args, "allow_nonpassive_unreferenced", False))
     sv_raw_max = float(qa.get("sv_raw_max", qa["sv_max"]))
     rec_raw_max = float(qa.get("rec_raw_max", qa["rec_max"]))
     rec_raw_abs = float(qa.get("rec_raw_abs", 0.0))
     n_clamped = int(qa.get("n_clamped", 0))
+    clamped_idx = list(qa.get("clamped_freq_indices", []))
     afs_conv = bool(qa.get("afs_converged", True))
+    n_open_ports = max(
+        int(topo.get("n_open_ports", 0) or 0),
+        len(mesh_val.get("open_ports", []) or []),
+        len(mesh_val.get("missing_ports", []) or []),
+    )
+    n_seam_failed = int(seam_st.get("n_failed", 0) or 0)
+    n_air_bridges = max(
+        int(topo.get("n_air_bridges", 0) or 0),
+        int(mesh_val.get("air_bridges", 0) or 0),
+    )
+    mesh_valid = bool(mesh_val.get("valid", True)) if mesh_val else True
+    if n_air_bridges > 0:
+        mesh_valid = False
     qa_failures: List[str] = []
+    qa_notices: List[str] = []
     if not qa.get("all_finite", True):
         qa_failures.append("NON-FINITE S-parameters (NaN/Inf detected)")
-    if afs_info and not afs_conv:
-        qa_failures.append(f"AFS did NOT converge (est_max_srms={afs_info.get('est_max_srms')})")
-    if has_explicit_ref and (not math.isfinite(sv_raw_max) or sv_raw_max > 1.005):
-        qa_failures.append(f"Exact-sample passivity violation on explicit-ref ports: sv_raw_max={sv_raw_max:.6f} > 1.005")
+    if (afs_info or sw_info.get("fast_sweep")) and not afs_conv:
+        est_e = (afs_info or sw_info).get("est_max_srms", (afs_info or sw_info).get("max_diff"))
+        n_s_used = (afs_info or sw_info).get("n_samples", (afs_info or sw_info).get("n_exact"))
+        qa_failures.append(
+            f"AFS/AAA interpolation hit budget without converging (n_samples={n_s_used}, est_max_srms={est_e}); "
+            "interpolated curve may miss narrowband resonances or fabricate false notches — re-run with --no-afs or increase AFS budget"
+        )
+    if (not math.isfinite(sv_raw_max)) or sv_raw_max > 1.005:
+        if has_explicit_ref:
+            qa_failures.append(f"Exact-sample passivity violation on explicit-ref ports: sv_raw_max={sv_raw_max:.12g} > 1.005")
+        else:
+            unref_msg = (
+                f"Unreferenced single-ended port(s) without ':ref' exhibit sv_raw_max={sv_raw_max:.12g} > 1.005 "
+                "(physical return-path-to-infinity effect on unreferenced ports; may inject non-passive gain in circuit simulation)"
+            )
+            if allow_nonpassive_unref:
+                qa_notices.append(unref_msg + " [allowed via --allow-nonpassive-unreferenced]")
+            else:
+                qa_failures.append(
+                    unref_msg + "; add explicit ':ref' ground return or pass --allow-nonpassive-unreferenced"
+                )
     if (not math.isfinite(rec_raw_max)) or rec_raw_max > 1e-2:
         qa_failures.append(f"Raw reciprocity violation before symmetrization: rec_raw_max={rec_raw_max:.3e} > 1e-2")
+    sv_interp_raw_val = qa.get("sv_interp_raw_max")
+    sv_interp_spike = False
+    if (afs_info or sw_info.get("fast_sweep")) and sv_interp_raw_val is not None:
+        sv_i_f = float(sv_interp_raw_val)
+        # B1: Unconditional interpolated passivity ceiling (> 1.005); --allow-nonpassive-unreferenced never relaxes this.
+        if (not math.isfinite(sv_i_f)) or sv_i_f > 1.005:
+            sv_interp_spike = True
+    if n_clamped > 0 or sv_interp_spike:
+        qa_failures.append(
+            f"AFS interpolation passivity violation / clamping detected "
+            f"(sv_interp_raw_max={sv_interp_raw_val}, n_clamped={n_clamped}, indices={clamped_idx[:8]}) — "
+            "risk of spurious notches; re-run with --no-afs (direct sweep) or increase AFS sample budget"
+        )
+    if res.get("gmres_converged") is False:
+        qa_failures.append(f"Iterative GMRES did NOT converge (max_res={gmres_res}, tol={res.get('gmres_tol')})")
+    if not mesh_valid:
+        qa_failures.append(
+            f"Mesh topological validation failed (valid=False, air_bridges={n_air_bridges}, "
+            f"disconnected={mesh_val.get('disconnected_ports', [])}, "
+            f"shorted={mesh_val.get('shorted_ports', [])}, isolated_port_comp={mesh_val.get('isolated_port_components', [])})"
+        )
+    if n_air_bridges > 0:
+        qa_failures.append(
+            f"Mesh air-bridge violation: {n_air_bridges} horizontal filament(s) crossed outside raw metal polygons "
+            f"(by_layer={topo.get('air_bridges_by_layer', mesh_val.get('air_bridges_by_layer', {}))})"
+        )
+    if n_open_ports > 0:
+        qa_failures.append(
+            f"Open/disconnected port(s) detected: n_open_ports={n_open_ports} "
+            f"(open={mesh_val.get('open_ports', [])}, missing={mesh_val.get('missing_ports', [])})"
+        )
+    if n_seam_failed > 0:
+        qa_failures.append(f"Mesh seam stitching failed on {n_seam_failed} junction(s)")
 
     print("", flush=True)
     print(f"================ OpenPEEC {__version__} 质检汇总卡 / QA Summary ================", flush=True)
@@ -1031,17 +1153,27 @@ def cmd_run(args: argparse.Namespace) -> int:
     print(f"  端口顺序    : {n_p} ports -> " + ", ".join(f"P{i+1}={p}" for i, p in enumerate(port_names)), flush=True)
     freq_line = f"{len(freqs_hz)} pts ({freqs_hz[0]/1e9:g}–{freqs_hz[-1]/1e9:g} GHz)"
     if afs_info:
-        n_samp = len(afs_info.get("sampled_freqs_ghz", []))
+        n_samp = len(afs_info.get("sampled_freqs_ghz", [])) or int(afs_info.get("n_samples", afs_info.get("n_exact", 0)))
         freq_line += f" [AFS: {n_samp} exact solves, converged={afs_conv}, n_clamped={n_clamped}]"
+    else:
+        n_ex_d = int(res.get("n_exact_freqs", len(freqs_hz)))
+        freq_line += f" [Direct: {n_ex_d}/{len(freqs_hz)} exact solves]"
     print(f"  频点网格    : {freq_line} | Z0 = {args.z0:g} Ohm", flush=True)
     print(f"  求解引擎    : {res.get('route_selected', '?')} ({res.get('sub_route', '?')}) | accuracy={res.get('accuracy', 'standard')} | device={res.get('device_used', 'cpu')}", flush=True)
-    if topo:
+    if topo or mesh_val or seam_st:
         print(
-            f"  拓扑门禁    : air_bridges={topo.get('n_air_bridges', 0)} | "
-            f"broken_bridges={len(topo.get('gnd_detour_warnings', []))} | open_ports={topo.get('n_open_ports', 0)}",
+            f"  拓扑门禁    : mesh_valid={mesh_valid} | air_bridges={n_air_bridges} | "
+            f"broken_bridges={len(topo.get('gnd_detour_warnings', []))} | open_ports={n_open_ports} | seam_failed={n_seam_failed}",
             flush=True,
         )
-    sv_tag = "PASS" if (math.isfinite(sv_raw_max) and sv_raw_max <= 1.005) else "CHECK"
+    if math.isfinite(sv_raw_max) and sv_raw_max <= 1.0001:
+        sv_tag = "PASS"
+    elif math.isfinite(sv_raw_max) and sv_raw_max <= 1.005:
+        sv_tag = "WARN"
+    elif (not has_explicit_ref) and allow_nonpassive_unref:
+        sv_tag = "UNREF_WARN"
+    else:
+        sv_tag = "FAIL"
     res_str = f" | max_res={float(gmres_res):.2e}" if gmres_res is not None else ""
     interp_str = (
         f" | sv_interp_raw={qa['sv_interp_raw_max']:.6f} (n_clamped={n_clamped})"
@@ -1052,9 +1184,27 @@ def cmd_run(args: argparse.Namespace) -> int:
         f"(abs={rec_raw_abs:.2e}){interp_str}{res_str}",
         flush=True,
     )
+    for nmsg in qa_notices:
+        print(f"  [PASSIVITY WARN] : {nmsg}", flush=True)
+    diag_bits: List[str] = []
+    if "op_err_est" in res and res["op_err_est"] is not None:
+        diag_bits.append(f"op_err_est={float(res['op_err_est']):.2e}")
+    if "n_x_clamped" in res:
+        diag_bits.append(f"n_x_clamped={int(res['n_x_clamped'])}")
+    if "aca_max_rank_used" in res:
+        diag_bits.append(f"aca_max_rank={int(res['aca_max_rank_used'])} (sat={int(res.get('aca_n_rank_saturated', 0))})")
+    if "kh_max" in res:
+        diag_bits.append(f"kh_max={float(res['kh_max']):.2f} (p={int(res.get('p_ord_used', res.get('p_ord', 4)))})")
+    if diag_bits:
+        print("  算子自检    : " + " | ".join(diag_bits), flush=True)
     if "rms_all" in qa:
         ov_s = f" ({qa['n_overlap_freqs']} overlap pts)" if "n_overlap_freqs" in qa else ""
         print(f"  参考对标    : S-RMS={qa['rms_all']*100:.2f}% | max|dS|={qa['max_all']*100:.2f}%{ov_s}", flush=True)
+    elif qa.get("ref_overlap_ok") is False:
+        print(
+            f"  参考对标    : [WARN] 频段无重叠 (n_overlap_freqs=0) — {qa.get('ref_overlap_warning', '仿真与参考频段无重叠，未计算 S-RMS')}",
+            flush=True,
+        )
     print(f"  资源与耗时  : peak_RAM={peak_ram:.2f} GB | peak_VRAM={peak_vram:.2f} GB | wall={total_wall:.2f} s", flush=True)
     if qa_failures:
         for msg in qa_failures:
@@ -1148,7 +1298,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--proc", required=True, help="纯文本 .proc 工艺栈路径")
     p_run.add_argument("-o", "--out", default=None, help="输出 Touchstone .sNp 路径（--dry-run 时可省略）")
     p_run.add_argument("--top", default=None, help="顶层 Cell 名（省略则自动识别）")
-    p_run.add_argument("--freq", default=None, help="频点规格：start:stop:step（如 0:90:1）或列表（如 0.1,1,10,50）；默认 0:50:1 GHz")
+    p_run.add_argument("--freq", default=None, help="频点设置：start:stop:step（如 0:90:1，默认 GHz，支持 Hz/kHz/MHz/GHz/THz 显式单位）或列表（如 1Hz,500MHz,10GHz）；默认 0:50:1 GHz")
     p_run.add_argument("--fmin", type=float, default=None, help="起始频率 (GHz)")
     p_run.add_argument("--fmax", type=float, default=None, help="终止频率 (GHz)")
     p_run.add_argument("--nfreq", type=int, default=None, help="均匀频点总数")
@@ -1160,9 +1310,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--device", choices=["auto", "gpu", "cpu"], default="auto", help="计算设备（默认 auto）")
     p_run.add_argument("--threads", type=int, default=None, help="OpenMP 线程数（默认礼貌限核：<=32核用4，>=64核用8）")
     p_run.add_argument("--no-afs", action="store_true", help="关闭自动 Passive AFS（逐频点直接求解）")
+    p_run.add_argument("--equipotential-ports", action="store_true", help="宽边端口使用等电位边界条件；默认采用均匀电流密度宽边端口边界条件")
     p_run.add_argument("--afs", action="store_true", help="强制开启 Passive AFS（当频点数 > 6）")
     p_run.add_argument("--dry-run", action="store_true", help="仅跑体检 + 建网 + 拓扑审计并输出自由度/资源预估，不求解")
     p_run.add_argument("--skip-check", action="store_true", help="跳过求解前 precheck 阻断门禁")
+    p_run.add_argument(
+        "--allow-nonpassive-unreferenced", action="store_true",
+        help="允许无显式 ':ref' 地参考单端口出现 sv_raw > 1.005 而不返回退出码 3（仍打印物理告警）",
+    )
     p_run.add_argument("--z0", type=float, default=50.0, help="端口参考阻抗 Ohm（默认 50）")
     p_run.add_argument("--ref-snp", default=None, help="可选：参考 Touchstone .sNp 文件路径（求解后自动计算 S-RMS 对比）")
     p_run.add_argument("-q", "--quiet", action="store_true", help="精简日志输出")

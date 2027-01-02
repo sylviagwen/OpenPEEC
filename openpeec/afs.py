@@ -60,7 +60,8 @@ def enforce_strict_passivity_reciprocity(
     enforce_reciprocity: bool = True,
     enforce_passivity: bool = True,
     protected_indices: Optional[Sequence[int]] = None,
-) -> Tuple[np.ndarray, int, float, float]:
+    return_clamped_indices: bool = False,
+):
     """
     Symmetrize and optionally clamp interpolated frequencies to sigma_max(S) <= max_sv.
     P0-13 rule: frequencies listed in `protected_indices` (exact EM solved samples) are
@@ -71,6 +72,7 @@ def enforce_strict_passivity_reciprocity(
     prot = set(int(i) for i in (protected_indices or ()))
     S_out = np.empty_like(S)
     n_clamped = 0
+    clamped_indices: List[int] = []
     sv_max_out = 0.0
     rec_max_out = 0.0
     for k in range(nf):
@@ -79,6 +81,7 @@ def enforce_strict_passivity_reciprocity(
         sv0 = float(sv[0]) if len(sv) > 0 else 0.0
         if enforce_passivity and (k not in prot) and sv0 > max_sv:
             n_clamped += 1
+            clamped_indices.append(int(k))
             sv_c = np.minimum(sv, max_sv)
             Sk = (U * sv_c[None, :]) @ Vh
             if enforce_reciprocity:
@@ -87,6 +90,8 @@ def enforce_strict_passivity_reciprocity(
         sv_max_out = max(sv_max_out, sv0)
         rec_max_out = max(rec_max_out, float(np.max(np.abs(Sk - Sk.T))))
         S_out[k] = Sk
+    if return_clamped_indices:
+        return S_out, n_clamped, sv_max_out, rec_max_out, clamped_indices
     return S_out, n_clamped, sv_max_out, rec_max_out
 
 
@@ -234,6 +239,18 @@ def _fit_conjsym_vector_aaa(
         res_rem = np.linalg.norm(C_pred_rem - C_rem, axis=1)
         fit_max = float(np.max(res_rem)) if len(res_rem) else 0.0
         poles = _barycentric_poles(z_sup, w_sup)
+        pole_res = np.zeros(len(poles), dtype=np.float64)
+        if len(poles) > 0:
+            c_scale = max(float(np.max(np.linalg.norm(C_sup, axis=1))), 1e-15)
+            for pi_k, pk in enumerate(poles):
+                dp = pk - z_sup
+                if np.any(np.abs(dp) < 1e-14):
+                    pole_res[pi_k] = 0.0
+                    continue
+                inv_dp = 1.0 / dp
+                num_v = (w_sup * inv_dp) @ C_sup
+                den_d = -np.sum(w_sup * (inv_dp * inv_dp))
+                pole_res[pi_k] = float(np.linalg.norm(num_v) / (max(abs(den_d), 1e-30) * c_scale))
 
         def _make_eval(zs, ws, cs, ur):
             def _ev(f_hz: np.ndarray) -> np.ndarray:
@@ -250,6 +267,7 @@ def _fit_conjsym_vector_aaa(
             "U_r": U_r,
             "fit_max_frob": fit_max,
             "poles": poles,
+            "pole_res": pole_res,
             "eval_V": _make_eval(z_sup.copy(), w_sup.copy(), C_sup.copy(), U_r),
         })
 
@@ -270,36 +288,81 @@ def _select_dual_models(
     P: int,
     w_pack: np.ndarray,
     f_scale: float,
+    iu: Optional[np.ndarray] = None,
+    ju: Optional[np.ndarray] = None,
+    tol: float = 1e-3,
+    n_total_samples: int = 0,
+    sv_base: float = 1.0,
 ) -> Tuple[Tuple, Tuple]:
     """
-    Rank candidate Vector-AAA models with physical passivity & Froissart-doublet guards,
-    returning (best_model_tuple, second_distinct_model_tuple) for dual-model error estimation.
+    Rank candidate Vector-AAA models with:
+      1) Exact matrix passivity check (singular values for P <= 12) + Frobenius/entry caps
+      2) Causal LHP pole & near-axis Froissart-doublet rejection (P1-15 + high-Q guard)
+      3) Parsimony (Occam) penalty preventing overfit q_sup=2*(m-1) models with 0 DOF
+         from beating clean lower-order models that leave >= 2 validation samples
+    Returning (best_model_tuple, second_distinct_model_tuple) for dual-model error estimation.
     """
-    frob_cap = 1.05 * math.sqrt(P)
-    entry_cap = 1.08
+    sv_ref = max(1.0, float(sv_base))
+    frob_cap = max(1.05, sv_ref + 0.05) * math.sqrt(P)
+    entry_cap = max(1.04, sv_ref + 0.04)
+    sv_cap = sv_ref + 0.015
     x_min = float(freqs_eval[0]) / f_scale
     x_max = float(freqs_eval[-1]) / f_scale
+    check_exact_sv = (iu is not None and ju is not None and P <= 12)
 
     scored = []
     for idx, mod in enumerate(models):
         V_ev = mod["eval_V"](freqs_eval)
         if not np.all(np.isfinite(V_ev)):
-            scored.append((1e9, True, 1e9, 1e9, idx, mod, V_ev))
+            scored.append((1e9, True, 1e9, 1e9, idx, mod, V_ev, 0, 0))
             continue
         fnorms = np.linalg.norm(V_ev, axis=1)
         max_fnorm = float(np.max(fnorms))
         max_entry = float(np.max(np.abs(V_ev) / w_pack[None, :]))
-        poles = mod["poles"]
+        max_sv_ev = max_entry
+        if check_exact_sv:
+            S_ev = _unpack_sym_s(V_ev, P, iu, ju, w_pack)
+            sv_all = np.linalg.svd(S_ev, compute_uv=False)
+            max_sv_ev = float(np.max(sv_all)) if sv_all.size else max_entry
+        poles_raw = mod["poles"]
+        p_res = mod.get("pole_res")
+        # Filter cancelled zero-residue nullspace Froissart poles (|Res| < 1e-6) so exact low-order
+        # rational networks do not falsely flag higher-order validation models as RHP-unstable!
+        if p_res is not None and len(p_res) == len(poles_raw):
+            poles = poles_raw[p_res > 1e-6]
+        else:
+            poles = poles_raw
         in_band = (poles.imag >= max(0.0, x_min - 0.05)) & (poles.imag <= x_max + 0.05)
         min_re = float(np.min(np.abs(poles[in_band].real))) if np.any(in_band) else 1.0
-        bad = (max_fnorm > frob_cap) or (max_entry > entry_cap) or (min_re < 1e-5)
+        # P1-15 + high-Q causal LHP pole & Froissart-doublet guards
+        near_rhp_mask = in_band & (poles.real > 1e-5) & (poles.real < 0.5)
+        n_near_rhp = int(np.sum(near_rhp_mask)) if len(poles) > 0 else 0
+        n_rhp_all = int(np.sum(poles.real > 1e-4)) if len(poles) > 0 else 0
+        has_rhp_pole = bool(np.any(poles[in_band].real > 2e-4)) if np.any(in_band) else False
+        has_doublet = bool(min_re < 5e-5 and (max_sv_ev > sv_ref + 0.003 or max_entry > sv_ref + 0.003))
+        bad = (
+            (max_fnorm > frob_cap)
+            or (max_entry > entry_cap)
+            or (max_sv_ev > sv_cap)
+            or (min_re < 1e-5)
+            or has_rhp_pole
+            or has_doublet
+        )
         fit_srms = mod["fit_max_frob"] / P
         overshoot_pen = (
-            max(0.0, max_entry - 1.005) * 2.0
-            + max(0.0, max_fnorm / math.sqrt(P) - 1.005) * 2.0
+            max(0.0, max_sv_ev - (sv_ref + 0.001)) * 4.0
+            + max(0.0, max_entry - (sv_ref + 0.002)) * 2.0
+            + max(0.0, max_fnorm / math.sqrt(P) - (sv_ref + 0.003)) * 2.0
         )
-        score = fit_srms + overshoot_pen + (100.0 if bad else 0.0)
-        scored.append((score, bad, fit_srms, max_entry, idx, mod, V_ev))
+        rhp_pen = 0.02 * float(n_near_rhp) + min(2.0e-4, 0.15 * tol) * float(n_rhp_all)
+        # Parsimony (Occam) penalty: discourage zero-validation-DOF models (n_sup_grps >= m - 1)
+        # Scale proportionally to tol so tightening tol=1e-3 never lets an underfit model beat an exact higher-order model.
+        n_sup_g = int(mod.get("n_sup_grps", 1))
+        occam_pen = min(1.5e-4, 0.05 * tol) * n_sup_g
+        if n_total_samples >= 7 and n_sup_g >= n_total_samples - 1:
+            occam_pen += max(0.5 * tol, 1.5e-3)
+        score = fit_srms + overshoot_pen + rhp_pen + occam_pen + (100.0 if bad else 0.0)
+        scored.append((score, bad, fit_srms, max_sv_ev, idx, mod, V_ev, n_near_rhp, n_rhp_all))
 
     scored.sort(key=lambda x: (x[1], x[0]))
     best = scored[0]
@@ -349,15 +412,17 @@ def _build_initial_seed_indices(
 def adaptive_frequency_sweep(
     solve_one_freq: Callable[[float], np.ndarray],
     freqs_out: Sequence[float],
-    tol: float = 3e-3,
+    tol: float = 1e-3,
     min_samples: int = 6,
-    max_samples: int = 16,
+    max_samples: int = 24,
     n_init: Optional[int] = None,
     solve_batch_freq: Optional[Callable[[np.ndarray], np.ndarray]] = None,
     init_freqs: Optional[Sequence[float]] = None,
     enforce_passivity: bool = True,
     max_sv: float = 1.0,
     enforce_reciprocity: bool = True,
+    adaptive_budget: bool = True,
+    max_samples_hard: Optional[int] = None,
     verbose: bool = False,
 ) -> Dict[str, Any]:
     """
@@ -369,7 +434,7 @@ def adaptive_frequency_sweep(
         Single-frequency solver callback (completely decoupled from solver internals).
     freqs_out : array-like of float
         Target output frequency grid in Hz (e.g., np.linspace(0.1e9, 90e9, 201)).
-    tol : float, default 3e-3
+    tol : float, default 1e-3
         Convergence threshold on estimated S-RMS discrepancy across freqs_out.
     min_samples : int, default 6
         Minimum number of exact EM solves before declaring convergence.
@@ -441,7 +506,7 @@ def adaptive_frequency_sweep(
             "est_err_history": [],
             "poles_hz": np.zeros(0, dtype=np.complex128),
             "order": nf,
-            "sv_max": round(sv_max, 6),
+            "sv_max": float(sv_max),
             "sv_raw_max": raw_m["sv_raw_max"],
             "sv_interp_raw_max": raw_m["sv_raw_max"],
             "rec_max": raw_m["rec_raw_max"],
@@ -450,6 +515,12 @@ def adaptive_frequency_sweep(
             "max_reciprocity": raw_m["rec_raw_max"],
             "n_clamped": int(n_clamp),
             "passivity_clamped_freqs": int(n_clamp),
+            "clamped_freq_indices": [],
+            "clamped_freqs_hz": [],
+            "interp_passivity_violation": False,
+            "fallback_used": False,
+            "n_rhp_poles": 0,
+            "n_near_rhp_poles": 0,
             "time_solver_s": round(t_solver, 3),
             "time_afs_s": round(max(time.perf_counter() - t_wall0 - t_solver, 0.0), 4),
             "wall_s": round(time.perf_counter() - t_wall0, 3),
@@ -472,10 +543,22 @@ def adaptive_frequency_sweep(
         sampled_raw_map[idx] = Sk
         sampled_map[idx] = 0.5 * (Sk + Sk.T) if enforce_reciprocity else Sk.copy()
 
+    # Adaptive budget expansion (24 -> 40) when default/generous budget is requested;
+    # strictly honor explicit small max_samples (< 24) passed by callers/tests.
+    if max_samples_hard is not None:
+        eff_hard_cap = min(nf, int(max_samples_hard))
+    elif adaptive_budget and int(max_samples) >= 24:
+        eff_hard_cap = min(nf, max(int(max_samples), 40))
+    else:
+        eff_hard_cap = min(nf, int(max_samples))
+
     est_history: List[Dict[str, Any]] = []
     converged = False
     best_mod = None
     best_V = None
+    best_bad = False
+    best_n_near_rhp = 0
+    best_n_rhp_all = 0
     diff_srms = np.zeros(nf, dtype=np.float64)
     max_est = 1.0
     rms_est = 1.0
@@ -486,12 +569,22 @@ def adaptive_frequency_sweep(
         f_s = freqs_sorted[s_idxs]
         S_s = np.stack([sampled_map[i] for i in s_idxs], axis=0)
         V_s, iu, ju, w_pack = _pack_sym_s(S_s)
+        sv_exact_max = (
+            float(np.max(np.linalg.svd(S_s, compute_uv=False)))
+            if P <= 12 else float(np.max(np.abs(V_s) / w_pack[None, :]))
+        )
+        sv_base_cur = max(1.0, sv_exact_max) if sv_exact_max > 1.005 else 1.0
 
         models = _fit_conjsym_vector_aaa(f_s, V_s, f_scale)
-        best, second = _select_dual_models(models, freqs_sorted, P, w_pack, f_scale)
+        best, second = _select_dual_models(
+            models, freqs_sorted, P, w_pack, f_scale,
+            iu=iu, ju=ju, tol=tol, n_total_samples=len(s_idxs), sv_base=sv_base_cur,
+        )
         best_bad = bool(best[1])
         best_mod = best[5]
         best_V = best[6]
+        best_n_near_rhp = int(best[7])
+        best_n_rhp_all = int(best[8])
         V2 = second[6]
 
         diff_srms = np.linalg.norm(best_V - V2, axis=1) / P
@@ -499,12 +592,133 @@ def adaptive_frequency_sweep(
         rms_est = float(np.sqrt(np.mean(diff_srms ** 2)))
         fit_srms = float(best[2])
 
-        # Score unsampled points: dual-model S-RMS discrepancy + passivity overshoot detector
-        entry_ov = np.maximum(0.0, np.max(np.abs(best_V) / w_pack[None, :], axis=1) - 1.002)
-        score = diff_srms + 0.5 * entry_ov
+        # Exact matrix singular value curve for P <= 12 (detects passivity spikes & Froissart doublets!)
+        S_best_cur = _unpack_sym_s(best_V, P, iu, ju, w_pack)
+        if P <= 12:
+            sv_curve = np.max(np.linalg.svd(S_best_cur, compute_uv=False), axis=1)
+        else:
+            sv_curve = np.max(np.abs(best_V) / w_pack[None, :], axis=1)
+        sv_ov = np.maximum(0.0, sv_curve - (sv_base_cur + 0.002))
+
+        # Compute adjacent exact-sample interval metrics (prevents Nyquist under-sampling & band-edge pileup!)
+        max_chord = 0.0
+        best_bisect_idx = -1
+        best_bisect_val = -1.0
+        max_gap_span = 0
+        for g_i in range(len(s_idxs) - 1):
+            ia, ib = s_idxs[g_i], s_idxs[g_i + 1]
+            span = ib - ia
+            if span > max_gap_span:
+                max_gap_span = span
+            chord = float(np.linalg.norm(S_s[g_i + 1] - S_s[g_i])) / P
+            if chord > max_chord:
+                max_chord = chord
+            if span >= 2:
+                b_val = (chord + 0.05) * math.log1p(float(span))
+                if b_val > best_bisect_val:
+                    best_bisect_val = b_val
+                    best_bisect_idx = (ia + ib) // 2
+
+        # Active deep-notch + shallow passband false-valley / ripple verification guard (B6):
+        # 1) Deep-notch guard: catches hidden high-Q notches & kills fake deep doublets;
+        # 2) Shallow passband extremum guard: catches subtle rational ripples (even ~0.0005-0.005 dB)
+        #    that fabricate a spurious local minimum inside an unsampled monotonic passband interval!
+        unverified_notch_idx = -1
+        unverified_extremum_idx = -1
+        if P >= 2 and not best_bad:
+            worst_notch_depth = 0.0
+            worst_ext_score = 0.0
+            s_idx_arr = np.asarray(s_idxs, dtype=np.int32)
+            S_v2_cur = _unpack_sym_s(V2, P, iu, ju, w_pack)
+            for p_r in range(P):
+                for p_c in range(p_r + 1, P):
+                    mag_ij = np.abs(S_best_cur[:, p_r, p_c])
+                    db_ij = 20.0 * np.log10(np.maximum(mag_ij, 1e-6))
+                    db_v2 = 20.0 * np.log10(np.maximum(np.abs(S_v2_cur[:, p_r, p_c]), 1e-6))
+                    for k_i in range(1, nf - 1):
+                        if k_i in sampled_map:
+                            continue
+                        if db_ij[k_i] < -10.0 and db_ij[k_i] <= db_ij[k_i - 1] and db_ij[k_i] <= db_ij[k_i + 1]:
+                            d_near = int(np.min(np.abs(s_idx_arr - k_i)))
+                            k_near = int(s_idx_arr[int(np.argmin(np.abs(s_idx_arr - k_i)))])
+                            db_near = 20.0 * math.log10(max(abs(S_best_cur[k_near, p_r, p_c]), 1e-6))
+                            depth_excess = db_near - db_ij[k_i]
+                            if d_near >= 2 and depth_excess >= 3.5 and depth_excess > worst_notch_depth:
+                                worst_notch_depth = depth_excess
+                                unverified_notch_idx = k_i
+                    # B6: Scan each unsampled interval (ia, ib) for unbracketed interior local minima/ripples
+                    for g_i in range(len(s_idxs) - 1):
+                        ia, ib = s_idxs[g_i], s_idxs[g_i + 1]
+                        if ib - ia < 3:
+                            continue
+                        db_end_min = min(float(db_ij[ia]), float(db_ij[ib]))
+                        for k_i in range(ia + 1, ib):
+                            is_loc_min = (
+                                (db_ij[k_i] < db_ij[k_i - 1] and db_ij[k_i] <= db_ij[k_i + 1])
+                                or (db_ij[k_i] <= db_ij[k_i - 1] and db_ij[k_i] < db_ij[k_i + 1])
+                            )
+                            if not is_loc_min:
+                                continue
+                            d_near = min(k_i - ia, ib - k_i)
+                            if d_near < 2:
+                                continue
+                            dip_db = min(float(db_ij[k_i - 1]), float(db_ij[k_i + 1])) - float(db_ij[k_i])
+                            db_dis = abs(float(db_ij[k_i]) - float(db_v2[k_i]))
+                            err_k = float(diff_srms[k_i])
+                            dips_below_ends = float(db_ij[k_i]) < (db_end_min - 1e-4)
+                            if dip_db >= 1e-4 and (err_k > 2e-5 or db_dis > 2e-4 or dips_below_ends):
+                                sc_e = err_k + 0.02 * dip_db + 0.05 * db_dis
+                                if sc_e > worst_ext_score:
+                                    worst_ext_score = sc_e
+                                    unverified_extremum_idx = k_i
+
+        # Unverified passivity spike check
+        sv_unsamp = sv_curve.copy()
+        sv_unsamp[s_idxs] = 0.0
+        max_sv_unsamp = float(np.max(sv_unsamp)) if nf > len(s_idxs) else 0.0
+        sv_spike_thr = max(1.005, sv_base_cur + 0.005)
+        unverified_sv_idx = int(np.argmax(sv_unsamp)) if max_sv_unsamp > sv_spike_thr else -1
+
+        # Select next sample with anti-clustering global-first exploration + near-RHP pole targeting
+        score = diff_srms + 2.0 * sv_ov
+        if best_n_near_rhp > 0:
+            x_min_f = float(freqs_sorted[0]) / f_scale
+            x_max_f = float(freqs_sorted[-1]) / f_scale
+            poles_b = best_mod["poles"]
+            in_b = (poles_b.imag >= max(0.0, x_min_f - 0.05)) & (poles_b.imag <= x_max_f + 0.05)
+            near_p = poles_b[in_b & (poles_b.real > 1e-5) & (poles_b.real < 0.5)]
+            for rp in near_p:
+                k_near = int(np.argmin(np.abs(freqs_sorted - rp.imag * f_scale)))
+                score[k_near] += 0.05
         score[s_idxs] = -1.0
-        nxt_idx = int(np.argmax(score))
-        nxt_freq = float(freqs_sorted[nxt_idx]) if score[nxt_idx] >= 0.0 else float("nan")
+
+        pick_reason = "dual"
+        if (fit_srms > 0.02 or best_bad or max_chord > 0.72) and best_bisect_idx >= 0 and max_gap_span >= 4:
+            nxt_idx = best_bisect_idx
+            pick_reason = "nyquist_bisect"
+        elif unverified_sv_idx >= 0 and (max_est < 5.0 * tol or max_sv_unsamp > sv_spike_thr + 0.010):
+            nxt_idx = unverified_sv_idx
+            pick_reason = "verify_sv"
+        elif unverified_notch_idx >= 0 and max_est < 4.0 * tol:
+            nxt_idx = unverified_notch_idx
+            pick_reason = "verify_notch"
+        elif unverified_extremum_idx >= 0 and max_est < 3.0 * tol:
+            nxt_idx = unverified_extremum_idx
+            pick_reason = "verify_extremum"
+        else:
+            nxt_idx = int(np.argmax(score))
+            if nxt_idx >= 0 and score[nxt_idx] >= 0.0 and max_gap_span >= 8:
+                s_idx_arr = np.asarray(s_idxs, dtype=np.int32)
+                if int(np.min(np.abs(s_idx_arr - nxt_idx))) <= 1:
+                    dist_all = np.min(np.abs(np.arange(nf)[:, None] - s_idx_arr[None, :]), axis=1)
+                    well_sep = score.copy()
+                    well_sep[dist_all < 3] = -1.0
+                    alt_idx = int(np.argmax(well_sep))
+                    if alt_idx >= 0 and well_sep[alt_idx] >= 0.30 * score[nxt_idx]:
+                        nxt_idx = alt_idx
+                        pick_reason = "dual_decluster"
+
+        nxt_freq = float(freqs_sorted[nxt_idx]) if (nxt_idx >= 0 and nxt_idx not in sampled_map) else float("nan")
         t_afs += time.perf_counter() - t_a0
 
         est_history.append({
@@ -512,22 +726,37 @@ def adaptive_frequency_sweep(
             "est_max_srms": round(max_est, 6),
             "est_rms_srms": round(rms_est, 6),
             "fit_srms": round(fit_srms, 6),
+            "max_sv_interp": float(max_sv_unsamp),
             "order": int(best_mod["q_sup"]),
             "next_freq_ghz": round(nxt_freq / 1e9, 4) if math.isfinite(nxt_freq) else None,
+            "pick_reason": pick_reason,
             "model_bad": best_bad,
+            "n_near_rhp": best_n_near_rhp,
+            "n_rhp_poles": best_n_rhp_all,
         })
         if verbose:
             print(
-                f"[AFS] n={len(s_idxs):2d}/{max_samples} | order={best_mod['q_sup']:2d} | "
-                f"est_max_srms={max_est:.5f} est_rms={rms_est:.5f} fit={fit_srms:.5f} | "
-                f"next={nxt_freq/1e9:6.2f} GHz",
+                f"[AFS] n={len(s_idxs):2d}/{eff_hard_cap} | order={best_mod['q_sup']:2d} | "
+                f"est_max_srms={max_est:.5f} est_rms={rms_est:.5f} fit={fit_srms:.5f} sv_i={max_sv_unsamp:.4f} | "
+                f"next={nxt_freq/1e9:6.2f} GHz ({pick_reason})",
                 flush=True,
             )
 
-        if len(s_idxs) >= min_samples and (not best_bad) and max_est < tol and fit_srms < tol:
+        ready_to_converge = (
+            len(s_idxs) >= min_samples
+            and (not best_bad)
+            and best_n_near_rhp == 0
+            and max_est < tol
+            and fit_srms < tol
+            and max_chord <= 0.85
+            and unverified_sv_idx < 0
+            and unverified_notch_idx < 0
+            and unverified_extremum_idx < 0
+        )
+        if ready_to_converge:
             converged = True
             break
-        if len(s_idxs) >= max_samples or len(s_idxs) >= nf or score[nxt_idx] < 0.0:
+        if len(s_idxs) >= eff_hard_cap or len(s_idxs) >= nf or (not math.isfinite(nxt_freq)):
             break
 
         t_s0 = time.perf_counter()
@@ -539,7 +768,9 @@ def adaptive_frequency_sweep(
     # Final reconstruction:
     # 1) Measure honest pre-symmetrization & unclamped metrics on exact EM samples
     # 2) Measure unclamped interpolated sv_interp_raw_max BEFORE any passivity clamp
-    # 3) Clamp ONLY non-sampled interpolated frequencies — NEVER modify/clamp exact EM samples!
+    # 3) If unconverged and rational model blows up, fall back to passive shape-preserving PCHIP
+    #    (while STRICTLY keeping converged=False so CLI QA gate rc=3 warns the user!)
+    # 4) Clamp ONLY non-sampled interpolated frequencies — NEVER modify/clamp exact EM samples!
     t_a0 = time.perf_counter()
     s_idxs = sorted(sampled_map.keys())
     S_exact_raw = np.stack([sampled_raw_map[i] for i in s_idxs], axis=0)
@@ -552,14 +783,57 @@ def adaptive_frequency_sweep(
     else:
         sv_interp_raw_max = exact_m["sv_raw_max"]
 
+    used_pchip_fallback = False
+    pchip_sv_thr = max(1.015, float(exact_m["sv_raw_max"]) + 0.015)
+    if (not converged) and interp_idxs and (best_bad or sv_interp_raw_max > pchip_sv_thr):
+        from scipy.interpolate import PchipInterpolator
+        f_s_fin = freqs_sorted[s_idxs]
+        S_s_fin = np.stack([sampled_map[i] for i in s_idxs], axis=0)
+        S_fb = np.zeros((nf, P, P), dtype=np.complex128)
+        for pr in range(P):
+            for pc in range(pr, P):
+                re_i = PchipInterpolator(f_s_fin, S_s_fin[:, pr, pc].real)(freqs_sorted)
+                im_i = PchipInterpolator(f_s_fin, S_s_fin[:, pr, pc].imag)(freqs_sorted)
+                S_fb[:, pr, pc] = re_i + 1j * im_i
+                S_fb[:, pc, pr] = S_fb[:, pr, pc]
+        S_interp_raw = S_fb
+        sv_interp_raw_max = compute_raw_sparam_metrics(S_interp_raw[interp_idxs])["sv_raw_max"]
+        used_pchip_fallback = True
+        converged = False  # Strict honesty: PCHIP fallback never masquerades as converged=True!
+
     S_rec = S_interp_raw.copy()
     for idx in s_idxs:
         S_rec[idx] = sampled_map[idx]
-    S_rec, n_clamp, sv_max_out, _ = enforce_strict_passivity_reciprocity(
+    S_rec, n_clamp, sv_max_out, _, clamped_sorted = enforce_strict_passivity_reciprocity(
         S_rec, max_sv=max_sv, enforce_reciprocity=enforce_reciprocity,
         enforce_passivity=enforce_passivity, protected_indices=s_idxs,
+        return_clamped_indices=True,
     )
+    clamped_orig_indices = [int(sort_order[k]) for k in clamped_sorted]
+    clamped_freqs_hz = [float(freqs_sorted[k]) for k in clamped_sorted]
     poles_hz = best_mod["poles"] * f_scale if best_mod is not None else np.zeros(0, dtype=np.complex128)
+    # Strict honesty gate: if interpolated points spiked past passivity tolerance (> 1.005)
+    # or required clamping (risk of fabricating false narrowband notches), NEVER report converged=True!
+    sv_interp_limit = max(1.005, float(exact_m["sv_raw_max"]) + 0.005)
+    interp_passivity_violation = bool(
+        (not math.isfinite(float(sv_interp_raw_max)))
+        or (float(sv_interp_raw_max) > sv_interp_limit)
+        or (int(n_clamp) > 0)
+    )
+    if interp_passivity_violation or used_pchip_fallback:
+        converged = False
+    if (not converged) or interp_passivity_violation:
+        afs_warn_msg = (
+            f"[AFS QA WARN] AFS did NOT converge cleanly (samples={len(s_idxs)}/{eff_hard_cap}, "
+            f"est_max_srms={max_est:.5f}, sv_interp_raw_max={sv_interp_raw_max:.6f}, "
+            f"n_clamped={int(n_clamp)}, pchip_fallback={used_pchip_fallback}): "
+            "interpolated S-parameters may miss narrow resonances or fabricate artificial notches; "
+            "re-run with --no-afs (direct sweep) or increase AFS sample budget."
+        )
+        if verbose:
+            print(afs_warn_msg, flush=True)
+        import warnings as _warnings
+        _warnings.warn(afs_warn_msg, RuntimeWarning, stacklevel=2)
     t_afs += time.perf_counter() - t_a0
 
     return {
@@ -571,13 +845,15 @@ def adaptive_frequency_sweep(
         "n_samples": len(s_idxs),
         "n_freqs_out": nf,
         "converged": bool(converged),
+        "interp_passivity_violation": bool(interp_passivity_violation),
+        "fallback_used": bool(used_pchip_fallback),
         "est_max_srms": round(max_est, 6),
         "est_rms_srms": round(rms_est, 6),
         "est_err_curve": diff_srms[inv_sort],
         "est_err_history": est_history,
         "poles_hz": poles_hz,
         "order": int(best_mod["q_sup"]) if best_mod is not None else 0,
-        "sv_max": round(sv_max_out, 6),
+        "sv_max": float(sv_max_out),
         "sv_raw_max": exact_m["sv_raw_max"],
         "sv_interp_raw_max": float(sv_interp_raw_max),
         "rec_max": exact_m["rec_raw_max"],
@@ -586,6 +862,10 @@ def adaptive_frequency_sweep(
         "max_reciprocity": exact_m["rec_raw_max"],
         "n_clamped": int(n_clamp),
         "passivity_clamped_freqs": int(n_clamp),
+        "clamped_freq_indices": clamped_orig_indices,
+        "clamped_freqs_hz": clamped_freqs_hz,
+        "n_rhp_poles": int(np.sum(poles_hz.real > 1e-4 * f_scale)) if len(poles_hz) > 0 else 0,
+        "n_near_rhp_poles": int(best_n_near_rhp) if best_mod is not None else 0,
         "time_solver_s": round(t_solver, 3),
         "time_afs_s": round(t_afs, 4),
         "wall_s": round(time.perf_counter() - t_wall0, 3),

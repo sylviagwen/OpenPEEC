@@ -47,6 +47,8 @@ class RectPoly:
     y0: float
     x1: float
     y1: float
+    via_count: int = 1
+    raw_via_area_um2: float = 0.0
 
 
 @dataclass
@@ -128,13 +130,56 @@ def _dynamic_metal_and_via_sets(pp) -> Tuple[Set[str], Set[str], List[str]]:
     return metal_names, via_names, metals_sorted
 
 
+def _scanline_intervals(pts: np.ndarray, axis: str, coord: float) -> List[Tuple[float, float]]:
+    """Exact interior cross-section intervals of a simple 2D polygon at x=coord (axis='x') or y=coord (axis='y')."""
+    n = len(pts)
+    if n < 3:
+        return []
+    c_idx = 0 if axis == "x" else 1
+    v_idx = 1 if axis == "x" else 0
+    hits: List[float] = []
+    for i in range(n):
+        p0 = pts[i]
+        p1 = pts[(i + 1) % n]
+        c0, c1 = float(p0[c_idx]), float(p1[c_idx])
+        # Half-open crossing test avoids double-counting vertices
+        if (c0 <= coord < c1) or (c1 <= coord < c0):
+            t = (coord - c0) / (c1 - c0)
+            hits.append(float(p0[v_idx]) + t * (float(p1[v_idx]) - float(p0[v_idx])))
+    if len(hits) < 2:
+        return []
+    hits.sort()
+    out: List[Tuple[float, float]] = []
+    for k in range(0, len(hits) - 1, 2):
+        if hits[k + 1] - hits[k] > 1e-4:
+            out.append((hits[k], hits[k + 1]))
+    return out
+
+
+def _intersect_interval_lists(
+    a_list: List[Tuple[float, float]],
+    b_list: List[Tuple[float, float]],
+    min_dim: float = 1e-4,
+) -> List[Tuple[float, float]]:
+    out: List[Tuple[float, float]] = []
+    for a0, a1 in a_list:
+        for b0, b1 in b_list:
+            lo = max(a0, b0)
+            hi = min(a1, b1)
+            if hi - lo > min_dim:
+                out.append((lo, hi))
+    return out
+
+
 def _poly_to_rects(
     poly: gdstk.Polygon,
     gds_map: Dict[Tuple[int, int], str],
     nonrect_out: Optional[List[Tuple[str, gdstk.Polygon]]] = None,
+    dropped_area_out: Optional[List[float]] = None,
 ) -> List[RectPoly]:
     """Convert any GDS polygon into non-overlapping RectPolys, preserving non-rectangular
-    geometry via staircase slicing + recording exact non-rectangular polygons (P0-14)."""
+    geometry via strictly inscribed staircase slicing (zero area inflation, zero cross-line
+    shorting) + recording exact non-rectangular polygons & real dropped area (P0-14)."""
     lname = gds_map.get((int(poly.layer), int(poly.datatype)))
     if lname is None:
         return []
@@ -144,15 +189,15 @@ def _poly_to_rects(
     (x0, y0), (x1, y1) = bb
     area_bb = (x1 - x0) * (y1 - y0)
     area_p = abs(float(poly.area()))
-    if area_bb <= 1e-6 or area_p <= 1e-6:
+    if area_bb <= 1e-8 or area_p <= 1e-8:
         return []
     # Fast path: simple axis-aligned rectangle (area matches bbox within 0.5%)
     if abs(area_p - area_bb) <= 0.005 * area_bb:
         return [RectPoly(lname, float(x0), float(y0), float(x1), float(y1))]
 
-    # Exact 2D orthogonal decomposition (plus staircase fallback for 45-deg / non-Manhattan pieces)
+    # Exact 2D orthogonal decomposition (plus strictly inscribed staircase for 45-deg / non-Manhattan pieces)
     pts = np.asarray(poly.points, dtype=float)
-    ys = sorted(set(round(float(y), 4) for y in pts[:, 1]))
+    ys = sorted(set(round(float(y), 5) for y in pts[:, 1]))
     raw_rects: List[Tuple[float, float, float, float]] = []
 
     def _staircase_nonrect(np_poly: gdstk.Polygon) -> None:
@@ -163,41 +208,78 @@ def _poly_to_rects(
             return
         (nx0, ny0), (nx1, ny1) = nbb
         nw, nh = nx1 - nx0, ny1 - ny0
-        if nw <= 0.05 or nh <= 0.05:
+        orig_a = abs(float(np_poly.area()))
+        if nw <= 1e-4 or nh <= 1e-4 or orig_a <= 1e-8:
+            if dropped_area_out is not None and orig_a > 0.0:
+                dropped_area_out.append(orig_a)
             return
         axis = "x" if nw >= nh else "y"
         span = max(nw, nh)
-        n_steps = max(2, min(48, int(math.ceil(span / 1.0))))
+        perim = max(float(np_poly.perimeter()), 1e-6)
+        # True local trace width estimate (no artificial 0.15 um floor or 128-step cap that starves long/narrow 45-deg traces)
+        w_est = max(1e-3, min(min(nw, nh), 2.0 * orig_a / perim))
+        step_um = min(0.5, max(1e-3, 0.20 * w_est))
+        n_steps = max(4, min(4096, int(math.ceil(span / step_um))))
+        min_slice_dim = min(1e-3, max(1e-4, 0.02 * w_est))
         if axis == "x":
             cuts = [nx0 + (k / n_steps) * nw for k in range(1, n_steps)]
         else:
             cuts = [ny0 + (k / n_steps) * nh for k in range(1, n_steps)]
+        emitted_area = 0.0
         for sl in gdstk.slice(np_poly, cuts, axis=axis):
             for sp_piece in sl:
                 pbb = sp_piece.bounding_box()
                 if pbb is None:
                     continue
                 (px0, py0), (px1, py1) = pbb
-                if (px1 - px0) > 0.05 and (py1 - py0) > 0.05 and abs(float(sp_piece.area())) > 1e-4:
-                    raw_rects.append((round(float(px0), 4), round(float(py0), 4),
-                                      round(float(px1), 4), round(float(py1), 4)))
+                if (px1 - px0) <= min_slice_dim or (py1 - py0) <= min_slice_dim or abs(float(sp_piece.area())) <= 1e-8:
+                    continue
+                sp_pts = np.asarray(sp_piece.points, dtype=float)
+                if axis == "x":
+                    eps_c = max(1e-6, 1e-3 * (px1 - px0))
+                    iv_l = _scanline_intervals(sp_pts, "x", px0 + eps_c)
+                    iv_r = _scanline_intervals(sp_pts, "x", px1 - eps_c)
+                    ivs = _intersect_interval_lists(iv_l, iv_r, min_dim=min_slice_dim)
+                    for ya, yb in ivs:
+                        if (px1 - px0) > min_slice_dim and (yb - ya) > min_slice_dim:
+                            r_tup = (round(float(px0), 5), round(float(ya), 5),
+                                     round(float(px1), 5), round(float(yb), 5))
+                            raw_rects.append(r_tup)
+                            emitted_area += max(0.0, (r_tup[2] - r_tup[0]) * (r_tup[3] - r_tup[1]))
+                else:
+                    eps_c = max(1e-6, 1e-3 * (py1 - py0))
+                    iv_b = _scanline_intervals(sp_pts, "y", py0 + eps_c)
+                    iv_t = _scanline_intervals(sp_pts, "y", py1 - eps_c)
+                    ivs = _intersect_interval_lists(iv_b, iv_t, min_dim=min_slice_dim)
+                    for xa, xb in ivs:
+                        if (xb - xa) > min_slice_dim and (py1 - py0) > min_slice_dim:
+                            r_tup = (round(float(xa), 5), round(float(py0), 5),
+                                     round(float(xb), 5), round(float(py1), 5))
+                            raw_rects.append(r_tup)
+                            emitted_area += max(0.0, (r_tup[2] - r_tup[0]) * (r_tup[3] - r_tup[1]))
+        if dropped_area_out is not None:
+            dropped_area_out.append(max(0.0, orig_a - emitted_area))
 
     def _emit_x_sliced(sp: gdstk.Polygon) -> None:
         sbb = sp.bounding_box()
         if sbb is None:
             return
         (sx0, sy0), (sx1, sy1) = sbb
-        if (sx1 - sx0) <= 0.05 or (sy1 - sy0) <= 0.05:
+        if (sx1 - sx0) <= 1e-4 or (sy1 - sy0) <= 1e-4:
+            if dropped_area_out is not None:
+                sa = abs(float(sp.area()))
+                if sa > 0.0:
+                    dropped_area_out.append(sa)
             return
         s_area_bb = (sx1 - sx0) * (sy1 - sy0)
         if abs(abs(float(sp.area())) - s_area_bb) <= 0.005 * s_area_bb:
-            raw_rects.append((round(float(sx0), 4), round(float(sy0), 4), round(float(sx1), 4), round(float(sy1), 4)))
+            raw_rects.append((round(float(sx0), 5), round(float(sy0), 5), round(float(sx1), 5), round(float(sy1), 5)))
             return
         spts = np.asarray(sp.points, dtype=float)
-        sxs = sorted(set(round(float(x), 4) for x in spts[:, 0]))
+        sxs = sorted(set(round(float(x), 5) for x in spts[:, 0]))
         if len(sxs) <= 2:
             if abs(abs(float(sp.area())) - s_area_bb) <= 0.02 * s_area_bb:
-                raw_rects.append((round(float(sx0), 4), round(float(sy0), 4), round(float(sx1), 4), round(float(sy1), 4)))
+                raw_rects.append((round(float(sx0), 5), round(float(sy0), 5), round(float(sx1), 5), round(float(sy1), 5)))
             else:
                 _staircase_nonrect(sp)
             return
@@ -207,12 +289,16 @@ def _poly_to_rects(
                 if xbb is None:
                     continue
                 (xx0, xy0), (xx1, xy1) = xbb
-                if (xx1 - xx0) > 0.05 and (xy1 - xy0) > 0.05:
+                if (xx1 - xx0) > 1e-4 and (xy1 - xy0) > 1e-4:
                     xa_bb = (xx1 - xx0) * (xy1 - xy0)
                     if abs(abs(float(xsp.area())) - xa_bb) <= 0.01 * xa_bb:
-                        raw_rects.append((round(float(xx0), 4), round(float(xy0), 4), round(float(xx1), 4), round(float(xy1), 4)))
+                        raw_rects.append((round(float(xx0), 5), round(float(xy0), 5), round(float(xx1), 5), round(float(xy1), 5)))
                     else:
                         _staircase_nonrect(xsp)
+                elif dropped_area_out is not None:
+                    xa = abs(float(xsp.area()))
+                    if xa > 0.0:
+                        dropped_area_out.append(xa)
 
     if len(ys) > 2:
         for sl in gdstk.slice(poly, ys[1:-1], axis="y"):
@@ -224,7 +310,7 @@ def _poly_to_rects(
     raw_rects.sort(key=lambda t: (t[0], t[2], t[1]))
     merged_v: List[Tuple[float, float, float, float]] = []
     for r in raw_rects:
-        if merged_v and abs(merged_v[-1][0] - r[0]) < 1e-3 and abs(merged_v[-1][2] - r[2]) < 1e-3 and abs(merged_v[-1][3] - r[1]) < 1e-3:
+        if merged_v and abs(merged_v[-1][0] - r[0]) < 1e-4 and abs(merged_v[-1][2] - r[2]) < 1e-4 and abs(merged_v[-1][3] - r[1]) < 1e-4:
             prev = merged_v[-1]
             merged_v[-1] = (prev[0], prev[1], prev[2], r[3])
         else:
@@ -233,7 +319,7 @@ def _poly_to_rects(
     merged_v.sort(key=lambda t: (t[1], t[3], t[0]))
     merged: List[Tuple[float, float, float, float]] = []
     for r in merged_v:
-        if merged and abs(merged[-1][1] - r[1]) < 1e-3 and abs(merged[-1][3] - r[3]) < 1e-3 and abs(merged[-1][2] - r[0]) < 1e-3:
+        if merged and abs(merged[-1][1] - r[1]) < 1e-4 and abs(merged[-1][3] - r[3]) < 1e-4 and abs(merged[-1][2] - r[0]) < 1e-4:
             prev = merged[-1]
             merged[-1] = (prev[0], prev[1], r[2], prev[3])
         else:
@@ -261,7 +347,10 @@ def _transform_rect(r: RectPoly, rot_deg: int, mirror_x: bool) -> RectPoly:
         out_pts.append((x, y))
     xs = [p[0] for p in out_pts]
     ys = [p[1] for p in out_pts]
-    return RectPoly(r.layer_name, min(xs), min(ys), max(xs), max(ys))
+    return RectPoly(
+        r.layer_name, min(xs), min(ys), max(xs), max(ys),
+        via_count=r.via_count, raw_via_area_um2=r.raw_via_area_um2,
+    )
 
 
 def _canonicalize_cluster(local_rects: List[RectPoly]) -> Tuple[str, int, bool, List[RectPoly]]:
@@ -427,9 +516,17 @@ def _apply_inst_transform(pt: Tuple[float, float], cx: float, cy: float, rot_deg
     return (cx + x, cy + y)
 
 
-def _ref_affine_matrix(ref: gdstk.Reference) -> np.ndarray:
-    """Return 3x3 homogeneous 2D affine matrix for a single gdstk.Reference placement."""
-    ox, oy = float(ref.origin[0]), float(ref.origin[1])
+def _scale_poly_um(poly: gdstk.Polygon, unit_to_um: float) -> gdstk.Polygon:
+    """Scale GDS polygon vertices into micrometers when library unit != 1e-6 m."""
+    if abs(unit_to_um - 1.0) <= 1e-9:
+        return poly
+    pts = np.asarray(poly.points, dtype=np.float64) * unit_to_um
+    return gdstk.Polygon(pts, layer=poly.layer, datatype=poly.datatype)
+
+
+def _ref_affine_matrix(ref: gdstk.Reference, unit_to_um: float = 1.0) -> np.ndarray:
+    """Return 3x3 homogeneous 2D affine matrix for a single gdstk.Reference placement (in um)."""
+    ox, oy = float(ref.origin[0]) * unit_to_um, float(ref.origin[1]) * unit_to_um
     rad = float(ref.rotation or 0.0)
     ca, sa = math.cos(rad), math.sin(rad)
     sy = -1.0 if bool(ref.x_reflection) else 1.0
@@ -462,6 +559,19 @@ def _decompose_d4(mat2: np.ndarray) -> Tuple[int, bool]:
     return best
 
 
+def _decompose_d4_checked(mat2: np.ndarray, tol: float = 1e-3) -> Optional[Tuple[int, bool]]:
+    """Decompose a 2x2 matrix into (rot_deg, mirror_x) ONLY if it is a unit-scale D4 isometry within `tol`."""
+    best = (0, False)
+    best_err = 1e9
+    for mx in (False, True):
+        for rot in (0, 90, 180, 270):
+            err = float(np.sum(np.abs(_d4_matrix(rot, mx) - mat2)))
+            if err < best_err:
+                best_err = err
+                best = (rot, mx)
+    return best if best_err <= float(tol) else None
+
+
 def _extract_cell_rects_merged(
     rcell: gdstk.Cell,
     pp,
@@ -470,6 +580,7 @@ def _extract_cell_rects_merged(
     via_names: Set[str],
     metals_high_to_low: List[str],
     merge_dense_vias: bool = True,
+    unit_to_um: float = 1.0,
 ) -> Tuple[List[RectPoly], List[RectPoly]]:
     """
     Extract (core_rects, riser_global_rects) from a MOM cell (flattening any tiny subcells
@@ -490,7 +601,7 @@ def _extract_cell_rects_merged(
     for p in src_polys:
         lname = gds_map.get((int(p.layer), int(p.datatype)))
         if lname is not None:
-            by_layer[lname].append(p)
+            by_layer[lname].append(_scale_poly_um(p, unit_to_um))
 
     # Check legacy T1/T2/T3/X1 riser pattern:
     # Cell has M3-M7 core layers + <= 4 simple metal8 riser pads (and NO metal9 and NO metal1/metal2).
@@ -522,9 +633,7 @@ def _extract_cell_rects_merged(
     for lname, plist in by_layer.items():
         if lname in riser_layers:
             for p in plist:
-                rp = _poly_to_rect(p, gds_map)
-                if rp is not None:
-                    riser_rects.append(rp)
+                riser_rects.extend(_poly_to_rects(p, gds_map))
             continue
 
         if do_merge and lname in via_names and len(plist) >= 2:
@@ -544,11 +653,36 @@ def _extract_cell_rects_merged(
                 merged_v = gdstk.offset(v2, -r_off, join="miter", precision=1e-4) if v2 else []
             else:
                 merged_v = gdstk.boolean(plist, [], "or", precision=1e-4)
+            # P0-9: Count exact raw GDS via polygons absorbed into each merged via bar (ZERO synthetic area/merge_dist^2 guessing!)
+            _n_raw_v = len(plist)
+            _rcx = np.full(_n_raw_v, 1e30, dtype=np.float64)
+            _rcy = np.full(_n_raw_v, 1e30, dtype=np.float64)
+            _rar = np.zeros(_n_raw_v, dtype=np.float64)
+            for _ri, _rp_v in enumerate(plist):
+                _rbb = _rp_v.bounding_box()
+                if _rbb is not None:
+                    _rcx[_ri] = 0.5 * (float(_rbb[0][0]) + float(_rbb[1][0]))
+                    _rcy[_ri] = 0.5 * (float(_rbb[0][1]) + float(_rbb[1][1]))
+                    _rar[_ri] = abs(float(_rp_v.area()))
             for vp in merged_v:
                 vbb = vp.bounding_box()
-                if vbb is not None and abs(float(vp.area())) >= 1e-6:
-                    core_rects.append(RectPoly(lname, float(vbb[0][0]), float(vbb[0][1]),
-                                               float(vbb[1][0]), float(vbb[1][1])))
+                v_ar = abs(float(vp.area()))
+                if vbb is not None and v_ar >= 1e-6:
+                    vx0, vy0 = float(vbb[0][0]), float(vbb[0][1])
+                    vx1, vy1 = float(vbb[1][0]), float(vbb[1][1])
+                    _cand = np.where(
+                        (_rcx >= vx0 - 1e-3) & (_rcx <= vx1 + 1e-3) &
+                        (_rcy >= vy0 - 1e-3) & (_rcy <= vy1 + 1e-3)
+                    )[0]
+                    if len(_cand) > 0 and abs(v_ar - (vx1 - vx0) * (vy1 - vy0)) > 0.02 * max((vx1 - vx0) * (vy1 - vy0), 1e-12):
+                        _in_m = np.asarray(gdstk.inside(np.column_stack([_rcx[_cand], _rcy[_cand]]), [vp]), dtype=bool)
+                        _cand = _cand[_in_m]
+                    _k_exact = max(1, int(len(_cand)))
+                    _s_ar = float(np.mean(_rar[_cand])) if len(_cand) > 0 else v_ar
+                    core_rects.append(RectPoly(
+                        lname, vx0, vy0, vx1, vy1,
+                        via_count=_k_exact, raw_via_area_um2=_s_ar,
+                    ))
         elif do_merge and lname in metal_names and len(plist) > 64:
             # Merge redundant fragmented metal rectangles cleanly per layer
             merged_m = gdstk.boolean(plist, [], "or", precision=1e-4)
@@ -568,12 +702,7 @@ def _extract_cell_rects_merged(
                     core_rects.extend(_poly_to_rects(mp2, gds_map))
         else:
             for p in plist:
-                if do_merge:
-                    core_rects.extend(_poly_to_rects(p, gds_map))
-                else:
-                    rp = _poly_to_rect(p, gds_map)
-                    if rp is not None:
-                        core_rects.append(rp)
+                core_rects.extend(_poly_to_rects(p, gds_map))
 
     return core_rects, riser_rects
 
@@ -635,6 +764,7 @@ def discover_from_gds(
     detect_rf_moms: bool = True,
     min_repeating_count: int = 4,
     skip_global_rects: bool = False,
+    gds_lib: Optional[gdstk.Library] = None,
 ) -> DiscoveryResult:
     """
     Discover all repeating MOM bypass capacitor archetypes & instances (and optionally
@@ -642,27 +772,24 @@ def discover_from_gds(
     hierarchical (SREF/AREF) or flattened GDSII, partitioning cell vs global geometry cleanly!
     """
     t0 = time.time()
-    lib = gdstk.read_gds(gds_path)
+    lib = gds_lib if gds_lib is not None else gdstk.read_gds(gds_path)
+    # P1-27: Convert all GDS coordinates cleanly to micrometers regardless of lib.unit (e.g. nm GDS)
+    unit_to_um = float(lib.unit) / 1e-6
     top = _pick_top_cell_disc(lib, cell_name)
     gds_map = _build_gds_to_name_map(pp)
     metal_names, via_names, metals_high_to_low = _dynamic_metal_and_via_sets(pp)
 
-    # Legacy core set for blind flattened path (all metals below top-2 PDN routing layers + vias)
-    # Dynamically derived from .proc: exclude the top-2 thick routing metals (e.g. M8/M9/AP) in flat mode
-    # so M8/M9 PDN rails do not merge separate flattened MOM cells into one cluster!
+    # Dynamically derived from .proc: exclude thick top routing metals (or top-2 on >=4-metal stacks)
+    # so top PDN rails do not merge separate flattened MOM cells into one cluster!
     top_pdn_metals: Set[str] = set()
-    for m in metals_high_to_low:
+    for idx_m, m in enumerate(metals_high_to_low):
         c = pp.conductors[m]
-        if c.thickness_um >= 0.75 or m.lower() in ("metal8", "metal9", "metal10", "ap", "al", "rdl"):
+        if c.thickness_um >= 0.75 or (len(metals_high_to_low) >= 4 and idx_m < 2):
             top_pdn_metals.add(m)
     flat_mom_layers: Set[str] = (metal_names - top_pdn_metals) | {
         vn for vn, v in pp.vias.items()
         if (v.from_layer not in top_pdn_metals) and (v.to_layer not in top_pdn_metals)
     }
-    # Ensure via7 / metal7 remain included for T0-T4/X1 exact parity
-    for legacy_l in ("metal3", "metal4", "metal5", "metal6", "via3", "via4", "via5", "via6", "metal7", "via7"):
-        if legacy_l in metal_names or legacy_l in via_names:
-            flat_mom_layers.add(legacy_l)
 
     # Path 1: Multi-level Hierarchical SREF / AREF extraction
     if (not force_flattened) and len(top.references) > 0:
@@ -710,10 +837,10 @@ def discover_from_gds(
             has_non_mom = False
             for p in _cell_all_polygons(c):
                 ld = (int(p.layer), int(p.datatype))
-                # Passivation / active / resistor layers disqualify a cell from being a pure MOM cap
-                if ld in ((17, 0), (30, 0), (76, 0), (86, 0), (115, 0), (25, 0)):
-                    has_non_mom = True
                 ln = gds_map.get(ld)
+                # Only treat non-.proc active/resistor marker layers as disqualifiers (never override valid .proc layers!)
+                if ln is None and ld in ((17, 0), (30, 0), (76, 0), (86, 0), (115, 0), (25, 0)):
+                    has_non_mom = True
                 if ln is not None:
                     n_cv += 1
                     if ln in metal_names:
@@ -721,8 +848,8 @@ def discover_from_gds(
                         if n_fine < 40:
                             bb = p.bounding_box()
                             if bb is not None:
-                                w_min = min(float(bb[1][0] - bb[0][0]), float(bb[1][1] - bb[0][1]))
-                                w_max = max(float(bb[1][0] - bb[0][0]), float(bb[1][1] - bb[0][1]))
+                                w_min = min(float(bb[1][0] - bb[0][0]), float(bb[1][1] - bb[0][1])) * unit_to_um
+                                w_max = max(float(bb[1][0] - bb[0][0]), float(bb[1][1] - bb[0][1])) * unit_to_um
                                 if w_min <= 0.65 and w_max >= 2.0 * max(w_min, 1e-4):
                                     n_fine += 1
             if depth < 2 and len(c.references) <= 16:
@@ -777,8 +904,8 @@ def discover_from_gds(
             if bb is None:
                 has_mom_desc_memo[c.name] = False
                 return False
-            bw = float(bb[1][0] - bb[0][0])
-            bh = float(bb[1][1] - bb[0][1])
+            bw = float(bb[1][0] - bb[0][0]) * unit_to_um
+            bh = float(bb[1][1] - bb[0][1]) * unit_to_um
             if max(bw, bh) > 250.0 or min(bw, bh) < 1.0:
                 has_mom_desc_memo[c.name] = False
                 return False
@@ -824,14 +951,21 @@ def discover_from_gds(
             is_rf = cname in mom_rf_cells
             rcell = cell_by_name[cname]
             core_rects, riser_rects = _extract_cell_rects_merged(
-                rcell, pp, gds_map, metal_names, via_names, metals_high_to_low, merge_dense_vias=True
+                rcell, pp, gds_map, metal_names, via_names, metals_high_to_low,
+                merge_dense_vias=True, unit_to_um=unit_to_um,
             )
             if not core_rects:
                 continue
             xs = [r.x0 for r in core_rects] + [r.x1 for r in core_rects]
             ys = [r.y0 for r in core_rects] + [r.y1 for r in core_rects]
             cx0, cy0 = 0.5 * (min(xs) + max(xs)), 0.5 * (min(ys) + max(ys))
-            centered = [RectPoly(r.layer_name, r.x0 - cx0, r.y0 - cy0, r.x1 - cx0, r.y1 - cy0) for r in core_rects]
+            centered = [
+                RectPoly(
+                    r.layer_name, r.x0 - cx0, r.y0 - cy0, r.x1 - cx0, r.y1 - cy0,
+                    via_count=r.via_count, raw_via_area_um2=r.raw_via_area_um2,
+                )
+                for r in core_rects
+            ]
             chash, irot, imx, canon_rects = _canonicalize_cluster(centered)
 
             target_archs = rf_archetypes if is_rf else archetypes
@@ -843,9 +977,15 @@ def discover_from_gds(
                 cxs = [r.x0 for r in canon_rects] + [r.x1 for r in canon_rects]
                 cys = [r.y0 for r in canon_rects] + [r.y1 for r in canon_rects]
                 cell_lbls_canon: List[Tuple[str, str, Tuple[float, float]]] = []
-                for lb in rcell.labels:
+                if len(rcell.references) > 0:
+                    _lbl_tmp = rcell.copy(f"{rcell.name}__lflat")
+                    _lbl_tmp.flatten()
+                    _src_cell_labels = _lbl_tmp.labels
+                else:
+                    _src_cell_labels = rcell.labels
+                for lb in _src_cell_labels:
                     ln = gds_map.get((int(lb.layer), int(lb.texttype)), f"L{lb.layer}T{lb.texttype}")
-                    lx, ly = float(lb.origin[0]) - cx0, float(lb.origin[1]) - cy0
+                    lx, ly = float(lb.origin[0]) * unit_to_um - cx0, float(lb.origin[1]) * unit_to_um - cy0
                     if imx:
                         lx, ly = _apply_inst_transform((lx, ly), 0.0, 0.0, irot, True)
                     else:
@@ -867,6 +1007,7 @@ def discover_from_gds(
         rf_instances: List[DiscoveredInstance] = []
         global_rects: List[RectPoly] = []
         nonrect_polys: List[Tuple[str, gdstk.Polygon]] = []
+        dropped_area_hier: List[float] = []
         disc_warnings: List[str] = []
         labels: List[Tuple[str, str, Tuple[float, float]]] = []
         raw_global_vias_by_layer: Dict[str, List[gdstk.Polygon]] = defaultdict(list)
@@ -882,9 +1023,9 @@ def discover_from_gds(
         merge_global_vias = est_non_mom_vias > 5000
 
         def _transform_poly_to_global(poly: gdstk.Polygon, mat: np.ndarray) -> gdstk.Polygon:
-            if np.allclose(mat, np.eye(3)):
+            if np.allclose(mat, np.eye(3)) and abs(unit_to_um - 1.0) <= 1e-9:
                 return poly
-            pts = np.asarray(poly.points, dtype=np.float64)
+            pts = np.asarray(poly.points, dtype=np.float64) * unit_to_um
             gpts = pts @ mat[:2, :2].T + mat[:2, 2]
             return gdstk.Polygon(gpts, layer=poly.layer, datatype=poly.datatype)
 
@@ -894,14 +1035,14 @@ def discover_from_gds(
                 return
             stack.add(c.name)
 
-            # Collect labels (transformed to global coords)
+            # Collect labels (transformed to global coords in um)
             for lb in c.labels:
                 ln = gds_map.get((int(lb.layer), int(lb.texttype)), f"L{lb.layer}T{lb.texttype}")
-                lp = mat[:2, :2] @ np.array([float(lb.origin[0]), float(lb.origin[1])]) + mat[:2, 2]
+                lp = mat[:2, :2] @ np.array([float(lb.origin[0]) * unit_to_um, float(lb.origin[1]) * unit_to_um]) + mat[:2, 2]
                 labels.append((lb.text, ln, (float(lp[0]), float(lp[1]))))
 
             # Collect direct polygons AND paths (P0-14) of this non-MOM cell into global_rects
-            is_ident = bool(np.allclose(mat, np.eye(3)))
+            is_ident = bool(np.allclose(mat, np.eye(3)) and abs(unit_to_um - 1.0) <= 1e-9)
             for poly in ([] if skip_global_rects else _cell_all_polygons(c)):
                 lname = gds_map.get((int(poly.layer), int(poly.datatype)))
                 if lname is None:
@@ -910,7 +1051,9 @@ def discover_from_gds(
                 if merge_global_vias and lname in via_names:
                     raw_global_vias_by_layer[lname].append(gp)
                 else:
-                    global_rects.extend(_poly_to_rects(gp, gds_map, nonrect_out=nonrect_polys))
+                    global_rects.extend(
+                        _poly_to_rects(gp, gds_map, nonrect_out=nonrect_polys, dropped_area_out=dropped_area_hier)
+                    )
 
             # Traverse child references (expanding AREFs cleanly)
             for ref in c.references:
@@ -935,13 +1078,19 @@ def discover_from_gds(
                     arch = rf_archetypes[aid] if is_rf else archetypes[aid]
                     c_mat = _d4_matrix(c_rot, c_mx)
                     for sr in sub_refs:
-                        m_sr = mat @ _ref_affine_matrix(sr)
+                        m_sr = mat @ _ref_affine_matrix(sr, unit_to_um=unit_to_um)
+                        # Compose canonical -> cell -> global transform
+                        m_canon_to_glob = m_sr[:2, :2] @ c_mat
+                        d4 = _decompose_d4_checked(m_canon_to_glob, tol=1e-3)
+                        if d4 is None:
+                            # Non-unit magnification or non-90-deg rotation cannot be faithfully represented
+                            # by a unit-scale D4 archetype instance; emit exact affine geometry & labels instead!
+                            _walk_emit(ref.cell, m_sr, stack)
+                            continue
+                        tot_rot, tot_mx = d4
                         # Global center of the cell's core bbox center (cx0, cy0)
                         g_ctr = m_sr[:2, :2] @ np.array([cx0, cy0]) + m_sr[:2, 2]
                         gx, gy = float(g_ctr[0]), float(g_ctr[1])
-                        # Compose canonical -> cell -> global transform
-                        m_canon_to_glob = m_sr[:2, :2] @ c_mat
-                        tot_rot, tot_mx = _decompose_d4(m_canon_to_glob)
                         tpg = _apply_inst_transform(arch.tap_pos_local, gx, gy, tot_rot, tot_mx)
                         tng = _apply_inst_transform(arch.tap_neg_local, gx, gy, tot_rot, tot_mx)
                         # Global bbox of the canonical archetype
@@ -976,12 +1125,18 @@ def discover_from_gds(
                             ))
                 else:
                     for sr in sub_refs:
-                        m_sr = mat @ _ref_affine_matrix(sr)
+                        m_sr = mat @ _ref_affine_matrix(sr, unit_to_um=unit_to_um)
                         _walk_emit(ref.cell, m_sr, stack)
 
             stack.remove(c.name)
 
         _walk_emit(top, np.eye(3, dtype=np.float64), set())
+
+        # Prune any cached archetypes whose placements all fell back to exact affine _walk_emit
+        used_aids = {it.arch_id for it in instances}
+        archetypes = {k: v for k, v in archetypes.items() if k in used_aids}
+        used_rf_aids = {it.arch_id for it in rf_instances}
+        rf_archetypes = {k: v for k, v in rf_archetypes.items() if k in used_rf_aids}
 
         # Merge deferred dense global vias per .proc merge_dist_um (e.g. LNA RF core 128k raw vias -> ~200 blocks!)
         if raw_global_vias_by_layer:
@@ -996,17 +1151,43 @@ def discover_from_gds(
                     v_out = gdstk.offset(v2, -r_off, join="miter", precision=1e-4) if v2 else []
                 else:
                     v_out = gdstk.boolean(vplist, [], "or", precision=1e-4)
+                # P0-9: Count exact raw GDS vias absorbed into each merged global via block
+                _n_gv = len(vplist)
+                _gcx = np.full(_n_gv, 1e30, dtype=np.float64)
+                _gcy = np.full(_n_gv, 1e30, dtype=np.float64)
+                _gar = np.zeros(_n_gv, dtype=np.float64)
+                for _gi, _gp_v in enumerate(vplist):
+                    _gbb = _gp_v.bounding_box()
+                    if _gbb is not None:
+                        _gcx[_gi] = 0.5 * (float(_gbb[0][0]) + float(_gbb[1][0]))
+                        _gcy[_gi] = 0.5 * (float(_gbb[0][1]) + float(_gbb[1][1]))
+                        _gar[_gi] = abs(float(_gp_v.area()))
                 for vp in v_out:
                     bb = vp.bounding_box()
-                    if bb is not None and abs(float(vp.area())) >= 1e-6:
-                        global_rects.append(RectPoly(vname, float(bb[0][0]), float(bb[0][1]),
-                                                     float(bb[1][0]), float(bb[1][1])))
+                    v_ar = abs(float(vp.area()))
+                    if bb is not None and v_ar >= 1e-6:
+                        vx0, vy0 = float(bb[0][0]), float(bb[0][1])
+                        vx1, vy1 = float(bb[1][0]), float(bb[1][1])
+                        _cand = np.where(
+                            (_gcx >= vx0 - 1e-3) & (_gcx <= vx1 + 1e-3) &
+                            (_gcy >= vy0 - 1e-3) & (_gcy <= vy1 + 1e-3)
+                        )[0]
+                        if len(_cand) > 0 and abs(v_ar - (vx1 - vx0) * (vy1 - vy0)) > 0.02 * max((vx1 - vx0) * (vy1 - vy0), 1e-12):
+                            _in_m = np.asarray(gdstk.inside(np.column_stack([_gcx[_cand], _gcy[_cand]]), [vp]), dtype=bool)
+                            _cand = _cand[_in_m]
+                        _k_exact = max(1, int(len(_cand)))
+                        _s_ar = float(np.mean(_gar[_cand])) if len(_cand) > 0 else v_ar
+                        global_rects.append(RectPoly(
+                            vname, vx0, vy0, vx1, vy1,
+                            via_count=_k_exact, raw_via_area_um2=_s_ar,
+                        ))
 
+        dropped_hier_um2 = round(float(sum(dropped_area_hier)), 4)
         if nonrect_polys:
             nr_area = sum(abs(float(p.area())) for _, p in nonrect_polys)
             disc_warnings.append(
                 f"DISCOVERY_NONRECT_STAIRCASE: {len(nonrect_polys)} non-rectangular polygon(s) "
-                f"(area={nr_area:.2f} um^2) staircase-decomposed into global_rects and preserved in nonrect_polygons."
+                f"(area={nr_area:.2f} um^2, dropped_area={dropped_hier_um2:.4f} um^2) inscribed-staircased into global_rects."
             )
         return DiscoveryResult(
             mode="hierarchical",
@@ -1021,7 +1202,7 @@ def discover_from_gds(
             stripped_sealring_cells=stripped_sr,
             stripped_pad_cells=stripped_pad,
             nonrect_polygons=nonrect_polys,
-            dropped_nonrect_area_um2=0.0,
+            dropped_nonrect_area_um2=dropped_hier_um2,
             warnings=disc_warnings,
         )
 
@@ -1033,14 +1214,18 @@ def discover_from_gds(
     labels = []
     for lb in top.labels:
         ln = gds_map.get((int(lb.layer), int(lb.texttype)), f"L{lb.layer}T{lb.texttype}")
-        labels.append((lb.text, ln, (float(lb.origin[0]), float(lb.origin[1]))))
+        labels.append((lb.text, ln, (float(lb.origin[0]) * unit_to_um, float(lb.origin[1]) * unit_to_um)))
 
     mom_polys: List[RectPoly] = []
     global_rects: List[RectPoly] = []
     nonrect_polys_flat: List[Tuple[str, gdstk.Polygon]] = []
+    dropped_area_flat: List[float] = []
     disc_warnings_flat: List[str] = []
     for poly in _cell_all_polygons(top):
-        for rp in _poly_to_rects(poly, gds_map, nonrect_out=nonrect_polys_flat):
+        for rp in _poly_to_rects(
+            _scale_poly_um(poly, unit_to_um), gds_map,
+            nonrect_out=nonrect_polys_flat, dropped_area_out=dropped_area_flat,
+        ):
             if rp.layer_name in flat_mom_layers:
                 mom_polys.append(rp)
             else:
@@ -1093,7 +1278,13 @@ def discover_from_gds(
         xs = [r.x0 for r in crects] + [r.x1 for r in crects]
         ys = [r.y0 for r in crects] + [r.y1 for r in crects]
         cx, cy = 0.5 * (min(xs) + max(xs)), 0.5 * (min(ys) + max(ys))
-        centered = [RectPoly(r.layer_name, r.x0 - cx, r.y0 - cy, r.x1 - cx, r.y1 - cy) for r in crects]
+        centered = [
+            RectPoly(
+                r.layer_name, r.x0 - cx, r.y0 - cy, r.x1 - cx, r.y1 - cy,
+                via_count=r.via_count, raw_via_area_um2=r.raw_via_area_um2,
+            )
+            for r in crects
+        ]
         chash, irot, imx, canon_rects = _canonicalize_cluster(centered)
         if chash not in hash_to_aid:
             aid = f"ARCH_{len(hash_to_aid)}"
@@ -1124,13 +1315,14 @@ def discover_from_gds(
     for k, it in enumerate(instances):
         it.inst_id = k
 
+    dropped_flat_um2 = round(float(sum(dropped_area_flat)), 4)
     if nonrect_polys_flat:
         nr_area = sum(abs(float(p.area())) for _, p in nonrect_polys_flat)
         disc_warnings_flat.append(
             f"DISCOVERY_NONRECT_STAIRCASE: {len(nonrect_polys_flat)} non-rectangular polygon(s) "
-            f"(area={nr_area:.2f} um^2) staircase-decomposed into global_rects and preserved in nonrect_polygons."
+            f"(area={nr_area:.2f} um^2, dropped_area={dropped_flat_um2:.4f} um^2) inscribed-staircased into global_rects."
         )
     return DiscoveryResult(
         "flattened", archetypes, instances, global_rects, labels, time.time() - t0,
-        nonrect_polygons=nonrect_polys_flat, dropped_nonrect_area_um2=0.0, warnings=disc_warnings_flat,
+        nonrect_polygons=nonrect_polys_flat, dropped_nonrect_area_um2=dropped_flat_um2, warnings=disc_warnings_flat,
     )

@@ -5,15 +5,16 @@
 **Full-Wave 2.5D/3D PEEC/MPIE Electromagnetic Solver for RF, mmWave, Sub-THz & Analog IC**  
 **面向 RF / 毫米波 / 亚太赫兹 / 模拟 IC 的开源全波 2.5D/3D 电磁求解器**
 
-[![Version](https://img.shields.io/badge/version-v0.7.3-2563EB.svg)](https://github.com/sylviagwen/OpenPEEC/releases/tag/v0.7.3)
+[![Version](https://img.shields.io/badge/version-v0.7.5-2563EB.svg)](https://github.com/sylviagwen/OpenPEEC/releases/tag/v0.7.5)
 [![License](https://img.shields.io/badge/license-Apache--2.0-10B981.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.8%2B-3776AB.svg)](pyproject.toml)
 [![Backend](https://img.shields.io/badge/backend-CUDA%20GPU%20%2B%20CPU%20OpenMP-7C3AED.svg)](docs/CODE_READING_GUIDE.md)
+[![Tests](https://img.shields.io/badge/pytest-79%2F79%20PASS-059669.svg)](tests/)
 [![IHP SG13G2](https://img.shields.io/badge/IHP%20SG13G2-70%2F70%20PASS-059669.svg)](demos/README.md)
 
 <br/>
 
-<img src="docs/assets/openpeec_ihp_social_hero_en.png" alt="OpenPEEC v0.7.3 Benchmark Overview on IHP SG13G2" width="96%"/>
+<img src="docs/assets/openpeec_ihp_social_hero_en.png" alt="OpenPEEC v0.7.5 Benchmark Overview on IHP SG13G2" width="96%"/>
 
 <sub>
 300 DPI Posters — English: <a href="docs/assets/openpeec_ihp_social_hero_en.png">Hero (16:9)</a> · <a href="docs/assets/openpeec_ihp_social_portrait_en.png">Portrait (3:4)</a> · <a href="docs/assets/openpeec_ihp_social_mmwave_card_en.png">Sub-THz &amp; MIM (16:9)</a> &nbsp;|&nbsp; 中文版海报：<a href="docs/assets/openpeec_ihp_social_hero.png">横版总览 (16:9)</a> · <a href="docs/assets/openpeec_ihp_social_xhs_portrait.png">竖版信息卡 (3:4)</a> · <a href="docs/assets/openpeec_ihp_social_mmwave_card.png">亚太赫兹与 MIM 专题 (16:9)</a>
@@ -25,46 +26,50 @@
 
 ## Highlights / 核心概览
 
-**OpenPEEC v0.7.3** is a unified full-wave 2.5D/3D PEEC/MPIE electromagnetic extraction engine taking standard **GDSII + plain-text `.proc` stackups** directly to **Touchstone `.sNp` S-parameters** with transparent pre-symmetrization reciprocity and unclamped passivity QA—covering single spiral inductors, 40 nm MIM capacitors, 200 GHz D-Band baluns, and chip-scale multi-device RF frontends on a single CUDA GPU or multi-core CPU.
+**OpenPEEC v0.7.5** is a unified full-wave 2.5D/3D PEEC/MPIE electromagnetic extraction engine taking standard **GDSII + plain-text `.proc` stackups** directly to **Touchstone `.sNp` S-parameters** with transparent pre-symmetrization reciprocity and unclamped passivity QA—covering single spiral inductors, 40 nm MIM capacitors, 200 GHz D-Band baluns, and chip-scale multi-device RF frontends on a single CUDA GPU or multi-core CPU.
 
-**OpenPEEC v0.7.3** 提供**单器件到全芯片统一入口**的全波电磁提取管线：直接输入标准 **GDSII 版图** 与纯文本 **`.proc` 工艺栈**，输出标准 **Touchstone `.sNp`** S 参数并自动打印对称化前原始互易（`rec_raw_max`）与未钳位原始无源（`sv_raw_max`）诚实质检卡。
+**OpenPEEC v0.7.5** 提供**单器件到全芯片统一入口**的全波电磁提取管线：直接输入标准 **GDSII 版图** 与纯文本 **`.proc` 工艺栈**，输出标准 **Touchstone `.sNp`** S 参数并自动打印对称化前原始互易（`rec_raw_max`）与未钳位原始无源（`sv_raw_max`）诚实质检卡。
 
-> **Versioning Note**: OpenPEEC adopts standard open-source Semantic Versioning (`0.7.x`), with `v0.7.3` as the current Latest Release.
+> **Versioning Note**: OpenPEEC adopts standard open-source Semantic Versioning (`0.7.x`), with **`v0.7.5`** as the current Latest Release. See [`CHANGELOG.md`](CHANGELOG.md) for the complete release history.
 
 ---
 
-## What's New in v0.7.3 / v0.7.3 核心里程碑
+## What's New in v0.7.5 / v0.7.5 核心更新
 
-Building on the conformal meshing, distributed wide via, causal complex skin impedance, and `--accuracy standard|high` architecture, **`v0.7.3`** focuses on numerical hardening, honest physical QA auditing, and wide boundary-edge port excitation:
+Building on the `v0.7.3` numerical hardening and honest QA foundation, **`v0.7.5`** resolves Issue `#1`, fixes 5 deep code-review findings, adds high-Q / thick-metal physics improvements, and delivers major CPU/GPU memory and kernel upgrades—backed by **79/79** self-contained regression tests (`0` failures, `0` warnings):
 
-1. **All 16 Code-Audit P0 Defects Resolved + Self-Contained Regression Suite (`tests/test_p0_regression.py`)**:
-   - **Solvers & C++ Kernels (`P0-1`–`P0-6`)**: Eliminated Hoer-Love far-field collinear mutual-inductance cancellation (`rel < 1.7e-7`), fixed 45° oblique filament accumulation (`+=`) and disjoint `'H'` grouping in full-chip H-ACA and FMM, isolated CPU MBF `near_blocks` against aliasing, preserved non-50 Ω `z0` across Dense → H-ACA fallbacks, and added `isfinite` FP32-LU NaN/Inf detection with automatic FP64 recovery.
-   - **Mesher, Vias, Stackup & Discovery (`P0-7`–`P0-16`, `P1-9`, $t/\delta$ gate)**: Guarded CMP slot healing against closing apertures occupied by isolated pads/islands, fixed via area-table lookup (comparing area in µm² rather than $\sqrt{\text{area}}$) and removed synthetic density guesses on single large vias, wired `validate_peec_mesh` seam/open-port auditing into `build_gds_mesh`, fixed centered trace label snapping and multi-pad same-name parallel attachment, retained leading `layer infinity` lossy silicon substrates in `.proc`, enabled GDS `PATH` and non-rectangular polygon handling in `discovery.py`, replaced synthetic RF-MOM T-junctions with real metal geometry, upgraded MOM tap discovery to 3D connectivity with `port_defs` pass-through, and gated thin-metal Z-slicing on $t / \delta(f_{\max}) > 1.2$.
-   - **18/18 Self-Contained Unit Tests**: `tests/test_p0_regression.py` uses 100% synthetic GDSII/stackup geometries with zero external foundry files and runs cleanly via `python3 tests/test_p0_regression.py` or `pytest`.
-2. **Honest Pre-Symmetrization & Unclamped QA Telemetry (`postprocess.py`, `afs.py`, `cli.py`)**:
-   - Reports pre-symmetrization raw reciprocity (`rec_raw_max`, `rec_raw_abs`) and unclamped exact-sample singular values (`sv_raw_max`) directly in the QA Summary Card.
-   - Exact EM samples in AFS are strictly read-only (`protected_indices`) and never singular-value clamped; `n_clamped` transparently counts any clamped interpolated points (typically `0`).
-   - CLI exits with status code **`3`** if any QA gate fails (non-finite S-parameters, AFS non-convergence, `sv_raw_max > 1.005` on explicit-reference ports, or `rec_raw_max > 1e-2`).
-3. **Internal Wide-Edge Distributed Ports (`mesher.py`, Case 2B)**:
-   - Labels placed near wide (`> 16 µm`) Tier 2B cut-cell or 45°/oblique boundary edges automatically attach via outermost half-cell boundary filaments with power-conjugate uniform-current weights (`port_weights`), eliminating single-node spreading resistance and inductance artifacts while preserving strict reciprocity.
-4. **Bilingual 300 DPI Showcase Suite (`demos/plot_social_showcase.py --lang zh|en|both`)**:
-   - Added publication-grade English 300 DPI posters alongside refreshed Chinese posters driven 100% from open-source IHP SG13G2 data.
+1. **CLI `--freq` Explicit Unit Parsing & OOM Guard (Fixes [#1](https://github.com/sylviagwen/OpenPEEC/issues/1))**:
+   - Fixed `_parse_single_freq_hz` so explicit unprefixed `Hz` values (`1Hz`, `1000000000Hz`, `1Hz:3Hz:1Hz`) are parsed strictly in Hz while bare numbers continue to default to GHz; added an upfront sweep-size guard rejecting excessive frequency counts before memory allocation.
+2. **5 Critical Code-Review Fixes (`tests/test_review_5findings.py`)**:
+   - **Green's Table Diagonal `rho_grid` Coverage (`green.py`, `solver_dense.py`, `solver_haca.py`)**: Extended diagonal/coaxial `rho_grid` bounds monotonically across wide-panel equivalent radii, preventing negative self-potential coefficients (`P_ii < 0`) in native Dense and H-ACA kernels.
+   - **GDS Discovery Fidelity (`discovery.py`)**: Fixed nm-unit GDS scaling, nested `AREF` transforms, non-rectangular/riser area accounting, sub-50 nm orthogonal polygon preservation, long narrow 45° trace inscribed coverage, and safe fallback on magnification or non-D4 rotations.
+   - **History-Independent Caching (`mesher.py`, `stackup.py`)**: Removed cross-call material/mesh history dependence and tracked `ParsedProcess` mutations in stackup memoization.
+   - **Sub-Hz Frequency Endpoints (`cli.py`)**: Preserved exact sub-Hz sweep endpoints and explicit unit suffixes across lists and `start:stop:step` ranges.
+   - **Strict `1.0x` GMRES Gate, `--no-afs` Direct Solve & Honest QA Exposure (`solver_haca.py`, `solver_fmm.py`, `router.py`, `afs.py`, `postprocess.py`, `cli.py`)**: Enforced strict `<= 1.0x` GMRES tolerance convergence checks, propagated `gmres_converged` through AFS and Touchstone QA headers, ensured `--no-afs` / `afs=False` solves every requested frequency directly without legacy Dense interpolation, and prevented fabricated `rms_all` metrics on non-overlapping reference grids.
+3. **Physics & Numerical Enhancements**:
+   - **Thick-Metal Edge Skin-Effect & Causal Complex Skin (`mesher.py`, `solver_dense.py`)**: Enhanced thick-metal edge skin discretization, unified complex skin impedance across Dense/H-ACA/FMM, stabilized complex Sommerfeld contour integration through 100–200 GHz, and extracted complex `C_inf` on lossy dielectrics.
+   - **Wide-Port Boundary Option (`--equipotential-ports`)**: Added equipotential wide-edge port boundaries alongside the default uniform current-density wide-edge port excitation.
+   - **High-Q Adaptive Frequency Sweep (`afs.py`)**: Refactored high-Q Loewner/AAA adaptive refinement with causal RHP pole guards to eliminate spurious passband notches while keeping exact EM samples strictly read-only (`protected_indices`).
+   - **Far-Field FP64 Accumulation GPU Kernel & Kernel ABI `v705` (`solver_dense.py`, `fmm.py`, `_kernels.py`)**: Added FP64 far-field accumulation, dynamic `green.eps_at()` dielectric lookup, `kh_max`-adaptive FMM Chebyshev order, and mandatory `openpeec_kernel_abi_version() == 705` ABI verification on load.
+4. **Memory & Performance Upgrades**:
+   - **H-ACA `MADV_NOHUGEPAGE` Guard (`_haca_core.cpp`)**: Prevents Linux Transparent Huge Page stalls on large H-ACA buffers.
+   - **Zero-Copy Aliasing Fix & Row-Strip CPU Matvec (`solver_haca.py`, `_haca_core.cpp`)**: Eliminated CPU/GPU zero-copy buffer aliasing and removed per-thread full-vector `Y_local` allocations.
+   - **Tiered CPU/GPU Schur LU Ordering & Persistent AFS Tree (`solver_haca.py`)**: Applied `MMD_AT_PLUS_A` / `COLAMD` ordering to significantly cut CPU peak RAM while maintaining full-wave speed, with `1x` static H-ACA tree reuse across adaptive frequency sweeps.
+   - **FMM VRAM Reclamation & Full-Precision Passivity Audit (`fmm.py`, `solver_fmm.py`, `postprocess.py`)**: Added single-slot work buffers, GMRES `max_krylov_mb` column batching, explicit GPU VRAM reclamation, Touchstone 1.0 default `MA` + `R z0` propagation, and full-precision passivity/reciprocity auditing.
 
-### Open-Source IHP SG13G2 Validation (`v0.7.3`)
+### Open-Source Verification Summary (`v0.7.5`)
 
-Verified on the 100% open-source IHP SG13G2 70-case suite under honest un-clamped / pre-symmetrization QA (`0` air bridges, `0` broken bridges, `0` open ports, `max_rec_raw = 6.1e-7`, `n_clamped = 0`):
-
-| Open-Source IHP SG13G2 Case / Suite | Open-Source / Measured Validation | Honest QA Telemetry | Notes |
+| Open-Source Suite / IHP SG13G2 Benchmark | Open-Source / Measured Validation | Honest QA Telemetry | Notes |
 |---|---:|---|---|
-| **Full Tape-Out Stress Suite (70 Cases)** | **`70 / 70 PASS`** | `max_rec_raw = 6.1e-7` · `0` clamped | `0` air/broken bridges · `0` open ports |
+| **Self-Contained Regression Suite (`tests/`)** | **`79 / 79 PASS`** | `0` failures · `0` warnings | 18 P0 + 48 P1/P2/Perf + 13 Code-Review A1–A5 tests (GPU & CPU) |
+| **IHP SG13G2 Full Stress Suite (70 Cases)** | **`70 / 70 PASS`** | `0` air/broken bridges · `0` open ports | Strict unclamped / pre-symmetrization QA (`n_clamped = 0`) |
 | **`Demo 01` 6.2 nH Silicon Spiral (`0.5–14 GHz`)** | **`2.92%`** vs Palace 3D FEM · **`4.55%`** vs VNA | `sv_max = 0.9916` · `rec_max = 0` | GPU `17.7 s` (`0.38 GB` VRAM) / 4-core CPU `22.2 s` |
 | **`Demo 02` 100–200 GHz D-Band Balun** | **`0.175 dB`** max `\|ΔS21\|` vs Palace AMR5 | `sv_max = 0.9559` · `rec_max = 0` | `0.128 dB` RMS `\|ΔS21\|`, `4.26%` S-RMS, `1.12 GB` VRAM |
 | **`Demo 03` 40 nm Ultra-Thin MIM Balun (`7,811` polys)** | **`2.22%`** S-RMS vs Palace AMR2 | `sv_max = 0.9407` · `max \|ΔS21\| = 0.131 dB` | Analytic 4D `G4` + GPU FMM v2.0 (`115.2 s` for 26-pt AFS) |
 | **`Demo 04` 64-Bypass MOM (`3,840` Fingers) + RF Chip** | **`77.7 s`** (50 pts AFS + MBF) | `sv_max = 0.9934` · `rec_max = 0` | Single RTX 4090 GPU: `3.86 GB` RAM / `1.67 GB` VRAM |
-| **`Gate 0` Self-Contained P0 Regression** | **`18 / 18 PASS`** | `16/16 P0` + `P1-9` + `t/δ` gate | Runs in `< 4 s` on GPU / CPU (`tests/test_p0_regression.py`) |
 
 <div align="center">
-<img src="docs/assets/openpeec_ihp_social_mmwave_card_en.png" alt="OpenPEEC v0.7.3 Sub-THz 200 GHz, 40nm MIM & 70/70 Validation Card" width="96%"/>
+<img src="docs/assets/openpeec_ihp_social_mmwave_card_en.png" alt="OpenPEEC Sub-THz 200 GHz, 40nm MIM & 70/70 Validation Card" width="96%"/>
 </div>
 
 ---
@@ -90,17 +95,17 @@ pip install cupy-cuda12x
 bash openpeec/kernels/build.sh
 ```
 
-This builds the 4 native C++/OpenMP acceleration libraries (`_fast_green.so`, `_fast_kernels.so`, `_haca_core.so`, `_fmm_p2p.so`) matched automatically to your host glibc/GCC ABI.
+This builds the 4 native C++/OpenMP acceleration libraries (`_fast_green.so`, `_fast_kernels.so`, `_haca_core.so`, `_fmm_p2p.so`) exporting ABI `v705`, matched automatically to your host glibc/GCC ABI.
 
 ### Step 3: Verify, Test & Run Your First Full-Wave Extraction / 自检、回归与首次求解
 
 ```bash
-# 1. 2-second environment, kernel ABI & physics self-test
-openpeec version
+# 1. 2-second environment, kernel ABI v705 & physics self-test
+openpeec --version
 openpeec doctor
 
-# 2. Run the 18 self-contained P0 regression unit tests (< 4 s)
-python3 tests/test_p0_regression.py
+# 2. Run all 79 self-contained synthetic regression tests
+pytest -q tests/
 
 # 3. Fast 1-second layout health check (layers, floating ports, unstripped actives, dummy fill)
 openpeec check examples/inductor_50g.gds --proc examples/ihp_sg13g2.proc
@@ -111,7 +116,7 @@ openpeec run examples/inductor_50g.gds \
   --freq 1:50:1 \
   --out ./inductor_50g_std.s2p
 
-# 5. Signoff-grade extraction with --accuracy high
+# 5. Signoff-grade extraction with --accuracy high (or explicit Hz units, e.g. --freq 1Hz,1MHz,1GHz)
 openpeec run examples/inductor_50g.gds \
   --proc examples/ihp_sg13g2.proc \
   --accuracy high \
@@ -129,7 +134,7 @@ bash examples/run_examples.sh
 
 ## Reproducible Open-Source Benchmarks (IHP SG13G2) / 开源可复现基准套件
 
-All 4 showcase benchmarks live under [`demos/`](demos/README.md) with 100% open-source Apache-2.0 IHP SG13G2 `.proc` stackups, GDSII layouts, open-source/measured reference Touchstone S-parameters (fabricated silicon wafer VNA measurement and open-source AWS Palace 3D FEM), recorded benchmark telemetry ([`demos/results/benchmark_summary.json`](demos/results/benchmark_summary.json)), and the bilingual 300 DPI plotting script ([`demos/plot_social_showcase.py`](demos/plot_social_showcase.py)).
+All 4 showcase benchmarks live under [`demos/`](demos/README.md) with 100% open-source Apache-2.0 IHP SG13G2 `.proc` stackups, GDSII layouts, open-source/measured reference Touchstone S-parameters (fabricated silicon wafer VNA measurement and open-source AWS Palace 3D FEM), recorded benchmark telemetry ([`demos/results/benchmark_summary.json`](demos/results/benchmark_summary.json)), honest demo QA verification (`audit_demo_qa` / `verify_demo_outputs`), and the bilingual 300 DPI plotting script ([`demos/plot_social_showcase.py`](demos/plot_social_showcase.py)).
 
 | # | Benchmark | Freq Grid | OpenPEEC Runtime & Memory | Open-Source / Measured Accuracy & Physics | One-Click Repro |
 |---|---|---|---:|---|---|
@@ -138,7 +143,7 @@ All 4 showcase benchmarks live under [`demos/`](demos/README.md) with 100% open-
 | **03** | **40 nm Ultra-Thin MIM Balun** (`7,811` polys) | `17–22 GHz` (6 pts / 26 pts AFS) | GPU `115.2 s` (26-pt AFS)<br>`4.14 GB` RAM / `1.84 GB` VRAM | **`2.22%`** S-RMS vs Palace 3D FEM AMR2<br>**`0.131 dB`** max `\|ΔS21\|` · `sv_max=0.9407` | `python3 demos/demo_03_mim_balun_40nm/run.py` |
 | **04** | **64-Bypass MOM (`3,840` Fingers) + Dual-Stage RF Chip** | `0.3–15.0 GHz` (50 pts) | GPU `77.7 s` (6 AFS solves + MBF)<br>`3.86 GB` RAM / `1.67 GB` VRAM | Chip-scale `480 × 507 µm` die (`7.08 pF` MOMs)<br>`sv_max=0.9934` · strictly passive & reciprocal | `python3 demos/demo_04_high_bypass_chip_scale/run.py` |
 
-Run all 4 demos or regenerate both English and Chinese 300 DPI posters:
+Run all 4 demos with independent honest QA auditing or regenerate both English and Chinese 300 DPI posters:
 
 ```bash
 python3 demos/run_all_demos.py
@@ -154,27 +159,36 @@ OpenPEEC unifies single-device extraction and full-chip multi-device simulation 
 ```mermaid
 flowchart LR
     IN["GDSII + .proc"] --> PRE["precheck.py\n1-2s Layout Audit"]
-    IN --> STACK["stackup.py\nN-Layer .proc Parser"]
+    IN --> STACK["stackup.py\nAST-Safe .proc Parser"]
     PRE & STACK --> DISC["discovery.py\nPATH/Non-Rect + 3D MOM Taps"]
-    DISC --> MESH["mesher.py\nWide Vias + Conformal Strips\n+ Case 2B Ports + Validation"]
+    DISC --> MESH["mesher.py\nWide Vias + Edge Skin\n+ Case 2B / Equipotential Ports"]
     MESH --> ROUTE{"router.py\nmode='auto'\naccuracy='standard|high'"}
-    ROUTE -->|"Compact\nGPU MNA<=36k"| DENSE["solver_dense.py\nCUDA / OpenMP Dense LU\n+ FP32-NaN Recovery"]
-    ROUTE -->|"Mid-Large / CPU"| HACA["solver_haca.py\nZero-Dense H-ACA\n+ Block-LDU GMRES"]
+    ROUTE -->|"Compact\nGPU MNA<=36k"| DENSE["solver_dense.py\nCUDA / OpenMP Dense LU\n+ Far-Field FP64 + NaN Recovery"]
+    ROUTE -->|"Mid-Large / CPU"| HACA["solver_haca.py\nZero-Dense H-ACA\n+ Tiered Schur LU + Strict GMRES"]
     ROUTE -->|"Chip-Scale\nGPU MNA>=80k"| FMM["fmm.py + solver_fmm.py\n2.5D ML-bbFMM v2.0\n+ M2L SVD + MBF"]
-    DENSE & HACA & FMM --> GREEN["green.py + C++/OpenMP Kernels\nN-Layer Sommerfeld + 4D G4"]
-    DENSE & HACA & FMM --> AFS["afs.py\nRead-Only-Exact Loewner/AAA AFS"]
+    DENSE & HACA & FMM --> GREEN["green.py + C++/OpenMP Kernels\nABI v705 Sommerfeld + 4D G4"]
+    DENSE & HACA & FMM --> AFS["afs.py\nHigh-Q Read-Only-Exact AFS"]
     AFS --> OUT["postprocess.py\nTouchstone .sNp + Honest QA (rc=3)"]
 ```
 
 ### Key Technical Pillars
 
-- **Full-Wave N-Layer Sommerfeld Green's Function (`green.py`, `_fast_green.cpp`)**: Handles arbitrary multi-layer lossy silicon, SOI, and BEOL dielectric stacks (including leading `layer infinity` substrates) with OpenMP-accelerated 64-point Hankel integration and smooth 3-segment cubic spline tables.
-- **Analytic 4D Closed-Form Parallel-Plate Potential (`exact_rect_G4`) & Far-Field-Safe Hoer-Love Inductance**: Eliminates quadrature breakdown on ultra-thin dielectrics (e.g., 40 nm Si₃N₄ MIM capacitors) and prevents far-field collinear mutual-inductance cancellation across all C++/OpenMP and CUDA kernels.
-- **Distributed Wide Vias, Conformal Angled Strips, Case 2B Wide-Edge Ports & Causal Complex Skin (`mesher.py`, `solver_dense.py`)**: Resolves 3D via current spreading, angled trace geometry, wide cut-cell/oblique boundary port excitation, $t/\delta$-gated thin-metal Z-slicing, and high-frequency internal reactance $X_{\text{eff}}(\omega)$ uniformly across Dense, H-ACA, and FMM engines.
-- **Zero-Dense Orientation-Decoupled H-ACA (`solver_haca.py`, `_haca_core.cpp`)**: Hierarchical ACA compression with Block-LDU / Nodal-Schur preconditioned GMRES for both CUDA GPU and CPU OpenMP hosts.
-- **2.5D GPU ML-bbFMM v2.0 + Archetype MBF (`fmm.py`, `solver_fmm.py`, `mbf.py`, `_fmm_p2p.cpp`)**: Cross-layer Tucker + canonical half-plane M2L SVD compression with Two-Level Cell-Schur inner smoother, Flexible Block-GMRES, and repeating bypass-MOM Macro Basis Function reuse.
-- **Honest Adaptive Frequency Sweep & QA Gate (`afs.py`, `postprocess.py`, `cli.py`)**: Conjugate-symmetric vector Loewner/AAA interpolation keeping exact EM samples strictly unclamped (`protected_indices`), reporting pre-symmetrization `rec_raw_max` and `sv_raw_max`, and returning CLI exit code `3` on QA violation.
-- **Pre-Simulation Layout Health Check (`precheck.py`)**: 1–2 second non-destructive audit catching floating pad ports, unstripped active transistors/poly resistors, dummy fill, and seal rings before meshing.
+- **Full-Wave N-Layer Sommerfeld Green's Function (`green.py`, `_fast_green.cpp`)**: Handles arbitrary multi-layer lossy silicon, SOI, and BEOL dielectric stacks with deformed diagonal Hankel-64 contour stability through 100–200 GHz, complex static `C_inf` extraction on lossy dielectrics, and wide-panel monotonic `rho_grid` splines.
+- **Analytic 4D Closed-Form Parallel-Plate Potential (`exact_rect_G4`) & Far-Field-Safe Hoer-Love Inductance**: Eliminates quadrature breakdown on ultra-thin dielectrics (e.g., 40 nm Si₃N₄ MIM capacitors) and prevents far-field collinear mutual-inductance cancellation across all ABI `v705` C++/OpenMP and CUDA kernels.
+- **Thick-Metal Edge Skin, Distributed Wide Vias & Wide-Edge Ports (`mesher.py`, `solver_dense.py`)**: Resolves 3D via current spreading, angled trace geometry, thick-metal edge skin effects, uniform-current or `--equipotential-ports` wide-edge port boundaries, $t/\delta$-gated thin-metal Z-slicing, and causal complex skin impedance uniformly across Dense, H-ACA, and FMM engines.
+- **Zero-Dense Orientation-Decoupled H-ACA (`solver_haca.py`, `_haca_core.cpp`)**: Hierarchical ACA compression with `MADV_NOHUGEPAGE`, row-strip OpenMP matvec, tiered `MMD_AT_PLUS_A`/`COLAMD` Schur LU ordering, persistent AFS tree reuse, and strict `1.0x` GMRES convergence auditing.
+- **2.5D GPU ML-bbFMM v2.0 + Archetype MBF (`fmm.py`, `solver_fmm.py`, `mbf.py`, `_fmm_p2p.cpp`)**: Cross-layer Tucker + canonical half-plane M2L SVD compression with `kh_max`-adaptive Chebyshev order, single-slot work buffers, Flexible Block-GMRES, and repeating bypass-MOM Macro Basis Function reuse.
+- **Honest Adaptive Frequency Sweep & QA Gate (`afs.py`, `postprocess.py`, `cli.py`)**: High-Q conjugate-symmetric Loewner/AAA interpolation with causal RHP pole guards, strictly read-only exact EM samples (`protected_indices`), full-precision `rec_raw_max`/`sv_raw_max` telemetry, and CLI exit code `3` on QA violation.
+
+---
+
+## Known Scope & Limitations / 已知适用范围与限制
+
+1. **Planar 2.5D Layered Substrates**: OpenPEEC uses a 2.5D planar multilayer Sommerfeld Green's function targeting DC–200 GHz planar CMOS / BiCMOS / SOI interconnects and passive structures. Non-planar 3D dielectric cavities, wirebond/solder-ball packages, and far-field antenna radiation patterns are outside scope—use a full 3D FEM solver (such as AWS Palace) for those problems.
+2. **Passive Extraction Only**: Active transistors (MOS/BJT) and high-sheet-resistance polysilicon resistors must be stripped from the layout before extraction with ports placed at the device terminals (`openpeec check` automatically flags unstripped active cells).
+3. **GPU Requirement for `--mode fmm`**: The 2.5D ML-bbFMM v2.0 engine currently requires an NVIDIA CUDA GPU (`cupy`). On CPU-only hosts, `--mode auto` seamlessly runs OpenMP Dense and H-ACA with identical PEEC/MPIE physics.
+4. **Plain-Text `.proc` Stackups Only**: Encrypted or proprietary binary stackup formats are not supported.
+5. **Unreferenced Single-Ended Ports**: Ports without an explicit local return reference (`:ref`) use return-path-to-infinity semantics, which can physically exhibit `sv_raw_max > 1.005` at high frequencies; specify explicit local ground references (`-p P1=SIG:GND`) for passive S-parameter extraction in circuit simulation.
 
 ---
 
@@ -183,30 +197,33 @@ flowchart LR
 ```text
 OpenPEEC/
 ├── README.md                          # Project overview, benchmarks & quick start
+├── CHANGELOG.md                       # Release changelog (v0.7.5, v0.7.3)
 ├── LICENSE                            # Apache License 2.0
 ├── pyproject.toml                     # PEP 621 packaging & `openpeec` CLI entry point
 ├── requirements.txt                   # Core Python dependencies (+ optional CuPy/Matplotlib)
-├── openpeec/                          # OpenPEEC v0.7.3 Python + C++/OpenMP engine
-│   ├── cli.py                         # Unified planar EM CLI + honest QA Summary Card (exit code 3)
+├── openpeec/                          # OpenPEEC v0.7.5 Python + C++/OpenMP engine
+│   ├── cli.py                         # Unified CLI, unit-aware --freq & honest QA (exit code 3)
 │   ├── router.py                      # Unified auto-router + --accuracy standard|high tiering
-│   ├── stackup.py                     # Plain-text .proc stackup parser
+│   ├── stackup.py                     # AST-safe plain-text .proc stackup parser
 │   ├── precheck.py                    # 1-2 s layout health check & clutter filter
 │   ├── discovery.py                   # Repeating MOM & RF-MOM archetype detector
-│   ├── mesher.py                      # Adaptive PEEC/MPIE mesher (wide vias, Case 2B ports, 2D skin)
+│   ├── mesher.py                      # Adaptive PEEC/MPIE mesher (wide vias, edge skin, Case 2B ports)
 │   ├── green.py                       # N-layer lossy Sommerfeld Green's function
 │   ├── mbf.py                         # 3D Galerkin Macro Basis Function pre-solver
-│   ├── solver_dense.py                # GPU CUDA + CPU OpenMP Dense solver + FP32-NaN recovery
-│   ├── solver_haca.py                 # Zero-Dense H-ACA + Block-LDU GMRES solver
+│   ├── solver_dense.py                # GPU CUDA + CPU OpenMP Dense solver + far-field FP64
+│   ├── solver_haca.py                 # Zero-Dense H-ACA + tiered Schur LU + strict GMRES
 │   ├── fmm.py & solver_fmm.py         # 2.5D GPU ML-bbFMM v2.0 + M2L SVD solver
-│   ├── afs.py                         # Loewner/AAA AFS with read-only exact EM samples
-│   ├── postprocess.py                 # Touchstone .sNp I/O & honest raw S-parameter QA audit
-│   ├── _xp.py & _kernels.py           # GPU/CPU backend shim & multi-ABI kernel loader
-│   └── kernels/                       # 4 C++/OpenMP kernels + ABI-aware build.sh
+│   ├── afs.py                         # High-Q Loewner/AAA AFS with read-only exact EM samples
+│   ├── postprocess.py                 # Touchstone .sNp I/O & full-precision honest QA audit
+│   ├── _xp.py & _kernels.py           # GPU/CPU backend shim & ABI v705 kernel loader
+│   └── kernels/                       # 4 C++/OpenMP kernels (ABI v705) + build.sh
 ├── tests/
-│   └── test_p0_regression.py          # 18 self-contained synthetic-geometry P0 unit tests
+│   ├── test_p0_regression.py          # 18 self-contained synthetic-geometry P0 unit tests
+│   ├── test_p1_regression.py          # 48 self-contained P1/P2/performance/QA unit tests
+│   └── test_review_5findings.py       # 13 self-contained code-review (A1-A5) regression tests
 ├── docs/
 │   ├── USER_GUIDE.md                  # Full CLI, QA exit code 3 & workflow guide
-│   ├── CODE_READING_GUIDE.md          # 15-minute developer architecture & math map
+│   ├── CODE_READING_GUIDE.md          # Developer architecture & math map
 │   └── assets/                        # 300 DPI bilingual (EN + ZH) showcase figures
 ├── examples/                          # Lightweight 2-device quick-start examples (IHP SG13G2)
 └── demos/                             # Complete 4-benchmark IHP SG13G2 verification suite
@@ -216,9 +233,10 @@ OpenPEEC/
 
 ## Documentation / 文档导航
 
-- **[User Guide (`docs/USER_GUIDE.md`)](docs/USER_GUIDE.md)** — Installation, `v0.7.3` P0 hardening & honest QA guide (`sv_raw_max`, `rec_raw_max`, exit code `3`), `--accuracy standard|high`, CLI reference table, port annotation rules, and troubleshooting.
+- **[Changelog (`CHANGELOG.md`)](CHANGELOG.md)** — Detailed release notes for `v0.7.5` and `v0.7.3`.
+- **[User Guide (`docs/USER_GUIDE.md`)](docs/USER_GUIDE.md)** — Installation, `v0.7.5` upgrades, honest QA (`sv_raw_max`, `rec_raw_max`, exit code `3`), `--accuracy standard|high`, `--equipotential-ports`, CLI reference table, and troubleshooting.
 - **[Code Reading Guide (`docs/CODE_READING_GUIDE.md`)](docs/CODE_READING_GUIDE.md)** — Complete dataflow diagram, module-by-module index, MNA equations, auto-routing logic, and regression testing guide.
-- **[Open-Source Demo Suite (`demos/README.md`)](demos/README.md)** — Detailed setup, hardware disclosures, and reproduction commands for all 4 IHP SG13G2 benchmarks.
+- **[Open-Source Demo Suite (`demos/README.md`)](demos/README.md)** — Detailed setup, hardware disclosures, honest QA gate, and reproduction commands for all 4 IHP SG13G2 benchmarks.
 
 ---
 
@@ -237,9 +255,9 @@ OpenPEEC is released under the **[Apache License 2.0](LICENSE)**.
 ```bibtex
 @software{openpeec_2027,
   author       = {Sylvia Gwen},
-  title        = {{OpenPEEC v0.7.3}: Unified Full-Wave 2.5D/3D PEEC/MPIE Electromagnetic Solver with Conformal Meshing, Distributed Wide-Edge Ports, GPU ML-bbFMM v2.0, and Honest QA},
+  title        = {{OpenPEEC v0.7.5}: Unified Full-Wave 2.5D/3D PEEC/MPIE Electromagnetic Solver with Thick-Metal Skin Modeling, Wide-Edge Ports, GPU ML-bbFMM v2.0, and Honest QA},
   year         = {2027},
-  version      = {0.7.3},
+  version      = {0.7.5},
   url          = {https://github.com/sylviagwen/OpenPEEC},
   license      = {Apache-2.0}
 }

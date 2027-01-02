@@ -14,11 +14,26 @@ from __future__ import annotations
 import ctypes
 import math
 import os
+import sys
 import time
+import warnings
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 import numpy as np
 from ._xp import cp, cpsp as _xp_cpsp, lu_factor as _xp_lu_factor, lu_solve as _xp_lu_solve, HAS_CUPY
+
+MAX_ACA_RANK = 64
+
+
+def _validate_aca_max_rank(max_rank: int) -> int:
+    """P1-13 / P1-16: Hard Python-side guard matching compiled CUDA MAX_ACA_RANK=64 shared memory."""
+    mr = int(max_rank)
+    if mr < 1 or mr > MAX_ACA_RANK:
+        raise ValueError(
+            f"aca_max_rank={max_rank} out of allowed bounds [1, {MAX_ACA_RANK}] "
+            f"(exceeds compiled CUDA shared-memory MAX_ACA_RANK={MAX_ACA_RANK})."
+        )
+    return mr
 
 
 
@@ -94,13 +109,35 @@ _HLIB.precompute_p_near_static.restype = None
 
 _HLIB.assemble_p_haca_freq.argtypes = [
     _u8p, _dp, _dp, _dp, _dp, _dp, _dp, _dp, _dp,
-    _ip, _ip, ctypes.c_int, ctypes.c_int, _dp, _dp, _dp, _dp, _dp,
+    _ip, _ip, ctypes.c_int, ctypes.c_int, _dp, _dp, _dp, _dp, _dp, _dp,
     ctypes.c_int, _ip, _ip, _ip, _ip, _i64p, _dp, _dp,
     ctypes.c_int, _ip, _ip, _ip, _ip,
     ctypes.c_double, ctypes.c_int,
     _ip, _fp, _fp, _i64p, _i64p, ctypes.c_int,
 ]
 _HLIB.assemble_p_haca_freq.restype = None
+
+if hasattr(_HLIB, "probe_hmat_z_far_err_cpp"):
+    _HLIB.probe_hmat_z_far_err_cpp.argtypes = [
+        ctypes.c_int, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+        _dp, _dp, _dp, _dp, _dp, _dp, _dp,
+        _ip, _ip, ctypes.c_int, ctypes.c_int, _dp, _dp, _dp,
+        ctypes.c_int, _ip,
+        _ip, _ip, _ip, _ip, _ip, _i64p, _i64p, _fp, _fp,
+        _dp, _dp,
+    ]
+    _HLIB.probe_hmat_z_far_err_cpp.restype = ctypes.c_double
+
+if hasattr(_HLIB, "probe_hmat_p_far_err_cpp"):
+    _HLIB.probe_hmat_p_far_err_cpp.argtypes = [
+        _u8p, _dp, _dp, _dp, _dp, _dp, _dp,
+        _ip, ctypes.c_int, ctypes.c_int, _dp,
+        _dp, _dp, _dp, _dp,
+        ctypes.c_int, _ip,
+        _ip, _ip, _ip, _ip, _ip, _i64p, _i64p, _fp, _fp,
+        _dp, _dp,
+    ]
+    _HLIB.probe_hmat_p_far_err_cpp.restype = ctypes.c_double
 
 _HLIB.extract_hmat_coarse_galerkin.argtypes = [
     ctypes.c_int, _ip, _dp,
@@ -200,9 +237,11 @@ class _SingleThreadBLAS:
         return False
 
 
-def _fast_splu(A_sp: sp.csc_matrix, permc_spec: str = "COLAMD"):
-    """Exact SciPy SuperLU with symmetric minimum-degree ordering and single-thread BLAS."""
+def _fast_splu(A_sp: sp.csc_matrix, permc_spec: Optional[str] = None):
+    """Exact SciPy SuperLU with size-adaptive ordering (MMD_AT_PLUS_A on CPU & <=25k Schur; COLAMD only on >25k full-chip GPU Schur)."""
     A_csc = A_sp.tocsc() if not sp.isspmatrix_csc(A_sp) else A_sp
+    if permc_spec is None:
+        permc_spec = "COLAMD" if (HAS_CUPY and int(A_csc.shape[0]) > 25000) else "MMD_AT_PLUS_A"
     with _SingleThreadBLAS():
         return splu(A_csc, permc_spec=permc_spec)
 
@@ -271,7 +310,7 @@ def _build_nodal_lu(Y_sp: sp.csc_matrix, gpu_dense_max_n: int = 3500):
     """Auto-select GPU-native FP64 dense LU (for compact dense-block Schur) vs OpenMP FP64 SuperLU."""
     n = int(Y_sp.shape[0])
     dens = float(Y_sp.nnz) / max(float(n) * float(n), 1.0)
-    if n <= gpu_dense_max_n and dens >= 0.008 and Y_sp.nnz >= 40000:
+    if HAS_CUPY and n <= gpu_dense_max_n and dens >= 0.008 and Y_sp.nnz >= 40000:
         try:
             return GPUDenseLU(Y_sp)
         except Exception:
@@ -519,6 +558,142 @@ extern "C" __global__ void hmat_far_matvec_fp32_fast(
     }
 }
 
+// Mixed-precision FP32-storage / FP64-accumulation far-field matvec (exact FP64 linearity
+// matching CPU hmat_far_matvec_cpp; eliminates ~5e-7 FP32 X-truncation floor for tight gmres_tol < 5e-6).
+// Grid: (n_far,), Block: (128,)
+extern "C" __global__ void hmat_far_matvec_fp64_accum(
+    int n_far, int nrhs,
+    const int* __restrict__ row_off,
+    const int* __restrict__ col_off,
+    const int* __restrict__ blk_m,
+    const int* __restrict__ blk_n,
+    const int* __restrict__ blk_rank,
+    const long long* __restrict__ u_off,
+    const long long* __restrict__ v_off,
+    const float* __restrict__ U_c64,
+    const float* __restrict__ V_c64,
+    const double* __restrict__ X_c128,
+    double* __restrict__ Y_c128
+) {
+    int b = blockIdx.x;
+    if (b >= n_far) return;
+    int k = blk_rank[b];
+    if (k <= 0) return;
+
+    int r0 = row_off[b], c0 = col_off[b], m = blk_m[b], n = blk_n[b];
+    const float* U = U_c64 + 2LL * u_off[b];
+    const float* V = V_c64 + 2LL * v_off[b];
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int wid  = tid >> 5;
+
+    __shared__ double sm_re[MAX_ACA_RANK * 8];
+    __shared__ double sm_im[MAX_ACA_RANK * 8];
+    __shared__ double warp_re[4 * 8];
+    __shared__ double warp_im[4 * 8];
+
+    for (int rb = 0; rb < nrhs; rb += 8) {
+        int rcnt = nrhs - rb;
+        if (rcnt > 8) rcnt = 8;
+
+        for (int p = 0; p < k; ++p) {
+            const float* Vp = V + 2LL * p * n;
+            double pr[8] = {0,0,0,0,0,0,0,0};
+            double pi[8] = {0,0,0,0,0,0,0,0};
+            for (int jj = tid; jj < n; jj += 128) {
+                double vr = (double)Vp[2 * jj], vi = (double)Vp[2 * jj + 1];
+                const double* xp = X_c128 + 2LL * ((long long)(c0 + jj) * nrhs + rb);
+                for (int r = 0; r < rcnt; ++r) {
+                    double xr = xp[2*r], xi = xp[2*r + 1];
+                    pr[r] += vr * xr - vi * xi;
+                    pi[r] += vr * xi + vi * xr;
+                }
+            }
+            for (int r = 0; r < rcnt; ++r) {
+                double sr = warp_reduce_sum(pr[r]);
+                double si = warp_reduce_sum(pi[r]);
+                if (lane == 0) { warp_re[wid*8 + r] = sr; warp_im[wid*8 + r] = si; }
+            }
+            __syncthreads();
+            if (tid < rcnt) {
+                sm_re[p*8 + tid] = warp_re[tid] + warp_re[8+tid] + warp_re[16+tid] + warp_re[24+tid];
+                sm_im[p*8 + tid] = warp_im[tid] + warp_im[8+tid] + warp_im[16+tid] + warp_im[24+tid];
+            }
+            __syncthreads();
+        }
+
+        for (int ii = tid; ii < m; ii += 128) {
+            double ar[8] = {0,0,0,0,0,0,0,0};
+            double ai[8] = {0,0,0,0,0,0,0,0};
+            for (int p = 0; p < k; ++p) {
+                long long uidx = 2LL * ((long long)p * m + ii);
+                double ur = (double)U[uidx], ui = (double)U[uidx + 1];
+                int tb = p * 8;
+                for (int r = 0; r < rcnt; ++r) {
+                    double tr = sm_re[tb + r], ti = sm_im[tb + r];
+                    ar[r] += ur * tr - ui * ti;
+                    ai[r] += ur * ti + ui * tr;
+                }
+            }
+            double* yp = Y_c128 + 2LL * ((long long)(r0 + ii) * nrhs + rb);
+            for (int r = 0; r < rcnt; ++r) {
+                atomicAdd(yp + 2*r,     ar[r]);
+                atomicAdd(yp + 2*r + 1, ai[r]);
+            }
+        }
+
+        if (r0 != c0) {
+            __syncthreads();
+            for (int p = 0; p < k; ++p) {
+                const float* Up = U + 2LL * p * m;
+                double pr[8] = {0,0,0,0,0,0,0,0};
+                double pi[8] = {0,0,0,0,0,0,0,0};
+                for (int ii = tid; ii < m; ii += 128) {
+                    double ur = (double)Up[2 * ii], ui = (double)Up[2 * ii + 1];
+                    const double* xp = X_c128 + 2LL * ((long long)(r0 + ii) * nrhs + rb);
+                    for (int r = 0; r < rcnt; ++r) {
+                        double xr = xp[2*r], xi = xp[2*r + 1];
+                        pr[r] += ur * xr - ui * xi;
+                        pi[r] += ur * xi + ui * xr;
+                    }
+                }
+                for (int r = 0; r < rcnt; ++r) {
+                    double sr = warp_reduce_sum(pr[r]);
+                    double si = warp_reduce_sum(pi[r]);
+                    if (lane == 0) { warp_re[wid*8 + r] = sr; warp_im[wid*8 + r] = si; }
+                }
+                __syncthreads();
+                if (tid < rcnt) {
+                    sm_re[p*8 + tid] = warp_re[tid] + warp_re[8+tid] + warp_re[16+tid] + warp_re[24+tid];
+                    sm_im[p*8 + tid] = warp_im[tid] + warp_im[8+tid] + warp_im[16+tid] + warp_im[24+tid];
+                }
+                __syncthreads();
+            }
+
+            for (int jj = tid; jj < n; jj += 128) {
+                double ar[8] = {0,0,0,0,0,0,0,0};
+                double ai[8] = {0,0,0,0,0,0,0,0};
+                for (int p = 0; p < k; ++p) {
+                    long long vidx = 2LL * ((long long)p * n + jj);
+                    double vr = (double)V[vidx], vi = (double)V[vidx + 1];
+                    int tb = p * 8;
+                    for (int r = 0; r < rcnt; ++r) {
+                        double tr = sm_re[tb + r], ti = sm_im[tb + r];
+                        ar[r] += vr * tr - vi * ti;
+                        ai[r] += vr * ti + vi * tr;
+                    }
+                }
+                double* yp = Y_c128 + 2LL * ((long long)(c0 + jj) * nrhs + rb);
+                for (int r = 0; r < rcnt; ++r) {
+                    atomicAdd(yp + 2*r,     ar[r]);
+                    atomicAdd(yp + 2*r + 1, ai[r]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 // Single-pass multi-RHS block-diagonal FP32 inverse application (FP64 accumulation!)
 // Grid: (n_blks,), Block: (128,)
 extern "C" __global__ void apply_bdiag_inv_fp32_accum64(
@@ -594,21 +769,38 @@ class ClusterNode:
     right: Optional["ClusterNode"] = None
 
 
-def _build_cluster_tree(xy: np.ndarray, idx: np.ndarray, lo: int, hi: int, leaf_size: int) -> ClusterNode:
-    sub = xy[idx[lo:hi]]
-    xmin, ymin = float(np.min(sub[:, 0])), float(np.min(sub[:, 1]))
-    xmax, ymax = float(np.max(sub[:, 0])), float(np.max(sub[:, 1]))
+def _build_cluster_tree(
+    xy: np.ndarray,
+    idx: np.ndarray,
+    lo: int,
+    hi: int,
+    leaf_size: int,
+    half_ext: Optional[np.ndarray] = None,
+) -> ClusterNode:
+    sel = idx[lo:hi]
+    sub = xy[sel]
+    if half_ext is not None:
+        he = half_ext[sel]
+        xmin = float(np.min(sub[:, 0] - he[:, 0]))
+        xmax = float(np.max(sub[:, 0] + he[:, 0]))
+        ymin = float(np.min(sub[:, 1] - he[:, 1]))
+        ymax = float(np.max(sub[:, 1] + he[:, 1]))
+    else:
+        xmin, ymin = float(np.min(sub[:, 0])), float(np.min(sub[:, 1]))
+        xmax, ymax = float(np.max(sub[:, 0])), float(np.max(sub[:, 1]))
     dx, dy = xmax - xmin, ymax - ymin
     diam = math.hypot(dx, dy)
     if (hi - lo) <= leaf_size or diam < 1e-12:
         return ClusterNode(lo, hi, xmin, xmax, ymin, ymax, diam)
-    axis = 0 if dx >= dy else 1
+    cdx = float(np.ptp(sub[:, 0]))
+    cdy = float(np.ptp(sub[:, 1]))
+    axis = 0 if cdx >= cdy else 1
     mid = (lo + hi) // 2
-    vals = xy[idx[lo:hi], axis]
+    vals = sub[:, axis]
     order = np.argpartition(vals, mid - lo)
-    idx[lo:hi] = idx[lo:hi][order]
-    left = _build_cluster_tree(xy, idx, lo, mid, leaf_size)
-    right = _build_cluster_tree(xy, idx, mid, hi, leaf_size)
+    idx[lo:hi] = sel[order]
+    left = _build_cluster_tree(xy, idx, lo, mid, leaf_size, half_ext=half_ext)
+    right = _build_cluster_tree(xy, idx, mid, hi, leaf_size, half_ext=half_ext)
     return ClusterNode(lo, hi, xmin, xmax, ymin, ymax, diam, left, right)
 
 
@@ -641,8 +833,16 @@ class BlockPartition:
     f_n: np.ndarray
 
 
-def build_hmatrix_partition(xy: np.ndarray, leaf_size: int = 64, eta: float = 1.0) -> BlockPartition:
-    """Build 2D spatial quadtree and symmetric upper-triangle near/far block partition."""
+def build_hmatrix_partition(
+    xy: np.ndarray,
+    leaf_size: int = 64,
+    eta: float = 1.0,
+    half_ext: Optional[np.ndarray] = None,
+    atomic_ids: Optional[np.ndarray] = None,
+) -> BlockPartition:
+    """Build 2D spatial quadtree and symmetric upper-triangle near/far block partition (P1-14 element-extent safe)."""
+    if atomic_ids is not None:
+        return build_atomic_hmatrix_partition(xy, atomic_ids, leaf_size=leaf_size, eta=eta, half_ext=half_ext)
     n = len(xy)
     if n == 0:
         e32 = np.zeros(0, dtype=np.int32)
@@ -650,7 +850,7 @@ def build_hmatrix_partition(xy: np.ndarray, leaf_size: int = 64, eta: float = 1.
         return BlockPartition(0, e32, e32, 0, e32, e32, e32, e32, e64, 0, e32, 0, e32, e32, e32, e32)
 
     perm = np.arange(n, dtype=np.int32)
-    root = _build_cluster_tree(xy, perm, 0, n, leaf_size)
+    root = _build_cluster_tree(xy, perm, 0, n, leaf_size, half_ext=half_ext)
     inv_perm = np.empty(n, dtype=np.int32)
     inv_perm[perm] = np.arange(n, dtype=np.int32)
 
@@ -728,6 +928,8 @@ class HMatrixGPU:
         far_V_packed_c64: np.ndarray,
         u_off_packed: np.ndarray,
         v_off_packed: np.ndarray,
+        max_rank_limit: int = MAX_ACA_RANK,
+        copy_near_cpu: bool = True,
     ):
         self.part = part
         self.n = part.n
@@ -760,13 +962,37 @@ class HMatrixGPU:
         )
         self.avg_rank = float(np.mean(far_ranks)) if len(far_ranks) > 0 else 0.0
         self.max_rank_used = int(np.max(far_ranks)) if len(far_ranks) > 0 else 0
+        self.max_rank_limit = int(max_rank_limit)
+        self.n_rank_saturated = int(np.sum(far_ranks >= self.max_rank_limit)) if len(far_ranks) > 0 else 0
+        if self.n_rank_saturated > 0:
+            warnings.warn(
+                f"H-ACA rank saturation detected: {self.n_rank_saturated}/{len(far_ranks)} far blocks "
+                f"hit max_rank={self.max_rank_limit} (consider increasing aca_max_rank up to {MAX_ACA_RANK} or tightening eta).",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         dense_bytes = self.n * self.n * 16
         self.compression_ratio = dense_bytes / max(self.vram_bytes, 1)
 
         # Keep CPU views of near + far buffers for fast Two-Level coarse Galerkin & Block-LDU preconditioner assembly.
-        # P0-4: On pure CPU (HAS_CUPY=False), cp.asarray aliases near_c128_cpu directly — MUST .copy()
-        # so in-place preconditioner updates (e.g. magnetic MBF dB) never corrupt self.near_g!
-        self._near_cpu_ref = near_c128_cpu.copy() if (not HAS_CUPY) else near_c128_cpu
+        # R3-BLK-2 + P0-4:
+        # - On GPU (HAS_CUPY=True), near_c128_cpu may be backed by a reusable host scratch buffer (self._near_buf),
+        #   so NEVER zero-copy alias it: copy into an independent buffer (MADV_NOHUGEPAGE for >=16 MB) if requested,
+        #   else set None.
+        # - On CPU (HAS_CUPY=False), build_freq_gpu allocates a fresh local near_c128 per call so self.near_g is
+        #   owned exclusively by this HMatrixGPU; copy _near_cpu_ref when copy_near_cpu=True (P0-4 mutation guard).
+        if HAS_CUPY:
+            if copy_near_cpu:
+                if near_c128_cpu.nbytes >= 16 * 1024 * 1024:
+                    _near_copy = _empty_no_thp(near_c128_cpu.shape, dtype=near_c128_cpu.dtype)
+                    np.copyto(_near_copy, near_c128_cpu)
+                    self._near_cpu_ref = _near_copy
+                else:
+                    self._near_cpu_ref = near_c128_cpu.copy()
+            else:
+                self._near_cpu_ref = None
+        else:
+            self._near_cpu_ref = near_c128_cpu.copy() if copy_near_cpu else near_c128_cpu
         self._far_ranks_cpu = np.ascontiguousarray(far_ranks, dtype=np.int32)
         self._far_U_cpu = np.ascontiguousarray(far_U_packed_c64, dtype=np.complex64)
         self._far_V_cpu = np.ascontiguousarray(far_V_packed_c64, dtype=np.complex64)
@@ -799,19 +1025,29 @@ class HMatrixGPU:
                 ))
 
             if self.n_far > 0:
-                x_scale = float(cp.max(cp.abs(X_perm)))
-                if x_scale > 1e-30:
-                    X_f32 = cp.ascontiguousarray((X_perm * (1.0 / x_scale)).astype(cp.complex64))
-                    Y_far_f32 = cp.zeros((self.n, nrhs), dtype=cp.complex64)
-                    k_far = mod.get_function("hmat_far_matvec_fp32_fast")
-                    k_far((self.n_far,), (128,), (
+                if getattr(self, "fp64_far_accum", False):
+                    k_far64 = mod.get_function("hmat_far_matvec_fp64_accum")
+                    k_far64((self.n_far,), (128,), (
                         np.int32(self.n_far), np.int32(nrhs),
                         self.f_row_g, self.f_col_g, self.f_m_g, self.f_n_g, self.f_rank_g,
                         self.f_uoff_g, self.f_voff_g,
                         self.far_U_g.view(cp.float32), self.far_V_g.view(cp.float32),
-                        X_f32.view(cp.float32), Y_far_f32.view(cp.float32),
+                        X_f64, Y_f64,
                     ))
-                    Y += Y_far_f32.astype(cp.complex128) * x_scale
+                else:
+                    x_scale = float(cp.max(cp.abs(X_perm)))
+                    if x_scale > 1e-30:
+                        X_f32 = cp.ascontiguousarray((X_perm * (1.0 / x_scale)).astype(cp.complex64))
+                        Y_far_f32 = cp.zeros((self.n, nrhs), dtype=cp.complex64)
+                        k_far = mod.get_function("hmat_far_matvec_fp32_fast")
+                        k_far((self.n_far,), (128,), (
+                            np.int32(self.n_far), np.int32(nrhs),
+                            self.f_row_g, self.f_col_g, self.f_m_g, self.f_n_g, self.f_rank_g,
+                            self.f_uoff_g, self.f_voff_g,
+                            self.far_U_g.view(cp.float32), self.far_V_g.view(cp.float32),
+                            X_f32.view(cp.float32), Y_far_f32.view(cp.float32),
+                        ))
+                        Y += Y_far_f32.astype(cp.complex128) * x_scale
         else:
             _nt = max(1, int(os.environ.get("OMP_NUM_THREADS", "8")))
             X_c = np.ascontiguousarray(X_perm, dtype=np.complex128)
@@ -944,6 +1180,39 @@ class HMatrixGPU:
         self._far_voff_cpu = None
 
 
+_LIBC_MADVISE = None
+def _madvise_nohugepage(arr: np.ndarray) -> None:
+    """Hint Linux kernel MADV_NOHUGEPAGE on large (>=16 MB) host buffers to prevent THP compact_stall storms."""
+    global _LIBC_MADVISE
+    if not sys.platform.startswith("linux") or arr.nbytes < 16 * 1024 * 1024:
+        return
+    try:
+        if _LIBC_MADVISE is None:
+            libc = ctypes.CDLL("libc.so.6")
+            fn = libc.madvise
+            fn.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+            fn.restype = ctypes.c_int
+            _LIBC_MADVISE = fn
+        try:
+            page = int(os.sysconf("SC_PAGE_SIZE"))
+            if page <= 0:
+                page = 4096
+        except Exception:
+            page = 4096
+        addr = int(arr.ctypes.data)
+        aligned = addr & ~(page - 1)
+        length = int(arr.nbytes) + (addr - aligned)
+        _LIBC_MADVISE(ctypes.c_void_p(aligned), ctypes.c_size_t(length), 15)  # MADV_NOHUGEPAGE = 15
+    except Exception:
+        pass
+
+
+def _empty_no_thp(shape, dtype) -> np.ndarray:
+    arr = np.empty(shape, dtype=dtype)
+    _madvise_nohugepage(arr)
+    return arr
+
+
 def _pack_aca_factors(
     f_m: np.ndarray, f_n: np.ndarray, ranks: np.ndarray,
     U_slots: np.ndarray, V_slots: np.ndarray,
@@ -960,8 +1229,8 @@ def _pack_aca_factors(
         v_off[1:] = np.cumsum(v_lens[:-1])
     tot_u = int(np.sum(u_lens))
     tot_v = int(np.sum(v_lens))
-    U_pack = np.empty(tot_u, dtype=np.complex64)
-    V_pack = np.empty(tot_v, dtype=np.complex64)
+    U_pack = _empty_no_thp(tot_u, dtype=np.complex64)
+    V_pack = _empty_no_thp(tot_v, dtype=np.complex64)
     for b in range(n_far):
         ul = int(u_lens[b])
         vl = int(v_lens[b])
@@ -991,6 +1260,7 @@ class StaticZGroupHACA:
         eta: float = 1.0,
         n_threads: int = 16,
         proj_axis: int = -1,
+        atomic_ids: Optional[np.ndarray] = None,
     ):
         self.name = group_name
         self.proj_axis = int(proj_axis)
@@ -998,10 +1268,17 @@ class StaticZGroupHACA:
         self.n = len(orig_indices)
         if self.n == 0:
             self.part = build_hmatrix_partition(np.zeros((0, 2)), leaf_size, eta)
+            self.diag_L_orig = np.zeros(0, dtype=np.float64)
             return
 
         mid = 0.5 * (p0[orig_indices] + p1[orig_indices])
-        self.part = build_hmatrix_partition(mid[:, :2], leaf_size=leaf_size, eta=eta)
+        # P1-14: Include true filament physical half-extents in cluster bounding boxes
+        dl_abs = 0.5 * np.abs(p1[orig_indices, :2] - p0[orig_indices, :2])
+        wv_abs = 0.5 * widths[orig_indices, None] * np.abs(v_vec[orig_indices, :2])
+        half_ext = np.ascontiguousarray(dl_abs + wv_abs, dtype=np.float64)
+        self.part = build_hmatrix_partition(
+            mid[:, :2], leaf_size=leaf_size, eta=eta, half_ext=half_ext, atomic_ids=atomic_ids
+        )
         g_perm = self.orig_indices[self.part.perm]
         self.global_perm = np.ascontiguousarray(g_perm, dtype=np.int32)
 
@@ -1055,6 +1332,14 @@ class StaticZGroupHACA:
                     self.near_rho.ctypes.data_as(_dp), self.near_dot.ctypes.data_as(_dp),
                     n_threads,
                 )
+        # P1-7: Cache per-filament self inductance in permuted order for exact n_x_clamped accounting
+        diag_L_p = np.zeros(self.n, dtype=np.float64)
+        for bi in self.part.diag_near_indices:
+            r0 = int(self.part.n_row_off[bi])
+            m = int(self.part.n_m[bi])
+            off = int(self.part.n_data_off[bi])
+            diag_L_p[r0:r0 + m] = np.diag(self.near_L[off:off + m * m].reshape(m, m))
+        self.diag_L_p = diag_L_p
 
     def build_freq_gpu(
         self,
@@ -1064,19 +1349,36 @@ class StaticZGroupHACA:
         ga_re: np.ndarray, ga_im: np.ndarray,
         tol: float = 1e-4, max_rank: int = 40, n_threads: int = 16,
         x_eff_global: Optional[np.ndarray] = None,
+        copy_near_cpu: bool = True,
     ) -> HMatrixGPU:
+        max_rank = _validate_aca_max_rank(max_rank)
         p = self.part
         if self.n == 0:
             return HMatrixGPU(p, np.zeros(0, np.complex128), np.zeros(0, np.int32),
                               np.zeros(0, np.complex64), np.zeros(0, np.complex64),
-                              np.zeros(0, np.int64), np.zeros(0, np.int64))
+                              np.zeros(0, np.int64), np.zeros(0, np.int64),
+                              max_rank_limit=max_rank)
 
         r_eff_p = np.ascontiguousarray(r_eff_global[self.global_perm], dtype=np.float64)
         x_eff_p = (
             np.ascontiguousarray(x_eff_global[self.global_perm], dtype=np.float64)
             if x_eff_global is not None else np.zeros(self.n, dtype=np.float64)
         )
-        near_c128 = np.empty(p.tot_near_elems, dtype=np.complex128)
+        # P1-7: Exact reactance clamp count matching C++ kernel condition
+        if self.proj_axis == 0:
+            wt_p = self.u_p[:, 0] ** 2
+        elif self.proj_axis == 1:
+            wt_p = self.u_p[:, 1] ** 2
+        else:
+            wt_p = np.ones(self.n, dtype=np.float64)
+        im_diag_p = float(w) * self.diag_L_p
+        n_x_clamped = int(np.sum((im_diag_p > 0.0) & (im_diag_p + wt_p * x_eff_p < 0.25 * im_diag_p)))
+        if HAS_CUPY:
+            if getattr(self, "_near_buf", None) is None or len(self._near_buf) != p.tot_near_elems:
+                self._near_buf = _empty_no_thp(p.tot_near_elems, dtype=np.complex128)
+            near_c128 = self._near_buf
+        else:
+            near_c128 = np.empty(p.tot_near_elems, dtype=np.complex128)
 
         ranks = np.zeros(p.n_far, dtype=np.int32)
         u_slots_len = p.f_m.astype(np.int64) * max_rank
@@ -1086,8 +1388,18 @@ class StaticZGroupHACA:
         if p.n_far > 1:
             u_slot_off[1:] = np.cumsum(u_slots_len[:-1])
             v_slot_off[1:] = np.cumsum(v_slots_len[:-1])
-        U_slots = np.empty(int(np.sum(u_slots_len)), dtype=np.complex64)
-        V_slots = np.empty(int(np.sum(v_slots_len)), dtype=np.complex64)
+        tot_us = int(np.sum(u_slots_len))
+        tot_vs = int(np.sum(v_slots_len))
+        if HAS_CUPY:
+            if getattr(self, "_u_slots_buf", None) is None or len(self._u_slots_buf) < tot_us:
+                self._u_slots_buf = _empty_no_thp(tot_us, dtype=np.complex64)
+            if getattr(self, "_v_slots_buf", None) is None or len(self._v_slots_buf) < tot_vs:
+                self._v_slots_buf = _empty_no_thp(tot_vs, dtype=np.complex64)
+            U_slots = self._u_slots_buf[:tot_us]
+            V_slots = self._v_slots_buf[:tot_vs]
+        else:
+            U_slots = np.empty(tot_us, dtype=np.complex64)
+            V_slots = np.empty(tot_vs, dtype=np.complex64)
 
         ga_re_c = np.ascontiguousarray(ga_re, dtype=np.float64)
         ga_im_c = np.ascontiguousarray(ga_im, dtype=np.float64)
@@ -1149,7 +1461,50 @@ class StaticZGroupHACA:
         U_pack, V_pack, u_off, v_off = _pack_aca_factors(
             p.f_m, p.f_n, ranks, U_slots, V_slots, u_slot_off, v_slot_off
         )
-        return HMatrixGPU(p, near_c128, ranks, U_pack, V_pack, u_off, v_off)
+        del U_slots, V_slots
+        hm = HMatrixGPU(
+            p, near_c128, ranks, U_pack, V_pack, u_off, v_off,
+            max_rank_limit=max_rank, copy_near_cpu=copy_near_cpu,
+        )
+        hm.n_x_clamped = n_x_clamped
+        return hm
+
+    def probe_far_error(
+        self,
+        hmat: HMatrixGPU,
+        w: float, k0: float, rad_coeff: float,
+        n_fz: int, rho_grid: np.ndarray,
+        ga_re: np.ndarray, ga_im: np.ndarray,
+        n_probe: int = 8,
+        seed: int = 20250704,
+    ) -> float:
+        """Randomized probe self-check comparing ACA far blocks against exact direct kernel summation."""
+        p = self.part
+        if p.n_far == 0 or not hasattr(_HLIB, "probe_hmat_z_far_err_cpp") or hmat._far_U_cpu is None:
+            return 0.0
+        rng = np.random.default_rng(seed)
+        k_blk = min(int(n_probe), int(p.n_far))
+        probe_blks = np.ascontiguousarray(rng.choice(p.n_far, size=k_blk, replace=False), dtype=np.int32)
+        v_re = np.ascontiguousarray(rng.choice([-1.0, 1.0], size=self.n), dtype=np.float64)
+        v_im = np.ascontiguousarray(rng.choice([-1.0, 1.0], size=self.n), dtype=np.float64)
+        ga_re_c = np.ascontiguousarray(ga_re, dtype=np.float64)
+        ga_im_c = np.ascontiguousarray(ga_im, dtype=np.float64)
+        return float(_HLIB.probe_hmat_z_far_err_cpp(
+            int(self.proj_axis), float(w), float(k0), float(rad_coeff),
+            self.p0_p.ctypes.data_as(_dp), self.p1_p.ctypes.data_as(_dp),
+            self.u_p.ctypes.data_as(_dp), self.v_p.ctypes.data_as(_dp),
+            self.l_p.ctypes.data_as(_dp), self.w_p.ctypes.data_as(_dp), self.t_p.ctypes.data_as(_dp),
+            self.zid_p.ctypes.data_as(_ip), self.global_perm.ctypes.data_as(_ip), int(n_fz), len(rho_grid),
+            rho_grid.ctypes.data_as(_dp), ga_re_c.ctypes.data_as(_dp), ga_im_c.ctypes.data_as(_dp),
+            int(k_blk), probe_blks.ctypes.data_as(_ip),
+            p.f_row_off.ctypes.data_as(_ip), p.f_col_off.ctypes.data_as(_ip),
+            p.f_m.ctypes.data_as(_ip), p.f_n.ctypes.data_as(_ip),
+            hmat._far_ranks_cpu.ctypes.data_as(_ip),
+            hmat._far_uoff_cpu.ctypes.data_as(_i64p), hmat._far_voff_cpu.ctypes.data_as(_i64p),
+            hmat._far_U_cpu.view(np.float32).ctypes.data_as(_fp),
+            hmat._far_V_cpu.view(np.float32).ctypes.data_as(_fp),
+            v_re.ctypes.data_as(_dp), v_im.ctypes.data_as(_dp),
+        ))
 
 
 class StaticPaugHACA:
@@ -1160,6 +1515,7 @@ class StaticPaugHACA:
         p_lu: np.ndarray, p_lv: np.ndarray, pan_zid: np.ndarray,
         cell_centers_m: np.ndarray, z_q_cell: float, cell_r_eq: np.ndarray, cell_zid: int,
         leaf_size: int = 96, eta: float = 1.0, n_threads: int = 16,
+        atomic_ids: Optional[np.ndarray] = None,
     ):
         np_g = len(p_centers)
         n_cells = len(cell_centers_m)
@@ -1191,7 +1547,18 @@ class StaticPaugHACA:
             c_req[np_g:] = 0.75 * cell_r_eq
             zids[np_g:] = cell_zid
 
-        self.part = build_hmatrix_partition(centers[:, :2], leaf_size=leaf_size, eta=eta)
+        # P1-14: Include true panel & cell physical half-extents in cluster bounding boxes
+        half_ext = np.zeros((self.n_aug, 2), dtype=np.float64)
+        if np_g > 0:
+            half_ext[:np_g, 0] = 0.5 * (np.abs(p_lu * p_uvec[:, 0]) + np.abs(p_lv * p_vvec[:, 0]))
+            half_ext[:np_g, 1] = 0.5 * (np.abs(p_lu * p_uvec[:, 1]) + np.abs(p_lv * p_vvec[:, 1]))
+        if n_cells > 0:
+            half_ext[np_g:, 0] = cell_r_eq
+            half_ext[np_g:, 1] = cell_r_eq
+
+        self.part = build_hmatrix_partition(
+            centers[:, :2], leaf_size=leaf_size, eta=eta, half_ext=half_ext, atomic_ids=atomic_ids
+        )
         perm = self.part.perm
         self.is_cell_p = np.ascontiguousarray(is_cell[perm], dtype=np.uint8)
         self.centers_p = np.ascontiguousarray(centers[perm], dtype=np.float64)
@@ -1202,7 +1569,7 @@ class StaticPaugHACA:
         self.creq_p = np.ascontiguousarray(c_req[perm], dtype=np.float64)
         self.zid_p = np.ascontiguousarray(zids[perm], dtype=np.int32)
 
-        self.near_P0 = np.empty(self.part.tot_near_elems, dtype=np.float64)
+        self.near_P0 = _empty_no_thp(self.part.tot_near_elems, dtype=np.float64)
         if self.part.n_near > 0:
             _HLIB.precompute_p_near_static(
                 self.part.n_near,
@@ -1227,13 +1594,23 @@ class StaticPaugHACA:
         gp_re: np.ndarray, gp_re_cs: np.ndarray, gp_im_cs: np.ndarray,
         c_inf_mat: np.ndarray,
         tol: float = 5e-5, max_rank: int = 40, n_threads: int = 16,
+        c_inf_im_mat: Optional[np.ndarray] = None,
+        copy_near_cpu: bool = True,
     ) -> HMatrixGPU:
+        max_rank = _validate_aca_max_rank(max_rank)
         p = self.part
         pself_p = cell_pself_aug[p.perm]
         ps_re = np.ascontiguousarray(pself_p.real, dtype=np.float64)
         ps_im = np.ascontiguousarray(pself_p.imag, dtype=np.float64)
 
-        near_c128 = np.empty(p.tot_near_elems, dtype=np.complex128)
+        # Reuse large host scratch buffers on GPU only to avoid Linux THP compaction stalls;
+        # on CPU allocate fresh locals so buffers release immediately and never alias HMatrixGPU.near_g.
+        if HAS_CUPY:
+            if getattr(self, "_near_buf", None) is None or len(self._near_buf) != p.tot_near_elems:
+                self._near_buf = _empty_no_thp(p.tot_near_elems, dtype=np.complex128)
+            near_c128 = self._near_buf
+        else:
+            near_c128 = np.empty(p.tot_near_elems, dtype=np.complex128)
         ranks = np.zeros(p.n_far, dtype=np.int32)
         u_slots_len = p.f_m.astype(np.int64) * max_rank
         v_slots_len = p.f_n.astype(np.int64) * max_rank
@@ -1242,13 +1619,27 @@ class StaticPaugHACA:
         if p.n_far > 1:
             u_slot_off[1:] = np.cumsum(u_slots_len[:-1])
             v_slot_off[1:] = np.cumsum(v_slots_len[:-1])
-        U_slots = np.empty(int(np.sum(u_slots_len)), dtype=np.complex64)
-        V_slots = np.empty(int(np.sum(v_slots_len)), dtype=np.complex64)
+        tot_us = int(np.sum(u_slots_len))
+        tot_vs = int(np.sum(v_slots_len))
+        if HAS_CUPY:
+            if getattr(self, "_u_slots_buf", None) is None or len(self._u_slots_buf) < tot_us:
+                self._u_slots_buf = _empty_no_thp(tot_us, dtype=np.complex64)
+            if getattr(self, "_v_slots_buf", None) is None or len(self._v_slots_buf) < tot_vs:
+                self._v_slots_buf = _empty_no_thp(tot_vs, dtype=np.complex64)
+            U_slots = self._u_slots_buf[:tot_us]
+            V_slots = self._v_slots_buf[:tot_vs]
+        else:
+            U_slots = np.empty(tot_us, dtype=np.complex64)
+            V_slots = np.empty(tot_vs, dtype=np.complex64)
 
         gp_re_c = np.ascontiguousarray(gp_re, dtype=np.float64)
         gp_re_cs_c = np.ascontiguousarray(gp_re_cs, dtype=np.float64)
         gp_im_cs_c = np.ascontiguousarray(gp_im_cs, dtype=np.float64)
         cinf_c = np.ascontiguousarray(c_inf_mat, dtype=np.float64)
+        cinf_im_c = (
+            np.ascontiguousarray(c_inf_im_mat, dtype=np.float64)
+            if c_inf_im_mat is not None else np.zeros_like(cinf_c)
+        )
 
         _HLIB.assemble_p_haca_freq(
             self.is_cell_p.ctypes.data_as(_u8p),
@@ -1260,7 +1651,7 @@ class StaticPaugHACA:
             self.zid_p.ctypes.data_as(_ip), p.perm.ctypes.data_as(_ip), int(n_pz_all), len(rho_grid),
             rho_grid.ctypes.data_as(_dp),
             gp_re_c.ctypes.data_as(_dp), gp_re_cs_c.ctypes.data_as(_dp),
-            gp_im_cs_c.ctypes.data_as(_dp), cinf_c.ctypes.data_as(_dp),
+            gp_im_cs_c.ctypes.data_as(_dp), cinf_c.ctypes.data_as(_dp), cinf_im_c.ctypes.data_as(_dp),
             p.n_near,
             p.n_row_off.ctypes.data_as(_ip), p.n_col_off.ctypes.data_as(_ip),
             p.n_m.ctypes.data_as(_ip), p.n_n.ctypes.data_as(_ip), p.n_data_off.ctypes.data_as(_i64p),
@@ -1280,7 +1671,56 @@ class StaticPaugHACA:
         U_pack, V_pack, u_off, v_off = _pack_aca_factors(
             p.f_m, p.f_n, ranks, U_slots, V_slots, u_slot_off, v_slot_off
         )
-        return HMatrixGPU(p, near_c128, ranks, U_pack, V_pack, u_off, v_off)
+        del U_slots, V_slots
+        return HMatrixGPU(
+            p, near_c128, ranks, U_pack, V_pack, u_off, v_off,
+            max_rank_limit=max_rank, copy_near_cpu=copy_near_cpu,
+        )
+
+    def probe_far_error(
+        self,
+        hmat: HMatrixGPU,
+        n_pz_all: int, rho_grid: np.ndarray,
+        gp_re_cs: np.ndarray, gp_im_cs: np.ndarray,
+        c_inf_mat: np.ndarray, c_inf_im_mat: Optional[np.ndarray] = None,
+        n_probe: int = 8,
+        seed: int = 20250705,
+    ) -> float:
+        """Randomized probe self-check comparing P_aug ACA far blocks against exact direct kernel summation."""
+        p = self.part
+        if p.n_far == 0 or not hasattr(_HLIB, "probe_hmat_p_far_err_cpp") or hmat._far_U_cpu is None:
+            return 0.0
+        rng = np.random.default_rng(seed)
+        k_blk = min(int(n_probe), int(p.n_far))
+        probe_blks = np.ascontiguousarray(rng.choice(p.n_far, size=k_blk, replace=False), dtype=np.int32)
+        v_re = np.ascontiguousarray(rng.choice([-1.0, 1.0], size=self.n_aug), dtype=np.float64)
+        v_im = np.ascontiguousarray(rng.choice([-1.0, 1.0], size=self.n_aug), dtype=np.float64)
+        gp_re_cs_c = np.ascontiguousarray(gp_re_cs, dtype=np.float64)
+        gp_im_cs_c = np.ascontiguousarray(gp_im_cs, dtype=np.float64)
+        cinf_c = np.ascontiguousarray(c_inf_mat, dtype=np.float64)
+        cinf_im_c = (
+            np.ascontiguousarray(c_inf_im_mat, dtype=np.float64)
+            if c_inf_im_mat is not None else np.zeros_like(cinf_c)
+        )
+        return float(_HLIB.probe_hmat_p_far_err_cpp(
+            self.is_cell_p.ctypes.data_as(_u8p),
+            self.centers_p.ctypes.data_as(_dp),
+            self.u_p.ctypes.data_as(_dp), self.v_p.ctypes.data_as(_dp),
+            self.lu_p.ctypes.data_as(_dp), self.lv_p.ctypes.data_as(_dp),
+            self.creq_p.ctypes.data_as(_dp),
+            self.zid_p.ctypes.data_as(_ip), int(n_pz_all), len(rho_grid),
+            rho_grid.ctypes.data_as(_dp),
+            gp_re_cs_c.ctypes.data_as(_dp), gp_im_cs_c.ctypes.data_as(_dp),
+            cinf_c.ctypes.data_as(_dp), cinf_im_c.ctypes.data_as(_dp),
+            int(k_blk), probe_blks.ctypes.data_as(_ip),
+            p.f_row_off.ctypes.data_as(_ip), p.f_col_off.ctypes.data_as(_ip),
+            p.f_m.ctypes.data_as(_ip), p.f_n.ctypes.data_as(_ip),
+            hmat._far_ranks_cpu.ctypes.data_as(_ip),
+            hmat._far_uoff_cpu.ctypes.data_as(_i64p), hmat._far_voff_cpu.ctypes.data_as(_i64p),
+            hmat._far_U_cpu.view(np.float32).ctypes.data_as(_fp),
+            hmat._far_V_cpu.view(np.float32).ctypes.data_as(_fp),
+            v_re.ctypes.data_as(_dp), v_im.ctypes.data_as(_dp),
+        ))
 
 
 import gc
@@ -1292,7 +1732,7 @@ from scipy.sparse.linalg import splu
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree, ConvexHull
 
-from .green import NLayerGreen, MU0, EPS0, batch_eval_green_tables, build_cubic_spline_coeffs
+from .green import NLayerGreen, MU0, EPS0, batch_eval_green_tables, build_cubic_spline_coeffs, compute_required_rho_max, build_green_rho_grid
 from .discovery import discover_from_gds
 from .mesher import prepare_panel_arrays, build_global_background_mesh, _rot_matrix_3d
 from .mbf import solve_unit_cell_gpu
@@ -1303,15 +1743,17 @@ def build_atomic_hmatrix_partition(
     atomic_ids: np.ndarray,
     leaf_size: int = 64,
     eta: float = 0.85,
+    half_ext: Optional[np.ndarray] = None,
 ) -> BlockPartition:
     """
     2D spatial quadtree that treats all DOFs sharing the same `atomic_id` (e.g. all 9 parallel
     3-lane x 3-z-slice filaments between the same (n0, n1) nodes) as an indivisible unit!
-    Guarantees 0% bundle splitting across leaves while preserving exact 2D bounding-box admissibility.
+    Guarantees 0% bundle splitting across leaves while preserving exact 2D bounding-box admissibility
+    including true element physical half-extents (P1-14).
     """
     n = len(xy)
     if n == 0:
-        return build_hmatrix_partition(xy, leaf_size=leaf_size, eta=eta)
+        return build_hmatrix_partition(xy, leaf_size=leaf_size, eta=eta, half_ext=half_ext)
 
     # Group DOF indices by atomic_id
     order_a = np.argsort(atomic_ids, kind="mergesort")
@@ -1328,8 +1770,15 @@ def build_atomic_hmatrix_partition(
     b_cy = np.empty(nb, dtype=np.float64)
     for i, mem in enumerate(b_members):
         pts = xy[mem]
-        b_xmin[i] = float(np.min(pts[:, 0])); b_xmax[i] = float(np.max(pts[:, 0]))
-        b_ymin[i] = float(np.min(pts[:, 1])); b_ymax[i] = float(np.max(pts[:, 1]))
+        if half_ext is not None:
+            he = half_ext[mem]
+            b_xmin[i] = float(np.min(pts[:, 0] - he[:, 0]))
+            b_xmax[i] = float(np.max(pts[:, 0] + he[:, 0]))
+            b_ymin[i] = float(np.min(pts[:, 1] - he[:, 1]))
+            b_ymax[i] = float(np.max(pts[:, 1] + he[:, 1]))
+        else:
+            b_xmin[i] = float(np.min(pts[:, 0])); b_xmax[i] = float(np.max(pts[:, 0]))
+            b_ymin[i] = float(np.min(pts[:, 1])); b_ymax[i] = float(np.max(pts[:, 1]))
         b_cx[i] = 0.5 * (b_xmin[i] + b_xmax[i])
         b_cy[i] = 0.5 * (b_ymin[i] + b_ymax[i])
 
@@ -1418,19 +1867,12 @@ def _make_atomic_z_group(
     group_name, orig_indices, atomic_ids_grp, p0, p1, u_vec, v_vec,
     lengths, widths, thicks, fil_zid, leaf_size=64, eta=0.85, n_threads=16, proj_axis=-1,
 ) -> StaticZGroupHACA:
-    global build_hmatrix_partition
-    orig_fn = build_hmatrix_partition
-    build_hmatrix_partition = lambda xy, leaf_size=64, eta=1.0: build_atomic_hmatrix_partition(
-        xy, atomic_ids_grp, leaf_size=leaf_size, eta=eta
+    """Thread-safe atomic Z-group builder (P1-14: no global monkey-patching!)."""
+    return StaticZGroupHACA(
+        group_name, orig_indices, p0, p1, u_vec, v_vec,
+        lengths, widths, thicks, fil_zid, leaf_size=leaf_size, eta=eta, n_threads=n_threads,
+        proj_axis=proj_axis, atomic_ids=atomic_ids_grp,
     )
-    try:
-        return StaticZGroupHACA(
-            group_name, orig_indices, p0, p1, u_vec, v_vec,
-            lengths, widths, thicks, fil_zid, leaf_size=leaf_size, eta=eta, n_threads=n_threads,
-            proj_axis=proj_axis,
-        )
-    finally:
-        build_hmatrix_partition = orig_fn
 
 
 def _make_atomic_p_haca(
@@ -1438,19 +1880,13 @@ def _make_atomic_p_haca(
     cell_centers_m, z_q_cell, cell_r_eq, cell_zid, atomic_ids_p,
     leaf_size=96, eta=0.85, n_threads=16,
 ) -> StaticPaugHACA:
-    global build_hmatrix_partition
-    orig_fn = build_hmatrix_partition
-    build_hmatrix_partition = lambda xy, leaf_size=64, eta=1.0: build_atomic_hmatrix_partition(
-        xy, atomic_ids_p, leaf_size=leaf_size, eta=eta
+    """Thread-safe atomic P_aug builder (P1-14: no global monkey-patching!)."""
+    return StaticPaugHACA(
+        p_centers, p_uvec, p_vvec, p_lu, p_lv, pan_zid,
+        cell_centers_m, z_q_cell, cell_r_eq, cell_zid,
+        leaf_size=leaf_size, eta=eta, n_threads=n_threads,
+        atomic_ids=atomic_ids_p,
     )
-    try:
-        return StaticPaugHACA(
-            p_centers, p_uvec, p_vvec, p_lu, p_lv, pan_zid,
-            cell_centers_m, z_q_cell, cell_r_eq, cell_zid,
-            leaf_size=leaf_size, eta=eta, n_threads=n_threads,
-        )
-    finally:
-        build_hmatrix_partition = orig_fn
 
 
 
@@ -1693,6 +2129,7 @@ def _build_rf_exact_from_plan(
     plan: Dict,
     inc_sp: sp.csc_matrix,   # A_eff_sp (for Z) or S_sp_aug (for P)
     max_sub: int = 64,
+    exclude_global_mask: Optional[np.ndarray] = None,
 ) -> Tuple[List[Tuple], Optional[Dict], List[Tuple], List[Tuple], List[np.ndarray]]:
     """
     Assemble exact GPU RF-net inverses + clean PDN fused-CUDA bdiag pack using precomputed static plan!
@@ -1780,7 +2217,10 @@ def _build_rf_exact_from_plan(
     for bi in p.diag_near_indices:
         r0 = int(p.n_row_off[bi]); m = int(p.n_m[bi]); off = int(p.n_data_off[bi])
         loc_bi = p.perm[r0:r0 + m]
-        keep = np.where(~is_rf_loc[loc_bi])[0]
+        keep_mask = ~is_rf_loc[loc_bi]
+        if exclude_global_mask is not None:
+            keep_mask = keep_mask & (~exclude_global_mask[orig_global_map[loc_bi]])
+        keep = np.where(keep_mask)[0]
         if len(keep) == 0:
             continue
         full_sub = hmat._near_cpu_ref[off:off + m * m].reshape(m, m)[np.ix_(keep, keep)]
@@ -2010,13 +2450,46 @@ def _batched_right_gmres_fp64(
     max_restarts: int = 6,
     X0_g: Optional[cp.ndarray] = None,
     flexible: bool = True,
+    max_krylov_mb: float = 1600.0,
 ) -> Tuple[cp.ndarray, int, float]:
     """
     Simultaneous right-preconditioned FP64 GMRES for `nrhs` independent RHS columns.
     Stores Krylov basis transposed as V_T (nrhs, restart+1, N) and Z_T (nrhs, restart, N)
     so Modified Gram-Schmidt uses a SINGLE batched cuBLAS GEMV with ZERO temporary tensor allocation!
+    P1-21: Strictly enforces `max_krylov_mb` VRAM/RAM ceiling by automatically batching RHS columns
+    (or shrinking `restart` for single-RHS) so GMRES fallback never triggers OOM.
     """
     N, nrhs = B_g.shape
+    bytes_per_col = float(N) * 16.0 * (2.0 if flexible else 1.0)
+    budget_bytes = float(max_krylov_mb) * 1e6 if max_krylov_mb and max_krylov_mb > 0 else 0.0
+    if budget_bytes > 0.0 and nrhs * (restart + 1) * bytes_per_col > budget_bytes:
+        if nrhs > 1:
+            batch_nrhs = max(1, int(budget_bytes // max((restart + 1) * bytes_per_col, 1.0)))
+            if batch_nrhs < nrhs:
+                X_all = cp.zeros((N, nrhs), dtype=cp.complex128)
+                max_it_tot = 0
+                worst_rel = 0.0
+                for c0 in range(0, nrhs, batch_nrhs):
+                    c1 = min(c0 + batch_nrhs, nrhs)
+                    X0_sub = None if X0_g is None else cp.ascontiguousarray(X0_g[:, c0:c1])
+                    X_sub, it_sub, rel_sub = _batched_right_gmres_fp64(
+                        matvec_batch, precond_batch, cp.ascontiguousarray(B_g[:, c0:c1]),
+                        tol=tol, restart=restart, max_restarts=max_restarts,
+                        X0_g=X0_sub, flexible=flexible, max_krylov_mb=max_krylov_mb,
+                    )
+                    X_all[:, c0:c1] = X_sub
+                    max_it_tot = max(max_it_tot, int(it_sub))
+                    worst_rel = max(worst_rel, float(rel_sub))
+                    del X_sub
+                    if HAS_CUPY:
+                        cp.get_default_memory_pool().free_all_blocks()
+                return X_all, max_it_tot, worst_rel
+        else:
+            eff_restart = max(10, int(budget_bytes // max(bytes_per_col, 1.0)) - 1)
+            if eff_restart < restart:
+                max_restarts = max(max_restarts, int(math.ceil(max_restarts * restart / float(eff_restart))))
+                restart = eff_restart
+
     X = cp.zeros((N, nrhs), dtype=cp.complex128) if X0_g is None else X0_g.copy()
     b_norms = cp.maximum(cp.linalg.norm(B_g, axis=0), 1e-30)  # (nrhs,)
     b_norms_cpu = cp.asnumpy(b_norms)
@@ -2028,105 +2501,110 @@ def _batched_right_gmres_fp64(
     V_T = cp.empty((nrhs, restart + 1, N), dtype=cp.complex128)
     Z_T = cp.empty((nrhs, restart, N), dtype=cp.complex128) if flexible else None
 
-    for _cycle in range(max_restarts):
-        R = B_g - matvec_batch(X) if (X0_g is not None or _cycle > 0) else B_g.copy()
-        betas = cp.linalg.norm(R, axis=0)
-        rels = betas / b_norms
-        max_rel = float(cp.max(rels))
-        if max_rel <= tol:
-            return X, total_iters, max_rel
-
-        safe_b = cp.where(betas > 1e-30, betas, 1.0)
-        V_T[:, 0, :] = (R / safe_b[None, :]).T
-
-        H = np.zeros((nrhs, restart + 1, restart), dtype=np.complex128)
-        g = np.zeros((nrhs, restart + 1), dtype=np.complex128)
-        g[:, 0] = cp.asnumpy(betas)
-        cs = np.zeros((nrhs, restart), dtype=np.complex128)
-        sn = np.zeros((nrhs, restart), dtype=np.complex128)
-
-        steps_done = 0
-        for j in range(restart):
-            steps_done = j + 1
-            total_iters += 1
-
-            Vj = cp.ascontiguousarray(V_T[:, j, :].T)  # (N, nrhs)
-            Zj = precond_batch(Vj)
-            if flexible:
-                Z_T[:, j, :] = Zj.T
-            W_T = cp.ascontiguousarray(matvec_batch(Zj).T)  # (nrhs, N)
-
-            # Batched cuBLAS GEMV orthogonalization with DGKS selective re-ortho (zero temp alloc!)
-            V_cur = V_T[:, :j + 1, :]  # (nrhs, j+1, N)
-            w_norm0 = cp.linalg.norm(W_T, axis=1)
-            h_g = cp.conj(cp.matmul(V_cur, cp.conj(W_T)[:, :, None]))
-            W_T -= cp.matmul(cp.swapaxes(h_g, 1, 2), V_cur)[:, 0, :]
-            h_tot = h_g[:, :, 0]
-            w_norm1 = cp.linalg.norm(W_T, axis=1)
-            if bool(cp.any(w_norm1 < 0.7 * w_norm0)):
-                dh_g = cp.conj(cp.matmul(V_cur, cp.conj(W_T)[:, :, None]))
-                W_T -= cp.matmul(cp.swapaxes(dh_g, 1, 2), V_cur)[:, 0, :]
-                h_tot = h_tot + dh_g[:, :, 0]
-                w_norm1 = cp.linalg.norm(W_T, axis=1)
-            H[:, :j + 1, j] = cp.asnumpy(h_tot)
-            w_norms = w_norm1
-
-            H[:, j + 1, j] = cp.asnumpy(w_norms)
-            safe_w = cp.where(w_norms > 1e-30, w_norms, 1.0)
-            V_T[:, j + 1, :] = W_T / safe_w[:, None]
-
-            for r in range(nrhs):
-                for i in range(j):
-                    tmp = cs[r, i] * H[r, i, j] + sn[r, i] * H[r, i + 1, j]
-                    H[r, i + 1, j] = -np.conj(sn[r, i]) * H[r, i, j] + cs[r, i] * H[r, i + 1, j]
-                    H[r, i, j] = tmp
-                a, b = H[r, j, j], H[r, j + 1, j]
-                denom = math.hypot(abs(a), abs(b))
-                if denom < 1e-30:
-                    cs[r, j] = 1.0
-                    sn[r, j] = 0.0
-                else:
-                    if abs(a) == 0.0:
-                        cs[r, j] = 0.0
-                        sn[r, j] = np.conj(b) / abs(b)
-                    else:
-                        phase = a / abs(a)
-                        cs[r, j] = abs(a) / denom
-                        sn[r, j] = phase * np.conj(b) / denom
-                    H[r, j, j] = cs[r, j] * a + sn[r, j] * b
-                    H[r, j + 1, j] = 0.0
-                g_new = -np.conj(sn[r, j]) * g[r, j]
-                g[r, j] = cs[r, j] * g[r, j]
-                g[r, j + 1] = g_new
-
-            est_rels = np.abs(g[:, j + 1]) / b_norms_cpu
-            max_rel = float(np.max(est_rels))
+    try:
+        for _cycle in range(max_restarts):
+            R = B_g - matvec_batch(X) if (X0_g is not None or _cycle > 0) else B_g.copy()
+            betas = cp.linalg.norm(R, axis=0)
+            rels = betas / b_norms
+            max_rel = float(cp.max(rels))
             if max_rel <= tol:
-                break
+                return X, total_iters, max_rel
 
-        Y_cpu = np.zeros((nrhs, 1, steps_done), dtype=np.complex128)
-        for r in range(nrhs):
-            Hr = H[r, :steps_done, :steps_done]
-            gr = g[r, :steps_done]
-            try:
-                Y_cpu[r, 0, :] = np.linalg.solve(Hr, gr)
-            except np.linalg.LinAlgError:
-                Y_cpu[r, 0, :] = np.linalg.lstsq(Hr, gr, rcond=None)[0]
-        Y_g = cp.asarray(Y_cpu)  # (nrhs, 1, steps_done)
-        # Update X += (Y_g @ Z_T[:, :steps_done, :])[:, 0, :].T
-        if flexible:
-            X += cp.matmul(Y_g, Z_T[:, :steps_done, :])[:, 0, :].T
-        else:
-            U_lin = cp.ascontiguousarray(cp.matmul(Y_g, V_T[:, :steps_done, :])[:, 0, :].T)
-            X += precond_batch(U_lin)
+            safe_b = cp.where(betas > 1e-30, betas, 1.0)
+            V_T[:, 0, :] = (R / safe_b[None, :]).T
 
-        if max_rel <= tol:
-            true_rel = float(cp.max(cp.linalg.norm(B_g - matvec_batch(X), axis=0) / b_norms))
-            if true_rel <= 5.0 * tol:
-                return X, total_iters, true_rel
+            H = np.zeros((nrhs, restart + 1, restart), dtype=np.complex128)
+            g = np.zeros((nrhs, restart + 1), dtype=np.complex128)
+            g[:, 0] = cp.asnumpy(betas)
+            cs = np.zeros((nrhs, restart), dtype=np.complex128)
+            sn = np.zeros((nrhs, restart), dtype=np.complex128)
 
-    true_rel = float(cp.max(cp.linalg.norm(B_g - matvec_batch(X), axis=0) / b_norms))
-    return X, total_iters, true_rel
+            steps_done = 0
+            for j in range(restart):
+                steps_done = j + 1
+                total_iters += 1
+
+                Vj = cp.ascontiguousarray(V_T[:, j, :].T)  # (N, nrhs)
+                Zj = precond_batch(Vj)
+                if flexible:
+                    Z_T[:, j, :] = Zj.T
+                W_T = cp.ascontiguousarray(matvec_batch(Zj).T)  # (nrhs, N)
+
+                # Batched cuBLAS GEMV orthogonalization with DGKS selective re-ortho (zero temp alloc!)
+                V_cur = V_T[:, :j + 1, :]  # (nrhs, j+1, N)
+                w_norm0 = cp.linalg.norm(W_T, axis=1)
+                h_g = cp.conj(cp.matmul(V_cur, cp.conj(W_T)[:, :, None]))
+                W_T -= cp.matmul(cp.swapaxes(h_g, 1, 2), V_cur)[:, 0, :]
+                h_tot = h_g[:, :, 0]
+                w_norm1 = cp.linalg.norm(W_T, axis=1)
+                if bool(cp.any(w_norm1 < 0.7 * w_norm0)):
+                    dh_g = cp.conj(cp.matmul(V_cur, cp.conj(W_T)[:, :, None]))
+                    W_T -= cp.matmul(cp.swapaxes(dh_g, 1, 2), V_cur)[:, 0, :]
+                    h_tot = h_tot + dh_g[:, :, 0]
+                    w_norm1 = cp.linalg.norm(W_T, axis=1)
+                H[:, :j + 1, j] = cp.asnumpy(h_tot)
+                w_norms = w_norm1
+
+                H[:, j + 1, j] = cp.asnumpy(w_norms)
+                safe_w = cp.where(w_norms > 1e-30, w_norms, 1.0)
+                V_T[:, j + 1, :] = W_T / safe_w[:, None]
+
+                for r in range(nrhs):
+                    for i in range(j):
+                        tmp = cs[r, i] * H[r, i, j] + sn[r, i] * H[r, i + 1, j]
+                        H[r, i + 1, j] = -np.conj(sn[r, i]) * H[r, i, j] + cs[r, i] * H[r, i + 1, j]
+                        H[r, i, j] = tmp
+                    a, b = H[r, j, j], H[r, j + 1, j]
+                    denom = math.hypot(abs(a), abs(b))
+                    if denom < 1e-30:
+                        cs[r, j] = 1.0
+                        sn[r, j] = 0.0
+                    else:
+                        if abs(a) == 0.0:
+                            cs[r, j] = 0.0
+                            sn[r, j] = np.conj(b) / abs(b)
+                        else:
+                            phase = a / abs(a)
+                            cs[r, j] = abs(a) / denom
+                            sn[r, j] = phase * np.conj(b) / denom
+                        H[r, j, j] = cs[r, j] * a + sn[r, j] * b
+                        H[r, j + 1, j] = 0.0
+                    g_new = -np.conj(sn[r, j]) * g[r, j]
+                    g[r, j] = cs[r, j] * g[r, j]
+                    g[r, j + 1] = g_new
+
+                est_rels = np.abs(g[:, j + 1]) / b_norms_cpu
+                max_rel = float(np.max(est_rels))
+                if max_rel <= tol:
+                    break
+
+            Y_cpu = np.zeros((nrhs, 1, steps_done), dtype=np.complex128)
+            for r in range(nrhs):
+                Hr = H[r, :steps_done, :steps_done]
+                gr = g[r, :steps_done]
+                try:
+                    Y_cpu[r, 0, :] = np.linalg.solve(Hr, gr)
+                except np.linalg.LinAlgError:
+                    Y_cpu[r, 0, :] = np.linalg.lstsq(Hr, gr, rcond=None)[0]
+            Y_g = cp.asarray(Y_cpu)  # (nrhs, 1, steps_done)
+            # Update X += (Y_g @ Z_T[:, :steps_done, :])[:, 0, :].T
+            if flexible:
+                X += cp.matmul(Y_g, Z_T[:, :steps_done, :])[:, 0, :].T
+            else:
+                U_lin = cp.ascontiguousarray(cp.matmul(Y_g, V_T[:, :steps_done, :])[:, 0, :].T)
+                X += precond_batch(U_lin)
+
+            if max_rel <= tol:
+                true_rel = float(cp.max(cp.linalg.norm(B_g - matvec_batch(X), axis=0) / b_norms))
+                if true_rel <= tol:
+                    return X, total_iters, true_rel
+
+        true_rel = float(cp.max(cp.linalg.norm(B_g - matvec_batch(X), axis=0) / b_norms))
+        return X, total_iters, true_rel
+    finally:
+        del V_T
+        if Z_T is not None:
+            del Z_T
 
 
 def _thin_qr_deflate_gpu(W_g: cp.ndarray, drop_tol: float = 1e-13) -> Tuple[cp.ndarray, np.ndarray]:
@@ -2345,14 +2823,23 @@ def solve_fullchip_haca(
     verbose: bool = False,
     prediscovered=None,
     z0: float = 50.0,
+    use_half_skin: Optional[bool] = None,
+    gds_lib=None,
+    afs: bool = False,
+    afs_kw: Optional[Dict] = None,
+    raise_on_nonconvergence: bool = False,
 ) -> Dict:
     """
     Zero-dense GPU Full-Chip EM Solver (Orientation-Decoupled H-ACA + 3D MBF + Block-LDU GMRES).
+    Supports native P2-6 AFS frequency reuse (1x discovery/mesh/quadtree build across all frequencies).
     """
     _ensure_single_thread_blas()
+    aca_max_rank = _validate_aca_max_rank(aca_max_rank)
     t_total = time.perf_counter()
     freqs_hz = np.asarray(freqs_hz, dtype=np.float64)
     n_f = len(freqs_hz)
+    use_afs = bool(afs) and n_f > 6
+    _use_hs = (float(skin_xi_thresh) < 1e6) if use_half_skin is None else bool(use_half_skin)
 
     # Track GPU memory pool peak
     mempool = cp.get_default_memory_pool()
@@ -2366,28 +2853,61 @@ def solve_fullchip_haca(
         peak_vram_bytes = max(peak_vram_bytes, used, total_alloc)
 
     # Stage 0: Automatic repeating MOM archetype discovery (works identically on hier & flat GDS!)
-    disc = prediscovered if prediscovered is not None else discover_from_gds(gds_path, pp, force_flattened=force_flattened)
+    disc = (
+        prediscovered
+        if prediscovered is not None
+        else discover_from_gds(gds_path, pp, force_flattened=force_flattened, gds_lib=gds_lib)
+    )
     t_disc = disc.elapsed_s
 
-    # Stage 1: GPU-accelerated unique MOM archetype pre-solve
-    t0 = time.perf_counter()
-    arch_models: Dict[str, Dict] = {}
-    for aid, arch in disc.archetypes.items():
-        ckey = (arch.canonical_hash, tuple(float(f) for f in freqs_hz), n_seg_unit_finger)
-        if arch_cache is not None and ckey in arch_cache:
-            arch_models[aid] = arch_cache[ckey]
-        else:
-            mod = arch_solver_fn(
-                arch, pp, freqs_hz, n_seg_finger=n_seg_unit_finger,
-                add_m8_pads=False, n_threads_green=n_threads, extract_mbf=True,
-                n_lanes_pan=n_lanes_unit_pan,
-            )
-            arch_models[aid] = mod
-            if arch_cache is not None:
-                arch_cache[ckey] = mod
-    _poll_vram()
-    mempool.free_all_blocks()
-    t_unit = time.perf_counter() - t0
+    # Stage 1: On-demand cached GPU MOM archetype pre-solver (reused cleanly across AFS calls!)
+    t_unit = 0.0
+    arch_freq_map: Dict[Tuple[str, float], Tuple[np.ndarray, Optional[Dict]]] = {}
+    arch_geom: Dict[str, Dict] = {}
+
+    def _ensure_arch_freqs(f_batch: np.ndarray) -> None:
+        nonlocal t_unit
+        if not disc.archetypes:
+            return
+        t_u0 = time.perf_counter()
+        f_list = [float(f) for f in f_batch]
+        for aid, arch in disc.archetypes.items():
+            missing = [f for f in f_list if (aid, f) not in arch_freq_map]
+            if not missing:
+                continue
+            f_miss = np.asarray(missing, dtype=np.float64)
+            ckey = (arch.canonical_hash, tuple(missing), n_seg_unit_finger)
+            if arch_cache is not None and ckey in arch_cache:
+                mod = arch_cache[ckey]
+            else:
+                mod = arch_solver_fn(
+                    arch, pp, f_miss, n_seg_finger=n_seg_unit_finger,
+                    add_m8_pads=False, n_threads_green=n_threads, extract_mbf=True,
+                    n_lanes_pan=n_lanes_unit_pan,
+                )
+                if arch_cache is not None:
+                    arch_cache[ckey] = mod
+            if aid not in arch_geom:
+                arch_geom[aid] = {
+                    "fil_mid": mod.get("fil_mid"),
+                    "fil_lvec": mod.get("fil_lvec"),
+                    "U_eddy": mod.get("U_eddy"),
+                    "z_q": float(mod["mbf"][0]["z_q"]) if mod.get("mbf") and mod["mbf"][0] is not None else 0.0,
+                    "z_m": float(mod["mbf"][0]["z_m"]) if mod.get("mbf") and mod["mbf"][0] is not None else 0.0,
+                }
+            for loc_i, f_val in enumerate(missing):
+                mbf_i = mod["mbf"][loc_i] if mod.get("mbf") else None
+                arch_freq_map[(aid, f_val)] = (mod["Y_schur"][loc_i], mbf_i)
+        _poll_vram()
+        mempool.free_all_blocks()
+        t_unit += time.perf_counter() - t_u0
+
+    if use_afs:
+        # Seed 1 frequency to extract pure-geometry MBF metadata before building static Stage-3 trees
+        f_seed0 = float(freqs_hz[0]) if float(freqs_hz[0]) > 0.0 else float(freqs_hz[-1])
+        _ensure_arch_freqs(np.array([f_seed0], dtype=np.float64))
+    else:
+        _ensure_arch_freqs(freqs_hz)
 
     # Stage 2: Build compact global background mesh (M8/M9 PDN + RF passives)
     t0 = time.perf_counter()
@@ -2496,10 +3016,15 @@ def solve_fullchip_haca(
         rhs = pspec.split("=", 1)[1] if "=" in pspec else pspec
         if ":" in rhs:
             sig_lbl, ref_lbl = rhs.split(":", 1)
-            E_ports[gmesh["label_nodes"][sig_lbl], pi] += 1.0
-            E_ports[gmesh["label_nodes"][ref_lbl], pi] -= 1.0
+            E_ports[gmesh["label_nodes"][sig_lbl.strip()], pi] += 1.0
+            E_ports[gmesh["label_nodes"][ref_lbl.strip()], pi] -= 1.0
         else:
-            E_ports[gmesh["label_nodes"][rhs], pi] += 1.0
+            E_ports[gmesh["label_nodes"][rhs.strip()], pi] += 1.0
+        # P1-10 dead-port guard: pos and ref collapsing onto identical node -> zero excitation column
+        if float(np.linalg.norm(E_ports[:, pi])) < 1e-12:
+            raise ValueError(
+                f"Dead/shorted full-chip port '{pspec}': positive and reference pins resolved to identical node."
+            )
     z0 = float(z0)
     E_ports_sp = sp.csc_matrix(E_ports)
     Y_port_term_sp = (1.0 / z0) * (E_ports_sp @ E_ports_sp.T)
@@ -2518,8 +3043,9 @@ def solve_fullchip_haca(
         h_c = (bb[3] - bb[1]) * gs * 1e-6
         cell_r_eq[m_i] = 0.5 * math.sqrt(w_c * h_c / math.pi)
 
-    z_q_cell = round(float(np.mean([m["mbf"][0]["z_q"] for m in arch_models.values()])), 12) if arch_models else 0.0
-    z_m_cell = round(float(np.mean([m["mbf"][0]["z_m"] for m in arch_models.values()])), 12) if arch_models else 0.0
+    z_q_cell = round(float(np.mean([g["z_q"] for g in arch_geom.values()])), 12) if arch_geom else 0.0
+    z_m_cell = round(float(np.mean([g["z_m"] for g in arch_geom.values()])), 12) if arch_geom else 0.0
+    eps_r_cell = float(green.eps_at(z_q_cell)) if n_cells > 0 else 1.0
 
     # 1) RF near-field eddy & electric dipole operators (skinny B_all & E_all -> ZERO dense!)
     rf_fil_idx = np.where(gmesh["rf_fil_mask"])[0].astype(np.int32)
@@ -2551,7 +3077,8 @@ def solve_fullchip_haca(
                     rm_xyz = np.array([cell_centers_m[m_i, 0], cell_centers_m[m_i, 1], z_q_cell])
                     dr = rm_xyz[None, :] - p_rf_xyz
                     r3 = np.maximum(np.linalg.norm(dr, axis=1) ** 3, (4.0e-6) ** 3)
-                    E_m = (dr[:, :2] / (4.0 * np.pi * 4.1 * EPS0 * r3[:, None])).T  # (2, n_rf_pan)
+                    # P1-20: Use actual stackup permittivity at z_q_cell instead of hardcoded 4.1
+                    E_m = (dr[:, :2] / (4.0 * np.pi * eps_r_cell * EPS0 * r3[:, None])).T  # (2, n_rf_pan)
                     E_list.append(E_m)
                 E_eddy_all = cp.asarray(np.vstack(E_list), dtype=cp.complex128)  # (2*n_eddy, n_rf_pan)
 
@@ -2569,8 +3096,8 @@ def solve_fullchip_haca(
         r_mag_m = r_near_mag_um * 1e-6 * gs
         cand_lists = h_tree.query_ball_point(cell_centers_m, r=r_mag_m)
         for m_i, it in enumerate(disc.instances):
-            mod = arch_models[it.arch_id]
-            if "fil_mid" not in mod or "U_eddy" not in mod:
+            g_mod = arch_geom.get(it.arch_id, {})
+            if g_mod.get("fil_mid") is None or g_mod.get("U_eddy") is None:
                 continue
             loc_hits = cand_lists[m_i]
             if not loc_hits:
@@ -2578,11 +3105,11 @@ def solve_fullchip_haca(
             near_g = horiz_idx[np.sort(np.array(loc_hits, dtype=np.int32))]
             cx_m, cy_m = cell_centers_m[m_i, 0], cell_centers_m[m_i, 1]
             Rm = cell_rots[m_i]
-            cmid_g = mod["fil_mid"] @ Rm.T + np.array([cx_m, cy_m, 0.0])
-            clvec_g = mod["fil_lvec"] @ Rm.T
+            cmid_g = g_mod["fil_mid"] @ Rm.T + np.array([cx_m, cy_m, 0.0])
+            clvec_g = g_mod["fil_lvec"] @ Rm.T
             dR = np.maximum(np.linalg.norm(fil_mid[near_g, None, :] - cmid_g[None, :, :], axis=2), 0.45e-6)
             L_gc = (MU0 / (4.0 * np.pi)) * (l_vecs[near_g] @ clvec_g.T) / dR  # (n_ng, nf_c)
-            L_gc_Ue = L_gc @ mod["U_eddy"]  # (n_ng, r_e)
+            L_gc_Ue = L_gc @ g_mod["U_eddy"]  # (n_ng, r_e)
             r_e = L_gc_Ue.shape[1]
             near_mag_cells.append((m_i, near_g, L_gc.astype(np.float32), col_cursor, r_e))
 
@@ -2648,12 +3175,19 @@ def solve_fullchip_haca(
         pan_atomic_id, leaf_size=eff_p_leaf, eta=aca_eta, n_threads=n_threads,
     )
     # Precompute static RF-net H-matrix block scatter plans ONCE per chip!
+    # P0-2 fix: Exclude shared oblique horizontal DOFs from HX/HY RF plans so RF-exact Z
+    # preconditioning stays ACTIVE even when via taps / 45-deg traces exist (oblique DOFs
+    # are inverted jointly via their exact summed Z_HX + Z_HY block below!).
     z_rf_plans = {}
     if eff_use_two_level and rf_group_list:
+        fil_net_id_rf = fil_net_id.copy()
+        if len(i_rem_h) > 0:
+            fil_net_id_rf[i_rem_h] = -1
         for zg in z_groups:
             if zg.name != "Z" and zg.n > 0:
+                net_use = fil_net_id_rf if zg.name in ("HX", "HY") else fil_net_id
                 z_rf_plans[zg.name] = _precompute_rf_hmat_plans(
-                    zg.part, zg.orig_indices, fil_net_id, rf_group_list, max_rf_dofs=9000
+                    zg.part, zg.orig_indices, net_use, rf_group_list, max_rf_dofs=9000
                 )
         if (nf + np_aug + nn) > 80000:
             p_rf_plan = _precompute_rf_hmat_plans(
@@ -2666,35 +3200,18 @@ def solve_fullchip_haca(
     cell_schur_hits = _precompute_cell_schur_hits(p_haca.part, p_haca.is_cell_p, np_g) if (use_two_level and mode == "mbf" and n_cells > 0 and n_cells <= 4096) else None
     t_hstatic = time.perf_counter() - t0
 
-    # Stage 4: Batch OpenMP Hankel-64 Green's function tables for ALL AC frequencies!
-    t0 = time.perf_counter()
-    all_xy = np.vstack([p_centers[:, :2], fil_mid[:, :2]] + ([cell_centers_m] if (mode == "mbf" and n_cells > 0) else []))
-    try:
-        hp = all_xy[ConvexHull(all_xy).vertices]
-        max_pair = float(np.max(np.hypot(hp[:, 0:1] - hp[None, :, 0], hp[:, 1:2] - hp[None, :, 1])))
-    except Exception:
-        max_pair = math.hypot(float(np.ptp(all_xy[:, 0])), float(np.ptp(all_xy[:, 1])))
-    rho_max_all = max_pair * 1.05 + 1.0e-6
-    r_z1 = np.geomspace(0.0005e-6, min(4.0e-6, 0.25 * rho_max_all), 72)
-    r_z2 = np.geomspace(r_z1[-1], min(80.0e-6, 0.50 * rho_max_all), 56)[1:]
-    n_z3 = max(128, min(320, int(math.ceil((rho_max_all - r_z2[-1]) / 8.0e-6)) + 1))
-    r_z3 = np.linspace(r_z2[-1], rho_max_all, n_z3)[1:]
-    rho_grid = np.ascontiguousarray(np.concatenate([[0.0], r_z1, r_z2, r_z3]), dtype=np.float64)
+    # Stage 4: Static rho_grid (ONCE per chip) covering centers, panel diagonals, endpoints & MBF cell_r_eq!
+    rho_max_all = compute_required_rho_max(
+        p_centers=p_centers, p_lu=p_lu, p_lv=p_lv,
+        fil_p0=p0_arr, fil_p1=p1_arr,
+        extra_xy=(cell_centers_m if (mode == "mbf" and n_cells > 0) else None),
+        cell_req=(cell_r_eq if (mode == "mbf" and n_cells > 0) else None),
+        min_rho_max=10.0e-6,
+    )
+    rho_grid = build_green_rho_grid(rho_max_all, r_start=0.0005e-6)
 
-    ac_indices = [fi for fi in range(n_f) if freqs_hz[fi] > 0.0]
-    if ac_indices:
-        gtabs = batch_eval_green_tables(
-            green, freqs_hz[ac_indices], fil_z_unique, pan_z_all, rho_grid, n_threads=n_threads
-        )
-        gp_re_cs = build_cubic_spline_coeffs(rho_grid, gtabs["dgp_re"])
-        gp_im_cs = build_cubic_spline_coeffs(rho_grid, gtabs["dgp_im"])
-        ac_pos = {fi: k for k, fi in enumerate(ac_indices)}
-    else:
-        gtabs = gp_re_cs = gp_im_cs = None
-        ac_pos = {}
-    t_green = time.perf_counter() - t0
-
-    # Stage 5: Frequency Loop (DC sparse direct + AC H-ACA + Block-LDU Preconditioned GMRES)
+    # Stage 5: Shared per-batch solver (reused identically for direct sweep and native AFS!)
+    t_green = 0.0
     t_haca_tot = 0.0
     t_precond_tot = 0.0
     t_gmres_tot = 0.0
@@ -2703,8 +3220,12 @@ def solve_fullchip_haca(
     hmat_vram_peak = 0
     z_comp_last = 1.0
     p_comp_last = 1.0
+    aca_max_rank_used = 0
+    aca_n_rank_saturated = 0
+    n_x_clamped_tot = 0
+    op_err_est_max = 0.0
+    _probe_f_max_done = -1.0
 
-    S_out = np.zeros((n_f, n_ports, n_ports), dtype=np.complex128)
     raw_rec_rel_list: List[float] = []
     raw_rec_abs_list: List[float] = []
     raw_sv_list: List[float] = []
@@ -2713,268 +3234,304 @@ def solve_fullchip_haca(
     global_peak_vram_bytes = 0
     has_oblique_h_fc = (len(i_rem_h) > 0)
 
-    for fi in range(n_f):
-        freq = float(freqs_hz[fi])
+    def _solve_batch_freqs(f_batch: np.ndarray) -> np.ndarray:
+        nonlocal t_green, t_haca_tot, t_precond_tot, t_gmres_tot
+        nonlocal hmat_vram_peak, z_comp_last, p_comp_last
+        nonlocal aca_max_rank_used, aca_n_rank_saturated, n_x_clamped_tot, op_err_est_max, _probe_f_max_done
+        nonlocal prev_I_cpu, prev_Q_cpu, prev_V_cpu, global_peak_vram_bytes
 
-        # --- DC 0 Hz: Exact Sparse Nodal Direct Solve (0 GMRES iters, < 3 ms, 0 MB VRAM!) ---
-        if freq == 0.0:
-            t_p0 = time.perf_counter()
-            Y_dc = A_sp_base @ sp.diags(1.0 / R_vec) @ A_sp_base.T + Y_port_term_sp + 1e-12 * sp.eye(nn, format="csc")
-            lu_dc = _fast_splu(Y_dc.tocsc())
-            V_dc = lu_dc.solve((2.0 / z0) * E_ports)
-            Sp = E_ports.T @ V_dc - I_p
-            from .postprocess import compute_raw_sparam_metrics
-            rm_dc = compute_raw_sparam_metrics(Sp)
-            raw_rec_rel_list.append(rm_dc["rec_raw_max"])
-            raw_rec_abs_list.append(rm_dc["rec_raw_abs"])
-            raw_sv_list.append(rm_dc["sv_raw_max"])
-            S_out[fi] = 0.5 * (Sp + Sp.T)
-            t_precond_tot += time.perf_counter() - t_p0
-            gmres_iters_list.append(0)
-            gmres_res_list.append(0.0)
-            continue
+        f_batch = np.asarray(f_batch, dtype=np.float64)
+        nb_f = len(f_batch)
+        _ensure_arch_freqs(f_batch)
 
-        # --- AC freq > 0 Hz ---
-        k_ac = ac_pos[fi]
-        f_eff = max(freq, 1e3)
-        w = 2.0 * np.pi * f_eff
-        k0 = w * math.sqrt(MU0 * EPS0)
-        rad_coeff = w * MU0 * k0 / (4.0 * np.pi)
-
-        from .solver_dense import compute_skin_impedance_delta
-        R_eff, X_eff = compute_skin_impedance_delta(
-            freq, R_vec, sigma_arr, w_arr, t_arr,
-            is_via_arr, is_tb_arr, is_side_arr,
-            use_half_skin=False, apply_dowell=True, skin_xi_thresh=skin_xi_thresh,
-        )
-
-        # Compute per-archetype common-mode p_cm_self and differential Y_diff_int
-        arch_cm = {}
-        for aid, mod in arch_models.items():
-            Yc = mod["Y_schur"][fi]
-            if mode == "mbf":
-                y_cm_tot = complex(np.sum(Yc))
-                p_cm_self = (1j * w) / y_cm_tot
-                Y_diff_int = Yc - 0.25 * y_cm_tot * ones2
-                arch_cm[aid] = (p_cm_self, Y_diff_int)
-            else:
-                arch_cm[aid] = (0.0j, Yc)
-
-        pself_aug = np.zeros(np_aug, dtype=np.complex128)
-        if mode == "mbf" and n_cells > 0:
-            for m_i, it in enumerate(disc.instances):
-                pself_aug[np_g + m_i] = arch_cm[it.arch_id][0]
-
-        # 5A) Build Orientation-Decoupled Z_f & Unified P_aug GPU H-Matrices on-the-fly!
-        t_h0 = time.perf_counter()
-        Hz_list: List[Tuple[StaticZGroupHACA, HMatrixGPU, cp.ndarray]] = []
-        z_vram = 0
-        for zg in z_groups:
-            hz = zg.build_freq_gpu(
-                w, k0, rad_coeff, R_eff, len(fil_z_unique), rho_grid,
-                gtabs["dga_re"][k_ac], gtabs["dga_im"][k_ac],
-                tol=aca_tol_z, max_rank=aca_max_rank, n_threads=n_threads,
-                x_eff_global=X_eff,
+        t_g_start = time.perf_counter()
+        ac_indices = [bi for bi in range(nb_f) if f_batch[bi] > 0.0]
+        if ac_indices:
+            gtabs = batch_eval_green_tables(
+                green, f_batch[ac_indices], fil_z_unique, pan_z_all, rho_grid, n_threads=n_threads
             )
-            Hz_list.append((zg, hz, cp.asarray(zg.orig_indices)))
-            z_vram += hz.vram_bytes
+            gp_re_cs = build_cubic_spline_coeffs(rho_grid, gtabs["dgp_re"])
+            gp_im_cs = build_cubic_spline_coeffs(rho_grid, gtabs["dgp_im"])
+            ac_pos = {bi: k for k, bi in enumerate(ac_indices)}
+        else:
+            gtabs = gp_re_cs = gp_im_cs = None
+            ac_pos = {}
+        t_green += time.perf_counter() - t_g_start
 
-        Hp = p_haca.build_freq_gpu(
-            pself_aug, len(pan_z_all), rho_grid,
-            gtabs["dgp_re"][k_ac], gp_re_cs[k_ac], gp_im_cs[k_ac], gtabs["c_inf_mat"],
-            tol=aca_tol_p, max_rank=aca_max_rank, n_threads=n_threads,
-        )
-        t_haca_tot += time.perf_counter() - t_h0
-        hmat_vram_peak = max(hmat_vram_peak, z_vram + Hp.vram_bytes)
-        z_comp_last = (nf * nf * 16) / max(z_vram, 1)
-        p_comp_last = Hp.compression_ratio
+        if HAS_CUPY:
+            mempool.free_all_blocks()
+        S_batch = np.zeros((nb_f, n_ports, n_ports), dtype=np.complex128)
 
-        # 5B) Assemble sparse/low-rank MBF operators for this frequency (ZERO dense!)
-        #   - Sparse A_eff = A_mat - E_cell C_gp^T
-        #   - Sparse K_blk_sp (block-diagonal K_eddy) for dZ_m = w^2 U_mag K_blk U_mag^T
-        #   - Tiny block-diag M_eddy_blk & alpha_E_blk for dZ_rf & dP_rf
-        #   - Sparse Y_stamp = Y_diff_int + Y_port_term
-        t_p0 = time.perf_counter()
-        if mode == "mbf" and near_mag_cells and freq >= 1e6:
-            c_rows, c_cols, c_vals = [], [], []
-            k_rows, k_cols, k_vals = [], [], []
-            for m_i, near_g, L_gc32, c_off, r_e in near_mag_cells:
-                aid = disc.instances[m_i].arch_id
-                mbf_f = arch_models[aid]["mbf"][fi]
-                K_ed = mbf_f["K_eddy"]
-                K_sym = 0.5 * (K_ed + K_ed.T)
-                kr, kc = np.meshgrid(
-                    np.arange(c_off, c_off + r_e, dtype=np.int32),
-                    np.arange(c_off, c_off + r_e, dtype=np.int32),
-                    indexing="ij",
-                )
-                k_rows.append(kr.ravel()); k_cols.append(kc.ravel()); k_vals.append((w * w * K_sym).ravel())
+        for fi in range(nb_f):
+            freq = float(f_batch[fi])
 
-                I_pf = mbf_f["I_port_fil"].astype(np.complex128)
-                C_gp = (1j * w) * (L_gc32.astype(np.float64) @ I_pf)  # (n_ng, 2)
-                np_id, nn_id = gmesh["cell_node_pairs"][m_i]
-                c_rows.append(np.full(len(near_g), np_id, dtype=np.int32))
-                c_cols.append(near_g)
-                c_vals.append(-C_gp[:, 0])
-                c_rows.append(np.full(len(near_g), nn_id, dtype=np.int32))
-                c_cols.append(near_g)
-                c_vals.append(-C_gp[:, 1])
+            # --- DC 0 Hz: Exact Sparse Nodal Direct Solve (P1-12: +1e-12*I + cell DC stamp) ---
+            if freq == 0.0:
+                t_p0 = time.perf_counter()
+                Y_dc = A_sp_base @ sp.diags(1.0 / R_vec) @ A_sp_base.T + Y_port_term_sp + 1e-12 * sp.eye(nn, format="csc")
+                if n_cells > 0:
+                    yr_dc = np.empty(4 * n_cells, dtype=np.int32)
+                    yc_dc = np.empty(4 * n_cells, dtype=np.int32)
+                    yv_dc = np.empty(4 * n_cells, dtype=np.complex128)
+                    for m_i, (np_id, nn_id) in enumerate(gmesh["cell_node_pairs"]):
+                        Yc_dc = arch_freq_map[(disc.instances[m_i].arch_id, freq)][0]
+                        b4 = 4 * m_i
+                        yr_dc[b4] = np_id; yc_dc[b4] = np_id; yv_dc[b4] = Yc_dc[0, 0]
+                        yr_dc[b4 + 1] = np_id; yc_dc[b4 + 1] = nn_id; yv_dc[b4 + 1] = Yc_dc[0, 1]
+                        yr_dc[b4 + 2] = nn_id; yc_dc[b4 + 2] = np_id; yv_dc[b4 + 2] = Yc_dc[1, 0]
+                        yr_dc[b4 + 3] = nn_id; yc_dc[b4 + 3] = nn_id; yv_dc[b4 + 3] = Yc_dc[1, 1]
+                    Y_dc = (Y_dc + sp.csc_matrix((yv_dc, (yr_dc, yc_dc)), shape=(nn, nn))).tocsc()
+                lu_dc = _fast_splu(Y_dc.tocsc())
+                V_dc = lu_dc.solve((2.0 / z0) * E_ports)
+                Sp = E_ports.T @ V_dc - I_p
+                if not bool(np.all(np.isfinite(Sp))):
+                    raise FloatingPointError("Full-chip H-ACA DC solve produced non-finite S-matrix.")
+                from .postprocess import compute_raw_sparam_metrics
+                rm_dc = compute_raw_sparam_metrics(Sp)
+                raw_rec_rel_list.append(rm_dc["rec_raw_max"])
+                raw_rec_abs_list.append(rm_dc["rec_raw_abs"])
+                raw_sv_list.append(rm_dc["sv_raw_max"])
+                S_batch[fi] = Sp
+                t_precond_tot += time.perf_counter() - t_p0
+                gmres_iters_list.append(0)
+                gmres_res_list.append(0.0)
+                continue
 
-            A_eff_sp = (A_sp_base.astype(np.complex128) + sp.csc_matrix(
-                (np.concatenate(c_vals), (np.concatenate(c_rows), np.concatenate(c_cols))),
-                shape=(nn, nf),
-            )).tocsc()
-            K_blk_sp = sp.csc_matrix(
-                (np.concatenate(k_vals), (np.concatenate(k_rows), np.concatenate(k_cols))),
-                shape=(col_cursor, col_cursor),
+            # --- AC freq > 0 Hz ---
+            k_ac = ac_pos[fi]
+            f_eff = max(freq, 1e3)
+            w = 2.0 * np.pi * f_eff
+            k0 = w * math.sqrt(MU0 * EPS0)
+            rad_coeff = w * MU0 * k0 / (4.0 * np.pi)
+
+            # P1-6: Unified Kramers-Kronig half-skin matching Dense & single-device H-ACA
+            from .solver_dense import compute_skin_impedance_delta
+            R_eff, X_eff = compute_skin_impedance_delta(
+                freq, R_vec, sigma_arr, w_arr, t_arr,
+                is_via_arr, is_tb_arr, is_side_arr,
+                use_half_skin=bool(_use_hs), apply_dowell=(not bool(_use_hs)), skin_xi_thresh=skin_xi_thresh,
             )
-            K_blk_gpu = cpsp.csr_matrix(K_blk_sp)
-        else:
-            A_eff_sp = A_sp_base.astype(np.complex128)
-            K_blk_gpu = None
 
-        A_eff_gpu = cpsp.csr_matrix(A_eff_sp)
-        AT_eff_gpu = cpsp.csr_matrix(A_eff_sp.T.tocsr())
-
-        # RF eddy M_blk (n_eddy, 3, 3) and alpha_E_blk (n_eddy, 2, 2)
-        if mode == "mbf" and near_cells_eddy and freq >= 1e6:
-            M_blks = np.empty((len(near_cells_eddy), 3, 3), dtype=np.complex128)
-            aE_blks = np.empty((len(near_cells_eddy), 2, 2), dtype=np.complex128)
-            for idx_k, m_i in enumerate(near_cells_eddy):
-                aid = disc.instances[m_i].arch_id
-                Rm = cell_rots[m_i]
-                M_loc = arch_models[aid]["mbf"][fi]["M_eddy"]
-                Mg = Rm @ M_loc @ Rm.T
-                M_blks[idx_k] = (-1j * w) * 0.5 * (Mg + Mg.T)
-                aE_loc = arch_models[aid]["mbf"][fi]["alpha_E"]
-                aEg = Rm[:2, :2] @ aE_loc @ Rm[:2, :2].T
-                aE_blks[idx_k] = -0.5 * (aEg + aEg.T)
-            M_blks_g = cp.asarray(M_blks)
-            aE_blks_g = cp.asarray(aE_blks)
-        else:
-            M_blks_g = aE_blks_g = None
-
-        # Sparse Y_stamp = Y_diff_int + (1/z0) E_ports E_ports^T
-        if n_cells > 0:
-            yr = np.empty(4 * n_cells, dtype=np.int32)
-            yc = np.empty(4 * n_cells, dtype=np.int32)
-            yv = np.empty(4 * n_cells, dtype=np.complex128)
-            for m_i, (np_id, nn_id) in enumerate(gmesh["cell_node_pairs"]):
-                Yd = arch_cm[disc.instances[m_i].arch_id][1]
-                b4 = 4 * m_i
-                yr[b4] = np_id; yc[b4] = np_id; yv[b4] = Yd[0, 0]
-                yr[b4 + 1] = np_id; yc[b4 + 1] = nn_id; yv[b4 + 1] = Yd[0, 1]
-                yr[b4 + 2] = nn_id; yc[b4 + 2] = np_id; yv[b4 + 2] = Yd[1, 0]
-                yr[b4 + 3] = nn_id; yc[b4 + 3] = nn_id; yv[b4 + 3] = Yd[1, 1]
-            Y_stamp_sp = (Y_port_term_sp + sp.csc_matrix((yv, (yr, yc)), shape=(nn, nn))).tocsc()
-        else:
-            Y_stamp_sp = Y_port_term_sp.tocsc()
-        Y_stamp_gpu = cpsp.csr_matrix(Y_stamp_sp)
-
-        # 5C) Build Stage-2.5 Two-Level Hybrid Block-LDU Nodal-Schur Preconditioner:
-        #     - Mid/High freq (>= 3 GHz): Exact H-matrix RF-Net Block Preconditioner on Z_f (static plan, exact KCL!)
-        #     - Low freq (<= 6 GHz): Clean SPD P_pp + Exact n_cells x n_cells Cell-Schur S_cc + GPU H_near smoother!
-        #     - High freq (> 6 GHz): Exact H-matrix RF-Net Block Preconditioner on P_aug (static plan, exact KCL!)
-        eff_sub = max(precond_sub_size, eff_z_leaf + 24)
-        use_rf_exact_z = (eff_use_two_level and bool(z_rf_plans) and freq >= (15.0e9 if nf < 5000 else 5.0e9))
-        use_cell_schur_p = (eff_use_two_level and mode == "mbf" and n_cells > 0 and n_cells <= 4096 and freq <= 6.0e9)
-        use_rf_exact_p = (eff_use_two_level and (nf + np_aug + nn) > 80000 and freq >= 10.0e9 and p_rf_plan is not None and bool(p_rf_plan['groups']))
-
-        z_bdiag_packs = []
-        pdn_bdiag_packs = []
-        rf_inv_gpu_blocks = []
-        z_diag_mags = []
-
-        if K_blk_gpu is not None and U_mag_sp is not None:
-            U_mag_csr = U_mag_sp.tocsr()
-            UK_csr = (U_mag_csr @ K_blk_sp).tocsr()
-            for zg, hz, _ in Hz_list:
-                if zg.name == "Z":
-                    continue
-                # P0-4 belt-and-suspenders: guarantee preconditioner buffer is decoupled from operator near_g
-                if hz._near_cpu_ref is hz.near_g:
-                    hz._near_cpu_ref = hz._near_cpu_ref.copy()
-                p_h = hz.part
-                for bi in p_h.diag_near_indices:
-                    r0 = int(p_h.n_row_off[bi]); m = int(p_h.n_m[bi]); off = int(p_h.n_data_off[bi])
-                    g_idx = zg.orig_indices[p_h.perm[r0:r0 + m]]
-                    Uk = UK_csr[g_idx]
-                    if Uk.nnz > 0:
-                        U_sub = U_mag_csr[g_idx]
-                        dB = (Uk @ U_sub.T).toarray()
-                        dB = 0.5 * (dB + dB.T)
-                        if has_oblique_h_fc and zg.name == "HY":
-                            # Oblique rows appear in both HX and HY; add dB only once (in HX)
-                            is_ob_loc = np.isin(g_idx, i_rem_h)
-                            if np.any(is_ob_loc):
-                                dB[np.ix_(is_ob_loc, is_ob_loc)] = 0.0
-                        blk_view = hz._near_cpu_ref[off:off + m * m].reshape(m, m)
-                        blk_view += dB
-
-        if use_rf_exact_z and not has_oblique_h_fc:
-            y_z_trips = []
-            pz_trips = []
-            for zg, hz, _ in Hz_list:
-                plan = z_rf_plans.get(zg.name)
-                if plan is not None and plan["groups"]:
-                    rf_blks, pk, yt, pt, dm = _build_rf_exact_from_plan(hz, zg.orig_indices, plan, A_eff_sp, max_sub=eff_sub)
-                    hz.release_cpu_buffers()
-                    rf_inv_gpu_blocks.extend(rf_blks)
-                    if pk is not None:
-                        pdn_bdiag_packs.append(pk)
-                    y_z_trips.extend(yt)
-                    pz_trips.extend(pt)
-                    z_diag_mags.extend(dm)
+            # Compute per-archetype common-mode p_cm_self and differential Y_diff_int
+            arch_cm = {}
+            for aid in disc.archetypes.keys():
+                Yc = arch_freq_map[(aid, freq)][0]
+                if mode == "mbf":
+                    y_cm_tot = complex(np.sum(Yc))
+                    p_cm_self = (1j * w) / y_cm_tot
+                    Y_diff_int = Yc - 0.25 * y_cm_tot * ones2
+                    arch_cm[aid] = (p_cm_self, Y_diff_int)
                 else:
-                    for bi in hz.part.diag_near_indices:
-                        m = int(hz.part.n_m[bi]); off = int(hz.part.n_data_off[bi])
-                        z_diag_mags.append(np.abs(np.diag(hz._near_cpu_ref[off:off + m * m].reshape(m, m))))
-                    (rr, cc, vv), gpack = _build_bdiag_inv_from_hmat(hz, zg.orig_indices, max_sub=eff_sub)
-                    hz.release_cpu_buffers()
-                    pz_trips.append((rr, cc, vv))
-                    z_bdiag_packs.append(gpack)
-            Y_Z_sp = sp.csc_matrix((nn, nn), dtype=np.complex128)
-            if pz_trips:
-                Z_inv_pdn_sp = sp.csc_matrix(
-                    (np.concatenate([t[2] for t in pz_trips]),
-                     (np.concatenate([t[0] for t in pz_trips]), np.concatenate([t[1] for t in pz_trips]))),
-                    shape=(nf, nf),
+                    arch_cm[aid] = (0.0j, Yc)
+
+            pself_aug = np.zeros(np_aug, dtype=np.complex128)
+            if mode == "mbf" and n_cells > 0:
+                for m_i, it in enumerate(disc.instances):
+                    pself_aug[np_g + m_i] = arch_cm[it.arch_id][0]
+
+            # 5A) Build Orientation-Decoupled Z_f & Unified P_aug GPU H-Matrices on-the-fly!
+            t_h0 = time.perf_counter()
+            Hz_list: List[Tuple[StaticZGroupHACA, HMatrixGPU, cp.ndarray]] = []
+            z_vram = 0
+            do_probe = (_probe_f_max_done < 0.0) or (freq > _probe_f_max_done * 1.25)
+            for zg in z_groups:
+                hz = zg.build_freq_gpu(
+                    w, k0, rad_coeff, R_eff, len(fil_z_unique), rho_grid,
+                    gtabs["dga_re"][k_ac], gtabs["dga_im"][k_ac],
+                    tol=aca_tol_z, max_rank=aca_max_rank, n_threads=n_threads,
+                    x_eff_global=X_eff,
                 )
-                Y_Z_sp = (A_eff_sp @ Z_inv_pdn_sp @ A_eff_sp.T).tocsc()
-            if y_z_trips:
-                Y_Z_sp = (Y_Z_sp + sp.csc_matrix(
-                    (np.concatenate([t[2] for t in y_z_trips]),
-                     (np.concatenate([t[0] for t in y_z_trips]), np.concatenate([t[1] for t in y_z_trips]))),
-                    shape=(nn, nn),
+                aca_max_rank_used = max(aca_max_rank_used, hz.max_rank_used)
+                aca_n_rank_saturated += hz.n_rank_saturated
+                n_x_clamped_tot += int(getattr(hz, "n_x_clamped", 0))
+                if do_probe:
+                    pe_z = zg.probe_far_error(
+                        hz, w, k0, rad_coeff, len(fil_z_unique), rho_grid,
+                        gtabs["dga_re"][k_ac], gtabs["dga_im"][k_ac], n_probe=6,
+                    )
+                    op_err_est_max = max(op_err_est_max, pe_z)
+                Hz_list.append((zg, hz, cp.asarray(zg.orig_indices)))
+                z_vram += hz.vram_bytes
+
+            c_inf_re_f = gtabs["c_inf_re"][k_ac] if "c_inf_re" in gtabs else gtabs["c_inf_mat"]
+            c_inf_im_f = gtabs["c_inf_im"][k_ac] if "c_inf_im" in gtabs else None
+            Hp = p_haca.build_freq_gpu(
+                pself_aug, len(pan_z_all), rho_grid,
+                gtabs["dgp_re"][k_ac], gp_re_cs[k_ac], gp_im_cs[k_ac], c_inf_re_f,
+                tol=aca_tol_p, max_rank=aca_max_rank, n_threads=n_threads,
+                c_inf_im_mat=c_inf_im_f,
+            )
+            aca_max_rank_used = max(aca_max_rank_used, Hp.max_rank_used)
+            aca_n_rank_saturated += Hp.n_rank_saturated
+            if do_probe:
+                pe_p = p_haca.probe_far_error(
+                    Hp, len(pan_z_all), rho_grid, gp_re_cs[k_ac], gp_im_cs[k_ac],
+                    c_inf_re_f, c_inf_im_f, n_probe=6,
+                )
+                op_err_est_max = max(op_err_est_max, pe_p)
+                _probe_f_max_done = max(_probe_f_max_done, freq)
+            t_haca_tot += time.perf_counter() - t_h0
+            hmat_vram_peak = max(hmat_vram_peak, z_vram + Hp.vram_bytes)
+            z_comp_last = (nf * nf * 16) / max(z_vram, 1)
+            p_comp_last = Hp.compression_ratio
+
+            # 5B) Assemble sparse/low-rank MBF operators for this frequency (ZERO dense!)
+            t_p0 = time.perf_counter()
+            if mode == "mbf" and near_mag_cells and freq >= 1e6:
+                c_rows, c_cols, c_vals = [], [], []
+                k_rows, k_cols, k_vals = [], [], []
+                for m_i, near_g, L_gc32, c_off, r_e in near_mag_cells:
+                    aid = disc.instances[m_i].arch_id
+                    mbf_f = arch_freq_map[(aid, freq)][1]
+                    K_ed = mbf_f["K_eddy"]
+                    K_sym = 0.5 * (K_ed + K_ed.T)
+                    kr, kc = np.meshgrid(
+                        np.arange(c_off, c_off + r_e, dtype=np.int32),
+                        np.arange(c_off, c_off + r_e, dtype=np.int32),
+                        indexing="ij",
+                    )
+                    k_rows.append(kr.ravel()); k_cols.append(kc.ravel()); k_vals.append((w * w * K_sym).ravel())
+
+                    I_pf = mbf_f["I_port_fil"].astype(np.complex128)
+                    C_gp = (1j * w) * (L_gc32.astype(np.float64) @ I_pf)  # (n_ng, 2)
+                    np_id, nn_id = gmesh["cell_node_pairs"][m_i]
+                    c_rows.append(np.full(len(near_g), np_id, dtype=np.int32))
+                    c_cols.append(near_g)
+                    c_vals.append(-C_gp[:, 0])
+                    c_rows.append(np.full(len(near_g), nn_id, dtype=np.int32))
+                    c_cols.append(near_g)
+                    c_vals.append(-C_gp[:, 1])
+
+                A_eff_sp = (A_sp_base.astype(np.complex128) + sp.csc_matrix(
+                    (np.concatenate(c_vals), (np.concatenate(c_rows), np.concatenate(c_cols))),
+                    shape=(nn, nf),
                 )).tocsc()
-        else:
-            use_rf_exact_z = False
-            z_inv_rows, z_inv_cols, z_inv_vals = [], [], []
-            if not has_oblique_h_fc:
-                for zg, hz, _ in Hz_list:
-                    for bi in hz.part.diag_near_indices:
-                        m = int(hz.part.n_m[bi]); off = int(hz.part.n_data_off[bi])
-                        z_diag_mags.append(np.abs(np.diag(hz._near_cpu_ref[off:off + m * m].reshape(m, m))))
-                    (rr, cc, vv), gpack = _build_bdiag_inv_from_hmat(hz, zg.orig_indices, max_sub=eff_sub)
-                    hz.release_cpu_buffers()
-                    z_inv_rows.append(rr); z_inv_cols.append(cc); z_inv_vals.append(vv)
-                    z_bdiag_packs.append(gpack)
+                K_blk_sp = sp.csc_matrix(
+                    (np.concatenate(k_vals), (np.concatenate(k_rows), np.concatenate(k_cols))),
+                    shape=(col_cursor, col_cursor),
+                )
+                K_blk_gpu = cpsp.csr_matrix(K_blk_sp)
             else:
-                # P0-2: Disjoint block-diagonal preconditioner matching single-device driver
-                # (X from HX, Y from HY, O_h = HX + HY summed cleanly before inversion!)
-                is_ob_m = np.zeros(nf, dtype=bool); is_ob_m[i_rem_h] = True
-                ob_pos = np.full(nf, -1, dtype=np.int32); ob_pos[i_rem_h] = np.arange(len(i_rem_h), dtype=np.int32)
-                n_oh = len(i_rem_h)
-                oh_r, oh_c, oh_v = [], [], []
+                A_eff_sp = A_sp_base.astype(np.complex128)
+                K_blk_gpu = None
+
+            A_eff_gpu = cpsp.csr_matrix(A_eff_sp)
+            AT_eff_gpu = cpsp.csr_matrix(A_eff_sp.T.tocsr())
+
+            # RF eddy M_blk (n_eddy, 3, 3) and alpha_E_blk (n_eddy, 2, 2)
+            if mode == "mbf" and near_cells_eddy and freq >= 1e6:
+                M_blks = np.empty((len(near_cells_eddy), 3, 3), dtype=np.complex128)
+                aE_blks = np.empty((len(near_cells_eddy), 2, 2), dtype=np.complex128)
+                for idx_k, m_i in enumerate(near_cells_eddy):
+                    aid = disc.instances[m_i].arch_id
+                    Rm = cell_rots[m_i]
+                    mbf_f = arch_freq_map[(aid, freq)][1]
+                    M_loc = mbf_f["M_eddy"]
+                    Mg = Rm @ M_loc @ Rm.T
+                    M_blks[idx_k] = (-1j * w) * 0.5 * (Mg + Mg.T)
+                    aE_loc = mbf_f["alpha_E"]
+                    aEg = Rm[:2, :2] @ aE_loc @ Rm[:2, :2].T
+                    aE_blks[idx_k] = -0.5 * (aEg + aEg.T)
+                M_blks_g = cp.asarray(M_blks)
+                aE_blks_g = cp.asarray(aE_blks)
+            else:
+                M_blks_g = aE_blks_g = None
+
+            # Sparse Y_stamp = Y_diff_int + (1/z0) E_ports E_ports^T
+            if n_cells > 0:
+                yr = np.empty(4 * n_cells, dtype=np.int32)
+                yc = np.empty(4 * n_cells, dtype=np.int32)
+                yv = np.empty(4 * n_cells, dtype=np.complex128)
+                for m_i, (np_id, nn_id) in enumerate(gmesh["cell_node_pairs"]):
+                    Yd = arch_cm[disc.instances[m_i].arch_id][1]
+                    b4 = 4 * m_i
+                    yr[b4] = np_id; yc[b4] = np_id; yv[b4] = Yd[0, 0]
+                    yr[b4 + 1] = np_id; yc[b4 + 1] = nn_id; yv[b4 + 1] = Yd[0, 1]
+                    yr[b4 + 2] = nn_id; yc[b4 + 2] = np_id; yv[b4 + 2] = Yd[1, 0]
+                    yr[b4 + 3] = nn_id; yc[b4 + 3] = nn_id; yv[b4 + 3] = Yd[1, 1]
+                Y_stamp_sp = (Y_port_term_sp + sp.csc_matrix((yv, (yr, yc)), shape=(nn, nn))).tocsc()
+            else:
+                Y_stamp_sp = Y_port_term_sp.tocsc()
+            Y_stamp_gpu = cpsp.csr_matrix(Y_stamp_sp)
+
+            # 5C) Build Stage-2.5 Two-Level Hybrid Block-LDU Nodal-Schur Preconditioner
+            eff_sub = max(precond_sub_size, eff_z_leaf + 24)
+            use_rf_exact_z = (eff_use_two_level and bool(z_rf_plans) and freq >= (15.0e9 if nf < 5000 else 5.0e9))
+            use_cell_schur_p = (eff_use_two_level and mode == "mbf" and n_cells > 0 and n_cells <= 4096 and freq <= 6.0e9)
+            use_rf_exact_p = (eff_use_two_level and (nf + np_aug + nn) > 80000 and freq >= 10.0e9 and p_rf_plan is not None and bool(p_rf_plan['groups']))
+
+            z_bdiag_packs = []
+            pdn_bdiag_packs = []
+            rf_inv_gpu_blocks = []
+            z_diag_mags = []
+
+            if K_blk_gpu is not None and U_mag_sp is not None:
+                U_mag_csr = U_mag_sp.tocsr()
+                UK_csr = (U_mag_csr @ K_blk_sp).tocsr()
                 for zg, hz, _ in Hz_list:
-                    part = hz.part; g_map = zg.orig_indices
-                    if zg.name in ("HX", "HY"):
-                        own_blks, own_gl = [], []
+                    if zg.name == "Z":
+                        continue
+                    if hz._near_cpu_ref is hz.near_g:
+                        hz._near_cpu_ref = hz._near_cpu_ref.copy()
+                    p_h = hz.part
+                    for bi in p_h.diag_near_indices:
+                        r0 = int(p_h.n_row_off[bi]); m = int(p_h.n_m[bi]); off = int(p_h.n_data_off[bi])
+                        g_idx = zg.orig_indices[p_h.perm[r0:r0 + m]]
+                        Uk = UK_csr[g_idx]
+                        if Uk.nnz > 0:
+                            U_sub = U_mag_csr[g_idx]
+                            dB = (Uk @ U_sub.T).toarray()
+                            dB = 0.5 * (dB + dB.T)
+                            if has_oblique_h_fc and zg.name == "HY":
+                                is_ob_loc = np.isin(g_idx, i_rem_h)
+                                if np.any(is_ob_loc):
+                                    dB[np.ix_(is_ob_loc, is_ob_loc)] = 0.0
+                            blk_view = hz._near_cpu_ref[off:off + m * m].reshape(m, m)
+                            blk_view += dB
+
+            if use_rf_exact_z:
+                y_z_trips = []
+                pz_trips = []
+                is_ob_m = np.zeros(nf, dtype=bool)
+                ob_pos = np.full(nf, -1, dtype=np.int32)
+                n_oh = len(i_rem_h) if has_oblique_h_fc else 0
+                oh_r, oh_c, oh_v = [], [], []
+                if has_oblique_h_fc:
+                    is_ob_m[i_rem_h] = True
+                    ob_pos[i_rem_h] = np.arange(n_oh, dtype=np.int32)
+                for zg, hz, _ in Hz_list:
+                    if has_oblique_h_fc and zg.name in ("HX", "HY"):
+                        part = hz.part; g_map = zg.orig_indices
                         for bi in part.diag_near_indices:
                             r0 = int(part.n_row_off[bi]); m = int(part.n_m[bi]); off = int(part.n_data_off[bi])
                             blk = hz._near_cpu_ref[off:off + m * m].reshape(m, m)
                             g_ids = g_map[part.perm[r0:r0 + m]]
                             ob_loc = np.where(is_ob_m[g_ids])[0]
+                            if len(ob_loc) > 0:
+                                g_ob = ob_pos[g_ids[ob_loc]]
+                                sub_o = blk[np.ix_(ob_loc, ob_loc)]
+                                rr_o, cc_o = np.meshgrid(g_ob, g_ob, indexing="ij")
+                                oh_r.append(rr_o.ravel()); oh_c.append(cc_o.ravel()); oh_v.append(sub_o.ravel())
+                    plan = z_rf_plans.get(zg.name)
+                    if plan is not None and plan["groups"]:
+                        ex_m = is_ob_m if (has_oblique_h_fc and zg.name in ("HX", "HY")) else None
+                        rf_blks, pk, yt, pt, dm = _build_rf_exact_from_plan(
+                            hz, zg.orig_indices, plan, A_eff_sp, max_sub=eff_sub, exclude_global_mask=ex_m
+                        )
+                        hz.release_cpu_buffers()
+                        rf_inv_gpu_blocks.extend(rf_blks)
+                        if pk is not None:
+                            pdn_bdiag_packs.append(pk)
+                        y_z_trips.extend(yt)
+                        pz_trips.extend(pt)
+                        z_diag_mags.extend(dm)
+                    elif has_oblique_h_fc and zg.name in ("HX", "HY"):
+                        part = hz.part; g_map = zg.orig_indices
+                        own_blks, own_gl = [], []
+                        for bi in part.diag_near_indices:
+                            r0 = int(part.n_row_off[bi]); m = int(part.n_m[bi]); off = int(part.n_data_off[bi])
+                            blk = hz._near_cpu_ref[off:off + m * m].reshape(m, m)
+                            g_ids = g_map[part.perm[r0:r0 + m]]
                             ax_loc = np.where(~is_ob_m[g_ids])[0]
                             if len(ax_loc) > 0:
                                 z_diag_mags.append(np.abs(np.diag(blk[np.ix_(ax_loc, ax_loc)])))
@@ -2982,11 +3539,6 @@ def solve_fullchip_haca(
                                     sl = ax_loc[s0:s0 + eff_sub]
                                     own_blks.append(np.linalg.inv(blk[np.ix_(sl, sl)]))
                                     own_gl.append(g_ids[sl])
-                            if len(ob_loc) > 0:
-                                g_ob = ob_pos[g_ids[ob_loc]]
-                                sub_o = blk[np.ix_(ob_loc, ob_loc)]
-                                rr_o, cc_o = np.meshgrid(g_ob, g_ob, indexing="ij")
-                                oh_r.append(rr_o.ravel()); oh_c.append(cc_o.ravel()); oh_v.append(sub_o.ravel())
                         hz.release_cpu_buffers()
                         if own_blks:
                             n_own = sum(len(g) for g in own_gl)
@@ -3000,7 +3552,7 @@ def solve_fullchip_haca(
                             own_g_concat = np.concatenate(own_gl).astype(np.int32)
                             for b_inv, g_sl in zip(own_blks, own_gl):
                                 rg, cg = np.meshgrid(g_sl, g_sl, indexing="ij")
-                                z_inv_rows.append(rg.ravel()); z_inv_cols.append(cg.ravel()); z_inv_vals.append(b_inv.ravel())
+                                pz_trips.append((rg.ravel(), cg.ravel(), b_inv.ravel()))
                             z_bdiag_packs.append({
                                 "n_blks": len(own_blks), "orig_map_g": cp.asarray(own_g_concat),
                                 "inv_perm_g": cp.arange(n_own, dtype=cp.int32), "perm_g": cp.arange(n_own, dtype=cp.int32),
@@ -3008,14 +3560,14 @@ def solve_fullchip_haca(
                                 "doff_g": cp.asarray(inv_doff), "invB_g": cp.asarray(inv_data),
                             })
                     else:
-                        for bi in part.diag_near_indices:
-                            m = int(part.n_m[bi]); off = int(part.n_data_off[bi])
+                        for bi in hz.part.diag_near_indices:
+                            m = int(hz.part.n_m[bi]); off = int(hz.part.n_data_off[bi])
                             z_diag_mags.append(np.abs(np.diag(hz._near_cpu_ref[off:off + m * m].reshape(m, m))))
-                        (rr, cc, vv), gpack = _build_bdiag_inv_from_hmat(hz, g_map, max_sub=eff_sub)
+                        (rr, cc, vv), gpack = _build_bdiag_inv_from_hmat(hz, zg.orig_indices, max_sub=eff_sub)
                         hz.release_cpu_buffers()
-                        z_inv_rows.append(rr); z_inv_cols.append(cc); z_inv_vals.append(vv)
+                        pz_trips.append((rr, cc, vv))
                         z_bdiag_packs.append(gpack)
-                if n_oh > 0:
+                if n_oh > 0 and oh_v:
                     Z_oh_sp = sp.csc_matrix((np.concatenate(oh_v), (np.concatenate(oh_r), np.concatenate(oh_c))), shape=(n_oh, n_oh))
                     z_diag_mags.append(np.abs(Z_oh_sp.diagonal()))
                     oh_blks, oh_gl = [], []
@@ -3032,270 +3584,443 @@ def solve_fullchip_haca(
                     inv_data = np.concatenate([b.ravel() for b in oh_blks]).astype(np.complex128)
                     for b_inv, g_sl in zip(oh_blks, oh_gl):
                         rg, cg = np.meshgrid(g_sl, g_sl, indexing="ij")
-                        z_inv_rows.append(rg.ravel()); z_inv_cols.append(cg.ravel()); z_inv_vals.append(b_inv.ravel())
+                        pz_trips.append((rg.ravel(), cg.ravel(), b_inv.ravel()))
                     z_bdiag_packs.append({
                         "n_blks": len(oh_blks), "orig_map_g": cp.asarray(i_rem_h.astype(np.int32)),
                         "inv_perm_g": cp.arange(n_oh, dtype=cp.int32), "perm_g": cp.arange(n_oh, dtype=cp.int32),
                         "blk_off_g": cp.asarray(inv_off), "blk_m_g": cp.asarray(inv_m),
                         "doff_g": cp.asarray(inv_doff), "invB_g": cp.asarray(inv_data),
                     })
-            Z_inv_tilde_sp = sp.csc_matrix(
-                (np.concatenate(z_inv_vals), (np.concatenate(z_inv_rows), np.concatenate(z_inv_cols))),
-                shape=(nf, nf),
-            )
-            Y_Z_sp = (A_eff_sp @ Z_inv_tilde_sp @ A_eff_sp.T).tocsc()
-
-        p_bdiag_pack = None
-        p_cs_pack = None
-        p_rf_gpu_blocks = []
-        p_pdn_pack = None
-        p_diag_mags = []
-
-        if use_cell_schur_p:
-            Y_P_sp, p_cs_pack, p_diag_mags = _build_p_cell_schur_precond(
-                Hp, p_haca.is_cell_p, np_g, n_cells, S_sp_aug, max_sub=max(112, eff_p_leaf + 24), cell_hits=cell_schur_hits
-            )
-            Hp.release_cpu_buffers()
-        elif use_rf_exact_p:
-            p_rf_gpu_blocks, p_pdn_pack, py_trips, pp_trips, p_diag_mags = _build_rf_exact_from_plan(
-                Hp, np.arange(np_aug, dtype=np.int32), p_rf_plan, S_sp_aug, max_sub=eff_sub
-            )
-            Hp.release_cpu_buffers()
-            Y_P_sp = sp.csc_matrix((nn, nn), dtype=np.complex128)
-            if pp_trips:
-                P_inv_pdn_sp = sp.csc_matrix(
-                    (np.concatenate([t[2] for t in pp_trips]),
-                     (np.concatenate([t[0] for t in pp_trips]), np.concatenate([t[1] for t in pp_trips]))),
-                    shape=(np_aug, np_aug),
+                Y_Z_sp = sp.csc_matrix((nn, nn), dtype=np.complex128)
+                if pz_trips:
+                    Z_inv_pdn_sp = sp.csc_matrix(
+                        (np.concatenate([t[2] for t in pz_trips]),
+                         (np.concatenate([t[0] for t in pz_trips]), np.concatenate([t[1] for t in pz_trips]))),
+                        shape=(nf, nf),
+                    )
+                    Y_Z_sp = (A_eff_sp @ Z_inv_pdn_sp @ A_eff_sp.T).tocsc()
+                if y_z_trips:
+                    Y_Z_sp = (Y_Z_sp + sp.csc_matrix(
+                        (np.concatenate([t[2] for t in y_z_trips]),
+                         (np.concatenate([t[0] for t in y_z_trips]), np.concatenate([t[1] for t in y_z_trips]))),
+                        shape=(nn, nn),
+                    )).tocsc()
+            else:
+                use_rf_exact_z = False
+                z_inv_rows, z_inv_cols, z_inv_vals = [], [], []
+                if not has_oblique_h_fc:
+                    for zg, hz, _ in Hz_list:
+                        for bi in hz.part.diag_near_indices:
+                            m = int(hz.part.n_m[bi]); off = int(hz.part.n_data_off[bi])
+                            z_diag_mags.append(np.abs(np.diag(hz._near_cpu_ref[off:off + m * m].reshape(m, m))))
+                        (rr, cc, vv), gpack = _build_bdiag_inv_from_hmat(hz, zg.orig_indices, max_sub=eff_sub)
+                        hz.release_cpu_buffers()
+                        z_inv_rows.append(rr); z_inv_cols.append(cc); z_inv_vals.append(vv)
+                        z_bdiag_packs.append(gpack)
+                else:
+                    is_ob_m = np.zeros(nf, dtype=bool); is_ob_m[i_rem_h] = True
+                    ob_pos = np.full(nf, -1, dtype=np.int32); ob_pos[i_rem_h] = np.arange(len(i_rem_h), dtype=np.int32)
+                    n_oh = len(i_rem_h)
+                    oh_r, oh_c, oh_v = [], [], []
+                    for zg, hz, _ in Hz_list:
+                        part = hz.part; g_map = zg.orig_indices
+                        if zg.name in ("HX", "HY"):
+                            own_blks, own_gl = [], []
+                            for bi in part.diag_near_indices:
+                                r0 = int(part.n_row_off[bi]); m = int(part.n_m[bi]); off = int(part.n_data_off[bi])
+                                blk = hz._near_cpu_ref[off:off + m * m].reshape(m, m)
+                                g_ids = g_map[part.perm[r0:r0 + m]]
+                                ob_loc = np.where(is_ob_m[g_ids])[0]
+                                ax_loc = np.where(~is_ob_m[g_ids])[0]
+                                if len(ax_loc) > 0:
+                                    z_diag_mags.append(np.abs(np.diag(blk[np.ix_(ax_loc, ax_loc)])))
+                                    for s0 in range(0, len(ax_loc), eff_sub):
+                                        sl = ax_loc[s0:s0 + eff_sub]
+                                        own_blks.append(np.linalg.inv(blk[np.ix_(sl, sl)]))
+                                        own_gl.append(g_ids[sl])
+                                if len(ob_loc) > 0:
+                                    g_ob = ob_pos[g_ids[ob_loc]]
+                                    sub_o = blk[np.ix_(ob_loc, ob_loc)]
+                                    rr_o, cc_o = np.meshgrid(g_ob, g_ob, indexing="ij")
+                                    oh_r.append(rr_o.ravel()); oh_c.append(cc_o.ravel()); oh_v.append(sub_o.ravel())
+                            hz.release_cpu_buffers()
+                            if own_blks:
+                                n_own = sum(len(g) for g in own_gl)
+                                inv_m = np.array([len(g) for g in own_gl], dtype=np.int32)
+                                inv_off = np.zeros(len(own_blks), dtype=np.int32)
+                                inv_doff = np.zeros(len(own_blks), dtype=np.int64)
+                                if len(own_blks) > 1:
+                                    inv_off[1:] = np.cumsum(inv_m[:-1])
+                                    inv_doff[1:] = np.cumsum(inv_m[:-1].astype(np.int64) ** 2)
+                                inv_data = np.concatenate([b.ravel() for b in own_blks]).astype(np.complex128)
+                                own_g_concat = np.concatenate(own_gl).astype(np.int32)
+                                for b_inv, g_sl in zip(own_blks, own_gl):
+                                    rg, cg = np.meshgrid(g_sl, g_sl, indexing="ij")
+                                    z_inv_rows.append(rg.ravel()); z_inv_cols.append(cg.ravel()); z_inv_vals.append(b_inv.ravel())
+                                z_bdiag_packs.append({
+                                    "n_blks": len(own_blks), "orig_map_g": cp.asarray(own_g_concat),
+                                    "inv_perm_g": cp.arange(n_own, dtype=cp.int32), "perm_g": cp.arange(n_own, dtype=cp.int32),
+                                    "blk_off_g": cp.asarray(inv_off), "blk_m_g": cp.asarray(inv_m),
+                                    "doff_g": cp.asarray(inv_doff), "invB_g": cp.asarray(inv_data),
+                                })
+                        else:
+                            for bi in part.diag_near_indices:
+                                m = int(part.n_m[bi]); off = int(part.n_data_off[bi])
+                                z_diag_mags.append(np.abs(np.diag(hz._near_cpu_ref[off:off + m * m].reshape(m, m))))
+                            (rr, cc, vv), gpack = _build_bdiag_inv_from_hmat(hz, g_map, max_sub=eff_sub)
+                            hz.release_cpu_buffers()
+                            z_inv_rows.append(rr); z_inv_cols.append(cc); z_inv_vals.append(vv)
+                            z_bdiag_packs.append(gpack)
+                    if n_oh > 0:
+                        Z_oh_sp = sp.csc_matrix((np.concatenate(oh_v), (np.concatenate(oh_r), np.concatenate(oh_c))), shape=(n_oh, n_oh))
+                        z_diag_mags.append(np.abs(Z_oh_sp.diagonal()))
+                        oh_blks, oh_gl = [], []
+                        for s0 in range(0, n_oh, eff_sub):
+                            s1 = min(n_oh, s0 + eff_sub)
+                            oh_blks.append(np.linalg.inv(Z_oh_sp[s0:s1, s0:s1].toarray()))
+                            oh_gl.append(i_rem_h[s0:s1])
+                        inv_m = np.array([len(g) for g in oh_gl], dtype=np.int32)
+                        inv_off = np.zeros(len(oh_blks), dtype=np.int32)
+                        inv_doff = np.zeros(len(oh_blks), dtype=np.int64)
+                        if len(oh_blks) > 1:
+                            inv_off[1:] = np.cumsum(inv_m[:-1])
+                            inv_doff[1:] = np.cumsum(inv_m[:-1].astype(np.int64) ** 2)
+                        inv_data = np.concatenate([b.ravel() for b in oh_blks]).astype(np.complex128)
+                        for b_inv, g_sl in zip(oh_blks, oh_gl):
+                            rg, cg = np.meshgrid(g_sl, g_sl, indexing="ij")
+                            z_inv_rows.append(rg.ravel()); z_inv_cols.append(cg.ravel()); z_inv_vals.append(b_inv.ravel())
+                        z_bdiag_packs.append({
+                            "n_blks": len(oh_blks), "orig_map_g": cp.asarray(i_rem_h.astype(np.int32)),
+                            "inv_perm_g": cp.arange(n_oh, dtype=cp.int32), "perm_g": cp.arange(n_oh, dtype=cp.int32),
+                            "blk_off_g": cp.asarray(inv_off), "blk_m_g": cp.asarray(inv_m),
+                            "doff_g": cp.asarray(inv_doff), "invB_g": cp.asarray(inv_data),
+                        })
+                Z_inv_tilde_sp = sp.csc_matrix(
+                    (np.concatenate(z_inv_vals), (np.concatenate(z_inv_rows), np.concatenate(z_inv_cols))),
+                    shape=(nf, nf),
                 )
-                Y_P_sp = (S_sp_aug @ P_inv_pdn_sp @ S_sp_aug.T).tocsc()
-            if py_trips:
-                Y_P_sp = (Y_P_sp + sp.csc_matrix(
-                    (np.concatenate([t[2] for t in py_trips]),
-                     (np.concatenate([t[0] for t in py_trips]), np.concatenate([t[1] for t in py_trips]))),
-                    shape=(nn, nn),
-                )).tocsc()
-        else:
-            for bi in Hp.part.diag_near_indices:
-                m = int(Hp.part.n_m[bi]); off = int(Hp.part.n_data_off[bi])
-                p_diag_mags.append(np.abs(np.diag(Hp._near_cpu_ref[off:off + m * m].reshape(m, m))))
-            (pr, pc, pv), p_bdiag_pack = _build_bdiag_inv_from_hmat(
-                Hp, np.arange(np_aug, dtype=np.int32), max_sub=eff_sub
-            )
-            Hp.release_cpu_buffers()
-            P_inv_tilde_sp = sp.csc_matrix((pv, (pr, pc)), shape=(np_aug, np_aug))
-            Y_P_sp = (S_sp_aug @ P_inv_tilde_sp @ S_sp_aug.T).tocsc()
+                Y_Z_sp = (A_eff_sp @ Z_inv_tilde_sp @ A_eff_sp.T).tocsc()
 
-        Y_tilde_sp = (Y_Z_sp + (1j * w) * Y_P_sp + Y_stamp_sp).tocsc()
-        lu_Y_tilde = _build_nodal_lu(Y_tilde_sp)
-        t_precond_tot += time.perf_counter() - t_p0
+            p_bdiag_pack = None
+            p_cs_pack = None
+            p_rf_gpu_blocks = []
+            p_pdn_pack = None
+            p_diag_mags = []
 
-        # Exact symmetric power-norm equilibration across all frequencies (0.5 GHz .. 100 GHz!):
-        s_Z = max(float(np.median(np.concatenate(z_diag_mags))) if z_diag_mags else 1.0, 1e-12)
-        s_P = max(float(np.median(np.concatenate(p_diag_mags))) if p_diag_mags else 1e15, 1e-12)
-        alpha_I = math.sqrt(z0 / s_Z)
-        alpha_Q = math.sqrt(w * z0 / s_P)
-        c_I = alpha_I / z0
-        c_Q = alpha_Q / (w * z0)
-        inv_cI = 1.0 / c_I
-        inv_cQ = 1.0 / c_Q
-        jw = 1j * w
+            if use_cell_schur_p:
+                Y_P_sp, p_cs_pack, p_diag_mags = _build_p_cell_schur_precond(
+                    Hp, p_haca.is_cell_p, np_g, n_cells, S_sp_aug, max_sub=max(112, eff_p_leaf + 24), cell_hits=cell_schur_hits
+                )
+                Hp.release_cpu_buffers()
+            elif use_rf_exact_p:
+                p_rf_gpu_blocks, p_pdn_pack, py_trips, pp_trips, p_diag_mags = _build_rf_exact_from_plan(
+                    Hp, np.arange(np_aug, dtype=np.int32), p_rf_plan, S_sp_aug, max_sub=eff_sub
+                )
+                Hp.release_cpu_buffers()
+                Y_P_sp = sp.csc_matrix((nn, nn), dtype=np.complex128)
+                if pp_trips:
+                    P_inv_pdn_sp = sp.csc_matrix(
+                        (np.concatenate([t[2] for t in pp_trips]),
+                         (np.concatenate([t[0] for t in pp_trips]), np.concatenate([t[1] for t in pp_trips]))),
+                        shape=(np_aug, np_aug),
+                    )
+                    Y_P_sp = (S_sp_aug @ P_inv_pdn_sp @ S_sp_aug.T).tocsc()
+                if py_trips:
+                    Y_P_sp = (Y_P_sp + sp.csc_matrix(
+                        (np.concatenate([t[2] for t in py_trips]),
+                         (np.concatenate([t[0] for t in py_trips]), np.concatenate([t[1] for t in py_trips]))),
+                        shape=(nn, nn),
+                    )).tocsc()
+            else:
+                for bi in Hp.part.diag_near_indices:
+                    m = int(Hp.part.n_m[bi]); off = int(Hp.part.n_data_off[bi])
+                    p_diag_mags.append(np.abs(np.diag(Hp._near_cpu_ref[off:off + m * m].reshape(m, m))))
+                (pr, pc, pv), p_bdiag_pack = _build_bdiag_inv_from_hmat(
+                    Hp, np.arange(np_aug, dtype=np.int32), max_sub=eff_sub
+                )
+                Hp.release_cpu_buffers()
+                P_inv_tilde_sp = sp.csc_matrix((pv, (pr, pc)), shape=(np_aug, np_aug))
+                Y_P_sp = (S_sp_aug @ P_inv_tilde_sp @ S_sp_aug.T).tocsc()
 
-        n_eddy = len(near_cells_eddy)
+            Y_tilde_sp = (Y_Z_sp + (1j * w) * Y_P_sp + Y_stamp_sp + 1e-12 * sp.eye(nn, format="csc")).tocsc()
+            lu_Y_tilde = _build_nodal_lu(Y_tilde_sp)
+            t_precond_tot += time.perf_counter() - t_p0
 
-        def _apply_Zf_batch(I_g: cp.ndarray) -> cp.ndarray:
-            out = cp.zeros_like(I_g)
-            # P0-2: Accumulate (+=) across HX/HY projections so oblique filaments never overwrite!
-            for _, hz, idx_g in Hz_list:
-                out[idx_g] += hz.matvec_orig(cp.ascontiguousarray(I_g[idx_g]))
-            # Sparse rank-7 near-field magnetic MBF: +w^2 U_mag K_blk U_mag^T I
-            if K_blk_gpu is not None and U_mag_gpu is not None:
-                out += U_mag_gpu @ (K_blk_gpu @ (UT_mag_gpu @ I_g))
-            # Low-rank RF eddy shielding: -j*w * sum B_m^T M_m B_m I_rf
-            if M_blks_g is not None and B_eddy_all is not None:
-                nrhs_cur = I_g.shape[1]
-                t_b = (B_eddy_all @ I_g[rf_fil_idx_g]).reshape(n_eddy, 3, nrhs_cur)
-                mt_b = cp.einsum("eij,ejr->eir", M_blks_g, t_b).reshape(3 * n_eddy, nrhs_cur)
-                out[rf_fil_idx_g] += B_eddy_all.T @ mt_b
-            return out
+            # Exact symmetric power-norm equilibration across all frequencies (0.5 GHz .. 100 GHz!)
+            s_Z = max(float(np.median(np.concatenate(z_diag_mags))) if z_diag_mags else 1.0, 1e-12)
+            s_P = max(float(np.median(np.concatenate(p_diag_mags))) if p_diag_mags else 1e15, 1e-12)
+            alpha_I = math.sqrt(z0 / s_Z)
+            alpha_Q = math.sqrt(w * z0 / s_P)
+            c_I = alpha_I / z0
+            c_Q = alpha_Q / (w * z0)
+            inv_cI = 1.0 / c_I
+            inv_cQ = 1.0 / c_Q
+            jw = 1j * w
 
-        def _apply_Paug_batch(Q_g: cp.ndarray) -> cp.ndarray:
-            out = Hp.matvec_orig(Q_g)
-            # Low-rank RF electric polarizability loading: -sum E_m^T aE_m E_m Q_rf
-            if aE_blks_g is not None and E_eddy_all is not None:
-                nrhs_cur = Q_g.shape[1]
-                t_e = (E_eddy_all @ Q_g[rf_pan_idx_g]).reshape(n_eddy, 2, nrhs_cur)
-                at_e = cp.einsum("eij,ejr->eir", aE_blks_g, t_e).reshape(2 * n_eddy, nrhs_cur)
-                out[rf_pan_idx_g] += E_eddy_all.T @ at_e
-            return out
+            n_eddy = len(near_cells_eddy)
 
-        def _apply_Zinv_tilde_batch(R_I_g: cp.ndarray) -> cp.ndarray:
-            out = cp.zeros_like(R_I_g)
-            for gpack in z_bdiag_packs:
-                idx_g = gpack["orig_map_g"]
-                out[idx_g] = _apply_bdiag_gpu(gpack, R_I_g[idx_g])
-            return out
+            def _apply_Zf_batch(I_g: cp.ndarray) -> cp.ndarray:
+                out = cp.zeros_like(I_g)
+                for _, hz, idx_g in Hz_list:
+                    out[idx_g] += hz.matvec_orig(cp.ascontiguousarray(I_g[idx_g]))
+                if K_blk_gpu is not None and U_mag_gpu is not None:
+                    out += U_mag_gpu @ (K_blk_gpu @ (UT_mag_gpu @ I_g))
+                if M_blks_g is not None and B_eddy_all is not None:
+                    nrhs_cur = I_g.shape[1]
+                    t_b = (B_eddy_all @ I_g[rf_fil_idx_g]).reshape(n_eddy, 3, nrhs_cur)
+                    mt_b = cp.einsum("eij,ejr->eir", M_blks_g, t_b).reshape(3 * n_eddy, nrhs_cur)
+                    out[rf_fil_idx_g] += B_eddy_all.T @ mt_b
+                return out
 
-        # Scaled coupled Block-MNA matvec on stacked vector U = [I_hat (nf); Q_hat (np_aug); V (nn)]
-        off_Q = nf
-        off_V = nf + np_aug
-        N_tot = nf + np_aug + nn
+            def _apply_Paug_batch(Q_g: cp.ndarray) -> cp.ndarray:
+                out = Hp.matvec_orig(Q_g)
+                if aE_blks_g is not None and E_eddy_all is not None:
+                    nrhs_cur = Q_g.shape[1]
+                    t_e = (E_eddy_all @ Q_g[rf_pan_idx_g]).reshape(n_eddy, 2, nrhs_cur)
+                    at_e = cp.einsum("eij,ejr->eir", aE_blks_g, t_e).reshape(2 * n_eddy, nrhs_cur)
+                    out[rf_pan_idx_g] += E_eddy_all.T @ at_e
+                return out
 
-        def _mna_matvec_batch(U_g: cp.ndarray) -> cp.ndarray:
-            I_g = U_g[:off_Q] * c_I
-            Q_g = U_g[off_Q:off_V] * c_Q
-            V_g = U_g[off_V:]
-            Y = cp.empty_like(U_g)
-            Y[:off_Q] = alpha_I * (_apply_Zf_batch(I_g) - AT_eff_gpu @ V_g)
-            Y[off_Q:off_V] = alpha_Q * (_apply_Paug_batch(Q_g) - ST_gpu_aug @ V_g)
-            Y[off_V:] = z0 * (A_eff_gpu @ I_g + jw * (S_gpu_aug @ Q_g) + Y_stamp_gpu @ V_g)
-            return Y
-
-        def _apply_Z_pre_batch(R_I: cp.ndarray) -> cp.ndarray:
-            if use_rf_exact_z:
-                out = cp.zeros_like(R_I)
+            def _apply_Zinv_tilde_batch(R_I_g: cp.ndarray) -> cp.ndarray:
+                out = cp.zeros_like(R_I_g)
                 for gpack in z_bdiag_packs:
                     idx_g = gpack["orig_map_g"]
-                    out[idx_g] = _apply_bdiag_gpu(gpack, R_I[idx_g])
-                for pk in pdn_bdiag_packs:
-                    _apply_bdiag_indexed_gpu(pk, R_I, out)
-                for idx_g, invB_g, use_fp32 in rf_inv_gpu_blocks:
-                    if use_fp32:
-                        out[idx_g] = (invB_g @ R_I[idx_g].astype(cp.complex64)).astype(cp.complex128)
-                    else:
-                        out[idx_g] = invB_g @ R_I[idx_g]
+                    out[idx_g] = _apply_bdiag_gpu(gpack, R_I_g[idx_g])
                 return out
-            return _apply_Zinv_tilde_batch(R_I)
 
-        def _apply_P_cs_once(X_Q: cp.ndarray) -> cp.ndarray:
-            xp = X_Q[:np_g]; xc = X_Q[np_g:]
-            yp0 = _apply_bdiag_indexed_gpu(p_cs_pack["ppp_bdiag_pack"], xp)
-            yc = p_cs_pack["S_cc_inv_g"] @ (xc - p_cs_pack["WT_pc_g"] @ xp)
-            out = cp.empty_like(X_Q)
-            out[:np_g] = yp0 - p_cs_pack["W_pc_g"] @ yc
-            out[np_g:] = yc
-            return out
+            off_Q = nf
+            off_V = nf + np_aug
+            N_tot = nf + np_aug + nn
 
-        def _apply_P_cs_smooth(R_Q: cp.ndarray) -> cp.ndarray:
-            sol, _, _ = _batched_right_gmres_fp64(
-                Hp.near_matvec_orig, _apply_P_cs_once, R_Q,
-                tol=2e-2, restart=5, max_restarts=1,
-            )
-            return sol
+            _use_fp64_far_fc = bool(float(gmres_tol) < 5e-6)
+            for _, hz, _ in Hz_list:
+                hz.fp64_far_accum = _use_fp64_far_fc
+            Hp.fp64_far_accum = _use_fp64_far_fc
 
-        def _apply_P_pre_batch(R_Q: cp.ndarray) -> cp.ndarray:
-            if use_cell_schur_p:
-                return _apply_P_cs_once(R_Q)
-            if use_rf_exact_p:
-                out = cp.zeros_like(R_Q)
-                if p_pdn_pack is not None:
-                    _apply_bdiag_indexed_gpu(p_pdn_pack, R_Q, out)
-                for idx_g, invB_g, use_fp32 in p_rf_gpu_blocks:
-                    if use_fp32:
-                        out[idx_g] = (invB_g @ R_Q[idx_g].astype(cp.complex64)).astype(cp.complex128)
-                    else:
-                        out[idx_g] = invB_g @ R_Q[idx_g]
+            def _mna_matvec_batch(U_g: cp.ndarray) -> cp.ndarray:
+                I_g = U_g[:off_Q] * c_I
+                Q_g = U_g[off_Q:off_V] * c_Q
+                V_g = U_g[off_V:]
+                Y = cp.empty_like(U_g)
+                Y[:off_Q] = alpha_I * (_apply_Zf_batch(I_g) - AT_eff_gpu @ V_g)
+                Y[off_Q:off_V] = alpha_Q * (_apply_Paug_batch(Q_g) - ST_gpu_aug @ V_g)
+                Y[off_V:] = z0 * (A_eff_gpu @ I_g + jw * (S_gpu_aug @ Q_g) + Y_stamp_gpu @ V_g)
+                return Y
+
+            def _apply_Z_pre_batch(R_I: cp.ndarray) -> cp.ndarray:
+                if use_rf_exact_z:
+                    out = cp.zeros_like(R_I)
+                    for gpack in z_bdiag_packs:
+                        idx_g = gpack["orig_map_g"]
+                        out[idx_g] = _apply_bdiag_gpu(gpack, R_I[idx_g])
+                    for pk in pdn_bdiag_packs:
+                        _apply_bdiag_indexed_gpu(pk, R_I, out)
+                    for idx_g, invB_g, use_fp32 in rf_inv_gpu_blocks:
+                        if use_fp32:
+                            out[idx_g] = (invB_g @ R_I[idx_g].astype(cp.complex64)).astype(cp.complex128)
+                        else:
+                            out[idx_g] = invB_g @ R_I[idx_g]
+                    return out
+                return _apply_Zinv_tilde_batch(R_I)
+
+            def _apply_P_cs_once(X_Q: cp.ndarray) -> cp.ndarray:
+                xp = X_Q[:np_g]; xc = X_Q[np_g:]
+                yp0 = _apply_bdiag_indexed_gpu(p_cs_pack["ppp_bdiag_pack"], xp)
+                yc = p_cs_pack["S_cc_inv_g"] @ (xc - p_cs_pack["WT_pc_g"] @ xp)
+                out = cp.empty_like(X_Q)
+                out[:np_g] = yp0 - p_cs_pack["W_pc_g"] @ yc
+                out[np_g:] = yc
                 return out
-            return _apply_bdiag_gpu(p_bdiag_pack, R_Q)
 
-        def _mna_precond_batch(R_g: cp.ndarray) -> cp.ndarray:
-            r_I = R_g[:off_Q] * (1.0 / alpha_I)
-            r_Q = R_g[off_Q:off_V] * (1.0 / alpha_Q)
-            r_V = R_g[off_V:] * (1.0 / z0)
+            def _apply_P_cs_smooth(R_Q: cp.ndarray) -> cp.ndarray:
+                sol, _, _ = _batched_right_gmres_fp64(
+                    Hp.near_matvec_orig, _apply_P_cs_once, R_Q,
+                    tol=2e-2, restart=5, max_restarts=1,
+                )
+                return sol
 
-            u_I = _apply_Z_pre_batch(r_I)
-            u_Q = _apply_P_pre_batch(r_Q)
-            r_V_schur = r_V - A_eff_gpu @ u_I - jw * (S_gpu_aug @ u_Q)
+            def _apply_P_pre_batch(R_Q: cp.ndarray) -> cp.ndarray:
+                if use_cell_schur_p:
+                    return _apply_P_cs_once(R_Q)
+                if use_rf_exact_p:
+                    out = cp.zeros_like(R_Q)
+                    if p_pdn_pack is not None:
+                        _apply_bdiag_indexed_gpu(p_pdn_pack, R_Q, out)
+                    for idx_g, invB_g, use_fp32 in p_rf_gpu_blocks:
+                        if use_fp32:
+                            out[idx_g] = (invB_g @ R_Q[idx_g].astype(cp.complex64)).astype(cp.complex128)
+                        else:
+                            out[idx_g] = invB_g @ R_Q[idx_g]
+                    return out
+                return _apply_bdiag_gpu(p_bdiag_pack, R_Q)
 
-            v_g = lu_Y_tilde.solve_gpu(r_V_schur)
+            def _mna_precond_batch(R_g: cp.ndarray) -> cp.ndarray:
+                r_I = R_g[:off_Q] * (1.0 / alpha_I)
+                r_Q = R_g[off_Q:off_V] * (1.0 / alpha_Q)
+                r_V = R_g[off_V:] * (1.0 / z0)
 
-            i_g = u_I + _apply_Z_pre_batch(AT_eff_gpu @ v_g)
-            if use_cell_schur_p:
-                q_g = _apply_P_cs_smooth(r_Q + ST_gpu_aug @ v_g)
+                u_I = _apply_Z_pre_batch(r_I)
+                u_Q = _apply_P_pre_batch(r_Q)
+                r_V_schur = r_V - A_eff_gpu @ u_I - jw * (S_gpu_aug @ u_Q)
+
+                v_g = lu_Y_tilde.solve_gpu(r_V_schur)
+
+                i_g = u_I + _apply_Z_pre_batch(AT_eff_gpu @ v_g)
+                if use_cell_schur_p:
+                    q_g = _apply_P_cs_smooth(r_Q + ST_gpu_aug @ v_g)
+                else:
+                    q_g = u_Q + _apply_P_pre_batch(ST_gpu_aug @ v_g)
+
+                X_out = cp.empty_like(R_g)
+                X_out[:off_Q] = i_g * inv_cI
+                X_out[off_Q:off_V] = q_g * inv_cQ
+                X_out[off_V:] = v_g
+                return X_out
+
+            B_rhs_g = cp.zeros((N_tot, n_ports), dtype=cp.complex128)
+            B_rhs_g[off_V:] = cp.asarray(2.0 * E_ports)
+
+            # 5D) Solve via Batched Right-Preconditioned FP64 GMRES (with P1-21 memory cap & convergence check)
+            t_g0 = time.perf_counter()
+            eff_flexible = bool(use_cell_schur_p)
+            if N_tot > 80000:
+                eff_restart = 60 if eff_flexible else 220
+                eff_max_restarts = 6 if eff_flexible else 4
+            elif N_tot > 45000:
+                eff_restart = 60 if eff_use_two_level else 90
+                eff_max_restarts = 6
             else:
-                q_g = u_Q + _apply_P_pre_batch(ST_gpu_aug @ v_g)
+                eff_restart = gmres_restart
+                eff_max_restarts = 6
+            X0_g = None
+            if prev_V_cpu is not None:
+                X0_g = cp.empty((N_tot, n_ports), dtype=cp.complex128)
+                X0_g[:off_Q] = cp.asarray(prev_I_cpu) * inv_cI
+                X0_g[off_Q:off_V] = cp.asarray(prev_Q_cpu) * inv_cQ
+                X0_g[off_V:] = cp.asarray(prev_V_cpu)
+            fc_max_mb = 450.0 if N_tot <= 80000 else 1200.0
+            if n_ports >= 2:
+                fc_max_blk = max(eff_restart, 110) if N_tot <= 60000 else max(eff_restart, 65)
+                X_sol_g, n_it, final_rel = _batched_block_gmres_fp64(
+                    _mna_matvec_batch, _mna_precond_batch, B_rhs_g,
+                    tol=gmres_tol, max_block_steps=fc_max_blk, max_restarts=4,
+                    max_krylov_mb=fc_max_mb, X0_g=X0_g, flexible=eff_flexible,
+                    check_every=4,
+                )
+                _conv_thr_fc = max(float(gmres_tol), 1e-12)
+                if (not math.isfinite(float(final_rel))) or float(final_rel) > _conv_thr_fc or (not bool(cp.all(cp.isfinite(X_sol_g)))):
+                    _x0_fb = X_sol_g if (math.isfinite(float(final_rel)) and float(final_rel) < 0.5 and bool(cp.all(cp.isfinite(X_sol_g)))) else X0_g
+                    if n_ports >= 4 and math.isfinite(float(final_rel)) and float(final_rel) < 0.05:
+                        X_sol_g, nit_c, final_rel = _batched_block_gmres_fp64(
+                            _mna_matvec_batch, _mna_precond_batch, B_rhs_g,
+                            tol=gmres_tol, max_block_steps=fc_max_blk, max_restarts=6,
+                            max_krylov_mb=fc_max_mb, X0_g=_x0_fb, flexible=eff_flexible,
+                            check_every=4,
+                        )
+                        n_it += int(nit_c)
+                    if (not math.isfinite(float(final_rel))) or float(final_rel) > _conv_thr_fc or (not bool(cp.all(cp.isfinite(X_sol_g)))):
+                        _x0_fb2 = X_sol_g if (math.isfinite(float(final_rel)) and float(final_rel) < 0.5 and bool(cp.all(cp.isfinite(X_sol_g)))) else X0_g
+                        mempool.free_all_blocks()
+                        X_sol_g, nit_r, final_rel = _batched_right_gmres_fp64(
+                            _mna_matvec_batch, _mna_precond_batch, B_rhs_g,
+                            tol=gmres_tol, restart=max(60, gmres_restart), max_restarts=8,
+                            X0_g=_x0_fb2, flexible=eff_flexible, max_krylov_mb=fc_max_mb,
+                        )
+                        n_it += int(nit_r)
+            else:
+                X_sol_g, n_it, final_rel = _batched_right_gmres_fp64(
+                    _mna_matvec_batch, _mna_precond_batch, B_rhs_g,
+                    tol=gmres_tol, restart=eff_restart, max_restarts=eff_max_restarts, X0_g=X0_g,
+                    flexible=eff_flexible, max_krylov_mb=fc_max_mb,
+                )
+            sol_I_c = cp.asnumpy(X_sol_g[:off_Q]) * c_I
+            sol_Q_c = cp.asnumpy(X_sol_g[off_Q:off_V]) * c_Q
+            sol_V_c = cp.asnumpy(X_sol_g[off_V:])
+            if math.isfinite(float(final_rel)) and float(final_rel) < 1e-2 and np.all(np.isfinite(sol_V_c)):
+                prev_I_cpu, prev_Q_cpu, prev_V_cpu = sol_I_c, sol_Q_c, sol_V_c
+            else:
+                prev_I_cpu = prev_Q_cpu = prev_V_cpu = None
+            cp.cuda.Stream.null.synchronize()
+            t_gmres_tot += time.perf_counter() - t_g0
+            gmres_iters_list.append(int(n_it))
+            gmres_res_list.append(float(final_rel))
 
-            X_out = cp.empty_like(R_g)
-            X_out[:off_Q] = i_g * inv_cI
-            X_out[off_Q:off_V] = q_g * inv_cQ
-            X_out[off_V:] = v_g
-            return X_out
+            Sp = E_ports.T @ sol_V_c - I_p
+            if not bool(np.all(np.isfinite(Sp))):
+                raise FloatingPointError(f"Full-chip H-ACA produced non-finite S-matrix at f={freq/1e9:.3f} GHz.")
+            from .postprocess import compute_raw_sparam_metrics
+            rm_f = compute_raw_sparam_metrics(Sp)
+            raw_rec_rel_list.append(rm_f["rec_raw_max"])
+            raw_rec_abs_list.append(rm_f["rec_raw_abs"])
+            raw_sv_list.append(rm_f["sv_raw_max"])
+            S_batch[fi] = Sp
 
-        # Right-hand side: [0; 0; 2 * E_ports]
-        B_rhs_g = cp.zeros((N_tot, n_ports), dtype=cp.complex128)
-        B_rhs_g[off_V:] = cp.asarray(2.0 * E_ports)
+            global_peak_vram_bytes = max(global_peak_vram_bytes, int(mempool.used_bytes()), int(mempool.total_bytes()))
+            _poll_vram()
+            del _mna_matvec_batch, _mna_precond_batch
+            del Hz_list, Hp, A_eff_gpu, AT_eff_gpu, Y_stamp_gpu, B_rhs_g, X_sol_g, lu_Y_tilde
+            del z_bdiag_packs, p_bdiag_pack, K_blk_gpu, M_blks_g, aE_blks_g
+            del pdn_bdiag_packs, rf_inv_gpu_blocks, p_cs_pack, p_rf_gpu_blocks, p_pdn_pack
+            gc.collect()
+            mempool.free_all_blocks()
 
-        # 5D) Solve via Batched Right-Preconditioned FP64 GMRES!
-        t_g0 = time.perf_counter()
-        # With Two-Level preconditioning, restart=50 keeps Krylov VRAM tiny (<200 MB on T4) while converging fast!
-        eff_flexible = bool(use_cell_schur_p)
-        if N_tot > 80000:
-            eff_restart = 60 if eff_flexible else 220
-            eff_max_restarts = 6 if eff_flexible else 4
-        elif N_tot > 45000:
-            eff_restart = 60 if eff_use_two_level else 90
-            eff_max_restarts = 6
-        else:
-            eff_restart = gmres_restart
-            eff_max_restarts = 6
-        X0_g = None
-        if prev_V_cpu is not None:
-            X0_g = cp.empty((N_tot, n_ports), dtype=cp.complex128)
-            X0_g[:off_Q] = cp.asarray(prev_I_cpu) * inv_cI
-            X0_g[off_Q:off_V] = cp.asarray(prev_Q_cpu) * inv_cQ
-            X0_g[off_V:] = cp.asarray(prev_V_cpu)
-        if n_ports >= 2:
-            fc_max_blk = max(eff_restart, 110) if N_tot <= 60000 else max(eff_restart, 65)
-            fc_max_mb = 450.0 if N_tot <= 80000 else 650.0
-            X_sol_g, n_it, final_rel = _batched_block_gmres_fp64(
-                _mna_matvec_batch, _mna_precond_batch, B_rhs_g,
-                tol=gmres_tol, max_block_steps=fc_max_blk, max_restarts=4,
-                max_krylov_mb=fc_max_mb, X0_g=X0_g, flexible=eff_flexible,
-                check_every=4,
-            )
-        else:
-            X_sol_g, n_it, final_rel = _batched_right_gmres_fp64(
-                _mna_matvec_batch, _mna_precond_batch, B_rhs_g,
-                tol=gmres_tol, restart=eff_restart, max_restarts=eff_max_restarts, X0_g=X0_g,
-                flexible=eff_flexible,
-            )
-        prev_I_cpu = cp.asnumpy(X_sol_g[:off_Q]) * c_I
-        prev_Q_cpu = cp.asnumpy(X_sol_g[off_Q:off_V]) * c_Q
-        prev_V_cpu = cp.asnumpy(X_sol_g[off_V:])
-        cp.cuda.Stream.null.synchronize()
-        t_gmres_tot += time.perf_counter() - t_g0
-        gmres_iters_list.append(int(n_it))
-        gmres_res_list.append(float(final_rel))
+            if verbose:
+                print(f"    [f={freq/1e9:6.2f} GHz] gmres_it={n_it:3d} rel={final_rel:.2e} "
+                      f"hmat_VRAM={hmat_vram_peak/1e6:.1f}MB pool_peak={peak_vram_bytes/1e6:.1f}MB", flush=True)
 
-        V_sol = cp.asnumpy(X_sol_g[off_V:])
-        Sp = E_ports.T @ V_sol - I_p
-        from .postprocess import compute_raw_sparam_metrics
-        rm_f = compute_raw_sparam_metrics(Sp)
-        raw_rec_rel_list.append(rm_f["rec_raw_max"])
-        raw_rec_abs_list.append(rm_f["rec_raw_abs"])
-        raw_sv_list.append(rm_f["sv_raw_max"])
-        S_out[fi] = 0.5 * (Sp + Sp.T)
+        return S_batch
 
-        global_peak_vram_bytes = max(global_peak_vram_bytes, int(mempool.used_bytes()), int(mempool.total_bytes()))
-        _poll_vram()
-        # Free per-frequency GPU H-matrices immediately so VRAM never accumulates across frequencies!
-        del Hz_list, Hp, A_eff_gpu, AT_eff_gpu, Y_stamp_gpu, B_rhs_g, X_sol_g, lu_Y_tilde
-        del z_bdiag_packs, p_bdiag_pack, K_blk_gpu, M_blks_g, aE_blks_g
-        del pdn_bdiag_packs, rf_inv_gpu_blocks, p_cs_pack, p_rf_gpu_blocks, p_pdn_pack
-        mempool.free_all_blocks()
+    afs_info = None
+    if use_afs:
+        from .afs import adaptive_frequency_sweep
+        _akw = dict(afs_kw or {})
+        afs_res = adaptive_frequency_sweep(
+            solve_one_freq=lambda f: _solve_batch_freqs(np.array([float(f)], dtype=np.float64))[0],
+            solve_batch_freq=_solve_batch_freqs,
+            freqs_out=freqs_hz,
+            verbose=verbose,
+            **_akw,
+        )
+        S_out = afs_res["S"]
+        sv_max = float(afs_res["sv_max"])
+        sv_raw_max = float(afs_res["sv_raw_max"])
+        rec_raw_max = float(afs_res["rec_raw_max"])
+        rec_raw_abs = float(afs_res["rec_raw_abs"])
+        n_clamped = int(afs_res["n_clamped"])
+        afs_info = {
+            "n_samples": int(afs_res["n_samples"]),
+            "n_exact_freqs": int(afs_res["n_samples"]),
+            "sampled_freqs_ghz": [round(float(x / 1e9), 4) for x in afs_res["sampled_freqs_hz"]],
+            "converged": bool(afs_res["converged"]),
+            "est_max_srms": float(afs_res["est_max_srms"]),
+            "sv_interp_raw_max": float(afs_res["sv_interp_raw_max"]),
+            "n_clamped": n_clamped,
+            "n_rhp_poles": int(afs_res.get("n_rhp_poles", 0)),
+        }
+    else:
+        S_raw_all = _solve_batch_freqs(freqs_hz)
+        S_out = 0.5 * (S_raw_all + np.swapaxes(S_raw_all, -1, -2))
+        sv_max = max(float(np.max(np.linalg.svd(S_out[i], compute_uv=False))) for i in range(n_f))
+        sv_raw_max = max(raw_sv_list) if raw_sv_list else sv_max
+        rec_raw_max = max(raw_rec_rel_list) if raw_rec_rel_list else 0.0
+        rec_raw_abs = max(raw_rec_abs_list) if raw_rec_abs_list else 0.0
+        n_clamped = 0
 
-        if verbose:
-            print(f"    [f={freq/1e9:6.2f} GHz] gmres_it={n_it:3d} rel={final_rel:.2e} "
-                  f"hmat_VRAM={hmat_vram_peak/1e6:.1f}MB pool_peak={peak_vram_bytes/1e6:.1f}MB", flush=True)
+    gmres_max_res = max(gmres_res_list) if gmres_res_list else 0.0
+    _gmres_conv_thr_fc = max(float(gmres_tol), 1e-12)
+    gmres_converged = all(math.isfinite(r) and r <= _gmres_conv_thr_fc for r in gmres_res_list)
+    if not gmres_converged:
+        _msg_fc = (
+            f"Full-chip H-ACA GMRES did not reach convergence tolerance: max_rel_res={gmres_max_res:.3e} (tol={gmres_tol:.1e})."
+        )
+        if raise_on_nonconvergence:
+            raise RuntimeError(_msg_fc)
+        warnings.warn(_msg_fc, RuntimeWarning, stacklevel=2)
 
     rss_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     t_tot = time.perf_counter() - t_total
 
-    sv_max = max(float(np.max(np.linalg.svd(S_out[i], compute_uv=False))) for i in range(n_f))
-    sv_raw_max = max(raw_sv_list) if raw_sv_list else sv_max
-    rec_raw_max = max(raw_rec_rel_list) if raw_rec_rel_list else 0.0
-    rec_raw_abs = max(raw_rec_abs_list) if raw_rec_abs_list else 0.0
-    return {
+    out_dict = {
         "mode": mode,
         "discovery_mode": disc.mode,
         "freqs_hz": freqs_hz,
@@ -3306,12 +4031,19 @@ def solve_fullchip_haca(
         "n_global_filaments": nf,
         "n_global_panels": np_g,
         "n_aug_panels": np_aug,
-        "sv_max": round(sv_max, 6),
-        "sv_raw_max": round(float(sv_raw_max), 6),
+        "sv_max": float(sv_max),
+        "sv_raw_max": float(sv_raw_max),
         "rec_max": float(rec_raw_max),
         "rec_raw_max": float(rec_raw_max),
         "rec_raw_abs": float(rec_raw_abs),
         "max_reciprocity": float(rec_raw_max),
+        "n_clamped": int(n_clamped),
+        "n_x_clamped": int(n_x_clamped_tot),
+        "aca_max_rank_used": int(aca_max_rank_used),
+        "aca_n_rank_saturated": int(aca_n_rank_saturated),
+        "op_err_est": float(op_err_est_max),
+        "gmres_tol": float(gmres_tol),
+        "gmres_converged": bool(gmres_converged),
         "nf_diag": int(len(i_rem)),
         "n_z_fil": int(len(fil_z_unique)),
         "n_z_pan": int(len(pan_z_unique)),
@@ -3324,7 +4056,7 @@ def solve_fullchip_haca(
         "gmres_iters": gmres_iters_list,
         "gmres_max_iter": max(gmres_iters_list) if gmres_iters_list else 0,
         "gmres_avg_iter": round(float(np.mean([x for x in gmres_iters_list if x > 0] or [0])), 2),
-        "gmres_max_res": max(gmres_res_list) if gmres_res_list else 0.0,
+        "gmres_max_res": float(gmres_max_res),
         "z_haca_comp": round(float(z_comp_last), 2),
         "p_haca_comp": round(float(p_comp_last), 2),
         "hmat_vram_mb": round(hmat_vram_peak / 1e6, 2),
@@ -3342,6 +4074,11 @@ def solve_fullchip_haca(
         "time_global_solve_s": round(t_hstatic + t_green + t_haca_tot + t_precond_tot + t_gmres_tot, 3),
         "time_total_s": round(t_tot, 3),
     }
+    if afs_info is not None:
+        out_dict["afs"] = afs_info
+        out_dict["afs_info"] = afs_info
+        out_dict["n_exact_freqs"] = int(afs_info["n_samples"])
+    return out_dict
 
 
 # ============================================================================
@@ -3565,7 +4302,7 @@ def _resolve_and_solve_rf_mom_substructures(
             "unit_n_filaments": int(ures["n_filaments"]),
             "unit_n_panels": int(ures["n_panels"]),
             "C_eff_f0_fF": round(c_eff_1g, 2),
-            "sv_max": round(sv_u, 6),
+            "sv_max": float(sv_u),
             "rec_max": float(rec_u),
             "time_s": round(float(ures["time_s"]), 3),
         }
@@ -3848,7 +4585,7 @@ def _resolve_and_solve_bypass_mom_substructures(
         dt_u = time.perf_counter() - t_u0
         arch_cache[ckey] = {
             "Y_schur": Y_schur,
-            "sv_max": round(sv_u, 6),
+            "sv_max": float(sv_u),
             "rec_max": float(rec_u),
             "C_eff_f0_fF": round(c_eff_f0, 2),
             "unit_n_nodes": int(len(um.nodes_xyz)),
@@ -3959,6 +4696,748 @@ def _resolve_and_solve_bypass_mom_substructures(
     return stamps, float(time.perf_counter() - t0)
 
 
+class HACAFullWaveBackend:
+    """
+    Persistent Zero-Dense Orientation-Decoupled H-ACA + Block-LDU Nodal-Schur FP64 GMRES backend.
+    Builds static near-field L0/P0 cluster trees ONCE and reuses them across all AFS adaptive
+    frequencies, unifying v0.7.4 P1/RC reliability guarantees with v0.7.5 CPU speedups:
+      - O(n) purely diagonal bypass for zero-length (<= 1e-8 m) internal z-redistribution filaments
+      - Compact CPU Schur sub-blocks (<= 40/48) + MMD_AT_PLUS_A SuperLU (zero dense CPU LU fallback)
+      - Nearest-frequency GMRES warm-start cache across non-monotonic AFS frequency queries
+      - Full P1-2 complex C_inf, P1-6 per-filament half-skin, P1-7 n_x_clamped, P1-12 DC reg,
+        P1-13 max_rank<=64 + saturation + randomized probe, P1-21 max_krylov_mb, RC-05 gmres_converged
+    """
+
+    def __init__(
+        self,
+        mesh: dict,
+        pp,
+        port_defs: Optional[List[str]] = None,
+        n_threads: int = 16,
+        z_leaf_size: int = 64,
+        p_leaf_size: int = 96,
+        aca_eta: float = 0.85,
+        aca_tol_z: float = 1e-4,
+        aca_tol_p: float = 1.5e-4,
+        aca_max_rank: int = 18,
+        gmres_tol: float = 1e-6,
+        gmres_restart: int = 75,
+        skin_xi_thresh: float = 1.0,
+        use_half_skin: Optional[bool] = None,
+        z0: float = 50.0,
+        verbose: bool = False,
+        raise_on_nonconvergence: bool = False,
+    ):
+        _ensure_single_thread_blas()
+        t_init0 = time.perf_counter()
+        self.mesh = mesh
+        self.pp = pp
+        self.n_threads = int(n_threads)
+        self.z_leaf_size = int(z_leaf_size)
+        self.p_leaf_size = int(p_leaf_size)
+        self.aca_eta = float(aca_eta)
+        self.aca_tol_z = float(aca_tol_z)
+        self.aca_tol_p = float(aca_tol_p)
+        self.aca_max_rank = _validate_aca_max_rank(aca_max_rank)
+        self.gmres_tol = float(gmres_tol)
+        self.raise_on_nonconvergence = bool(raise_on_nonconvergence)
+        self.gmres_restart = int(gmres_restart)
+        self.skin_xi_thresh = float(skin_xi_thresh)
+        # P1-6: Always per-filament half-skin by default (zero thin-metal PDK cutoff bug)
+        self._use_hs = True if use_half_skin is None else bool(use_half_skin)
+        self.z0 = float(z0)
+        self.verbose = bool(verbose)
+
+        fils = mesh["filaments"]
+        panels = mesh["panels"]
+        nn = int(mesh["n_nodes"])
+        nf = len(fils)
+        np_g = len(panels)
+        self.nf = nf
+        self.np_g = np_g
+        self.green = NLayerGreen(pp.dielectric_layers, bottom_bc=pp.bottom_bc)
+
+        from .solver_dense import build_port_merge_and_excitation
+        nn_eff, node_map, E_ports, port_names = build_port_merge_and_excitation(
+            nn, mesh["port_nodes"], port_defs, port_weights=mesh.get("port_weights")
+        )
+        self.nn_eff = nn_eff
+        self.node_map = node_map
+        self.E_ports = E_ports
+        self.port_names = port_names
+        self.n_ports = E_ports.shape[1]
+        self.E_ports_sp = sp.csc_matrix(E_ports)
+        self.Y_port_term_sp = (1.0 / self.z0) * (self.E_ports_sp @ self.E_ports_sp.T)
+        self.I_p = np.eye(self.n_ports, dtype=np.complex128)
+
+        p0_arr = np.ascontiguousarray([f.p0 for f in fils], dtype=np.float64)
+        p1_arr = np.ascontiguousarray([f.p1 for f in fils], dtype=np.float64)
+        u_arr = np.ascontiguousarray([f.u_vec for f in fils], dtype=np.float64)
+        v_arr = np.ascontiguousarray([f.v_vec for f in fils], dtype=np.float64)
+        l_arr = np.ascontiguousarray([f.length for f in fils], dtype=np.float64)
+        w_arr = np.ascontiguousarray([f.width for f in fils], dtype=np.float64)
+        t_arr = np.ascontiguousarray([f.thickness for f in fils], dtype=np.float64)
+        self.R_vec = np.ascontiguousarray([f.resistance for f in fils], dtype=np.float64)
+        self.sigma_arr = np.ascontiguousarray([f.sigma for f in fils], dtype=np.float64)
+        self.w_arr = w_arr
+        self.t_arr = t_arr
+        self.is_via_arr = np.array([f.is_via for f in fils], dtype=bool)
+        self.is_tb_arr = np.array([f.is_tb_surf for f in fils], dtype=bool)
+        self.is_side_arr = np.array([f.is_side_surf for f in fils], dtype=bool)
+        horiz_mask = ~self.is_via_arr
+        fil_mid = 0.5 * (p0_arr + p1_arr)
+        z_fil = np.round(fil_mid[:, 2], 12)
+        self.fil_z_unique = sorted(set(z_fil[horiz_mask]))
+        fz_map = {z: i for i, z in enumerate(self.fil_z_unique)}
+        fil_zid = np.array([fz_map[z] if horiz_mask[k] else -1 for k, z in enumerate(z_fil)], dtype=np.int32)
+
+        panel_arrays = prepare_panel_arrays(panels)
+        p_centers, p_uvec, p_vvec, p_lu, p_lv = panel_arrays
+        p_z = np.round(np.array([p.z_level for p in panels], dtype=np.float64), 12)
+        self.pan_z_unique = sorted(set(p_z))
+        pz_map = {z: i for i, z in enumerate(self.pan_z_unique)}
+        pan_zid = np.array([pz_map[z] for z in p_z], dtype=np.int32)
+
+        # Merged incidence matrices A_sp (nn_eff x nf) and S_sp (nn_eff x np_g)
+        a_rows = np.empty(2 * nf, dtype=np.int32)
+        a_cols = np.empty(2 * nf, dtype=np.int32)
+        a_vals = np.empty(2 * nf, dtype=np.float64)
+        for k, fl in enumerate(fils):
+            a_rows[2 * k] = int(node_map[fl.n0]); a_cols[2 * k] = k; a_vals[2 * k] = 1.0
+            a_rows[2 * k + 1] = int(node_map[fl.n1]); a_cols[2 * k + 1] = k; a_vals[2 * k + 1] = -1.0
+        self.A_sp = sp.csc_matrix((a_vals, (a_rows, a_cols)), shape=(nn_eff, nf))
+        self.S_sp = sp.csc_matrix(
+            (np.ones(np_g, dtype=np.float64), (np.array([int(node_map[p.node_idx]) for p in panels], dtype=np.int32), np.arange(np_g, dtype=np.int32))),
+            shape=(nn_eff, np_g),
+        )
+        self.A_gpu = cpsp.csr_matrix(self.A_sp.astype(np.complex128))
+        self.AT_gpu = cpsp.csr_matrix(self.A_sp.T.tocsr().astype(np.complex128))
+        self.S_gpu = cpsp.csr_matrix(self.S_sp.astype(np.complex128))
+        self.ST_gpu = cpsp.csr_matrix(self.S_sp.T.tocsr().astype(np.complex128))
+        self.Y_port_term_gpu = cpsp.csr_matrix(self.Y_port_term_sp.astype(np.complex128))
+
+        # Orientation-decoupled H-ACA groups + O(n) diagonal bypass for zero-length (<=1e-8 m) z-redistribution filaments!
+        ix = np.where(np.abs(u_arr[:, 0]) > 0.9999)[0].astype(np.int32)
+        iy = np.where(np.abs(u_arr[:, 1]) > 0.9999)[0].astype(np.int32)
+        iz_all = np.where(np.abs(u_arr[:, 2]) > 0.9999)[0].astype(np.int32)
+        self.i_z_zero = iz_all[l_arr[iz_all] <= 1e-8].astype(np.int32) if len(iz_all) > 0 else np.empty(0, dtype=np.int32)
+        iz = iz_all[l_arr[iz_all] > 1e-8].astype(np.int32) if len(iz_all) > 0 else np.empty(0, dtype=np.int32)
+        self.i_z_zero_g = cp.asarray(self.i_z_zero) if len(self.i_z_zero) > 0 else None
+
+        used = np.zeros(nf, dtype=bool); used[ix] = True; used[iy] = True; used[iz_all] = True
+        i_rem = np.where(~used)[0].astype(np.int32)
+        self.i_rem = i_rem
+        self.i_rem_h = i_rem[np.abs(u_arr[i_rem, 2]) < 0.05] if len(i_rem) > 0 else np.empty(0, dtype=np.int32)
+        i_rem_3d = i_rem[np.abs(u_arr[i_rem, 2]) >= 0.05] if len(i_rem) > 0 else np.empty(0, dtype=np.int32)
+        self.has_oblique_h = len(self.i_rem_h) > 0
+        if not self.has_oblique_h:
+            group_specs = (("X", ix, -1), ("Y", iy, -1), ("Z", iz, -1), ("O3D", i_rem_3d, -1))
+        else:
+            i_hx = np.sort(np.concatenate([ix, self.i_rem_h[np.abs(u_arr[self.i_rem_h, 0]) > 1e-3]])).astype(np.int32)
+            i_hy = np.sort(np.concatenate([iy, self.i_rem_h[np.abs(u_arr[self.i_rem_h, 1]) > 1e-3]])).astype(np.int32)
+            group_specs = (("HX", i_hx, 0), ("HY", i_hy, 1), ("Z", iz, -1), ("O3D", i_rem_3d, -1))
+
+        fil_bundle_id = np.array([min(f.n0, f.n1) * (nn + 1) + max(f.n0, f.n1) for f in fils], dtype=np.int64)
+        self.z_groups: List[StaticZGroupHACA] = []
+        for name, idx_grp, pax in group_specs:
+            if len(idx_grp) > 0:
+                self.z_groups.append(_make_atomic_z_group(
+                    name, idx_grp, fil_bundle_id[idx_grp],
+                    p0_arr, p1_arr, u_arr, v_arr, l_arr, w_arr, t_arr, fil_zid,
+                    leaf_size=self.z_leaf_size, eta=self.aca_eta, n_threads=self.n_threads, proj_axis=pax,
+                ))
+
+        pan_atomic_id = np.array([p.node_idx for p in panels], dtype=np.int64)
+        self.p_haca = _make_atomic_p_haca(
+            p_centers, p_uvec, p_vvec, p_lu, p_lv, pan_zid,
+            np.zeros((0, 2), dtype=np.float64), 0.0, np.zeros(0, dtype=np.float64), len(self.pan_z_unique),
+            pan_atomic_id, leaf_size=self.p_leaf_size, eta=self.aca_eta, n_threads=self.n_threads,
+        )
+
+        rho_max_all = compute_required_rho_max(
+            p_centers=p_centers, p_lu=p_lu, p_lv=p_lv,
+            fil_p0=p0_arr, fil_p1=p1_arr,
+            min_rho_max=10.0e-6,
+        )
+        self.rho_grid = build_green_rho_grid(rho_max_all, r_start=0.0005e-6)
+
+        # Nearest-frequency GMRES warm-start cache & cumulative diagnostics across AFS batches
+        self._warm_cache: List[Tuple[float, np.ndarray, np.ndarray, np.ndarray]] = []
+        self.time_static_s = time.perf_counter() - t_init0
+        self.raw_rec_rel_list: List[float] = []
+        self.raw_rec_abs_list: List[float] = []
+        self.raw_sv_list: List[float] = []
+        self.gmres_iters: List[int] = []
+        self.gmres_res: List[float] = []
+        self.peak_vram = 0
+        self.hmat_vram_peak = 0
+        self.t_green_tot = 0.0
+        self.t_haca_tot = 0.0
+        self.t_precond_tot = 0.0
+        self.t_gmres_tot = 0.0
+        self.t_rf_mom = 0.0
+        self.t_bypass_mom = 0.0
+        self.per_freq_timings: List[Dict] = []
+        self.rf_mom_summary_last: List[Dict] = []
+        self.bypass_mom_summary_last = None
+        self.n_rf_moms_stamped = 0
+        self.n_bypass_moms_stamped = 0
+        self.aca_max_rank_used = 0
+        self.aca_n_rank_saturated = 0
+        self.n_x_clamped_tot = 0
+        self.op_err_est_max = 0.0
+        self._probe_f_max_done = -1.0
+
+    def _get_nearest_warm(self, freq_hz: float):
+        if not self._warm_cache:
+            return None
+        best_entry = min(self._warm_cache, key=lambda e: abs(e[0] - freq_hz))
+        if best_entry[0] > 0.0 and freq_hz > 0.0:
+            ratio = max(best_entry[0], freq_hz) / max(min(best_entry[0], freq_hz), 1.0)
+            if ratio > 3.5:
+                return None
+        return best_entry[1], best_entry[2], best_entry[3]
+
+    def solve_batch_raw(self, freqs_hz: np.ndarray) -> np.ndarray:
+        """Solve a batch of exact frequencies, returning UN-SYMMETRIZED raw S-matrices (for honest AFS metrics)."""
+        _ensure_single_thread_blas()
+        f_batch = np.asarray(freqs_hz, dtype=np.float64)
+        nb_f = len(f_batch)
+        mempool = cp.get_default_memory_pool()
+
+        def _poll():
+            self.peak_vram = max(self.peak_vram, int(mempool.total_bytes()))
+
+        nf, np_g, nn_eff, n_ports = self.nf, self.np_g, self.nn_eff, self.n_ports
+        z0 = self.z0
+        A_sp, S_sp = self.A_sp, self.S_sp
+        A_gpu, AT_gpu, S_gpu, ST_gpu = self.A_gpu, self.AT_gpu, self.S_gpu, self.ST_gpu
+        Y_port_term_sp, Y_port_term_gpu = self.Y_port_term_sp, self.Y_port_term_gpu
+        E_ports, I_p = self.E_ports, self.I_p
+
+        ac_indices = [bi for bi in range(nb_f) if f_batch[bi] > 0.0]
+        if ac_indices:
+            t_gr0 = time.perf_counter()
+            gtabs = batch_eval_green_tables(
+                self.green, f_batch[ac_indices], self.fil_z_unique, self.pan_z_unique,
+                self.rho_grid, n_threads=self.n_threads,
+            )
+            gp_re_cs = build_cubic_spline_coeffs(self.rho_grid, gtabs["dgp_re"])
+            gp_im_cs = build_cubic_spline_coeffs(self.rho_grid, gtabs["dgp_im"])
+            self.t_green_tot += (time.perf_counter() - t_gr0)
+            ac_pos = {bi: k for k, bi in enumerate(ac_indices)}
+            rf_mom_stamps, dt_rf = _resolve_and_solve_rf_mom_substructures(
+                self.mesh, self.pp, f_batch[ac_indices], self.node_map,
+                n_threads=self.n_threads, verbose=self.verbose,
+            )
+            bypass_mom_stamps, dt_bp = _resolve_and_solve_bypass_mom_substructures(
+                self.mesh, self.pp, f_batch[ac_indices], self.node_map,
+                n_threads=self.n_threads, verbose=self.verbose,
+            )
+            self.t_rf_mom += dt_rf
+            self.t_bypass_mom += dt_bp
+            if rf_mom_stamps:
+                self.n_rf_moms_stamped = len(rf_mom_stamps)
+                self.rf_mom_summary_last = [st["info"] for st in rf_mom_stamps]
+            if bypass_mom_stamps:
+                self.n_bypass_moms_stamped = len(bypass_mom_stamps)
+                self.bypass_mom_summary_last = bypass_mom_stamps[0]["info"]
+            all_mom_stamps = rf_mom_stamps + bypass_mom_stamps
+            _poll()
+        else:
+            gtabs = gp_re_cs = gp_im_cs = None
+            ac_pos = {}
+            all_mom_stamps = []
+
+        from .solver_dense import compute_skin_impedance_delta
+        from .postprocess import compute_raw_sparam_metrics
+
+        S_batch = np.zeros((nb_f, n_ports, n_ports), dtype=np.complex128)
+        has_z_zero = len(self.i_z_zero) > 0
+
+        for fi in range(nb_f):
+            freq = float(f_batch[fi])
+            if freq == 0.0:
+                Y_dc = A_sp @ sp.diags(1.0 / self.R_vec) @ A_sp.T + Y_port_term_sp + 1e-12 * sp.eye(nn_eff, format="csc")
+                V_dc = _fast_splu(Y_dc.tocsc()).solve((2.0 / z0) * E_ports)
+                Sp = E_ports.T @ V_dc - I_p
+                if not bool(np.all(np.isfinite(Sp))):
+                    raise FloatingPointError("H-ACA DC solve produced non-finite S-matrix.")
+                rm_dc = compute_raw_sparam_metrics(Sp)
+                self.raw_rec_rel_list.append(rm_dc["rec_raw_max"])
+                self.raw_rec_abs_list.append(rm_dc["rec_raw_abs"])
+                self.raw_sv_list.append(rm_dc["sv_raw_max"])
+                S_batch[fi] = Sp
+                self.gmres_iters.append(0); self.gmres_res.append(0.0)
+                continue
+
+            k_ac = ac_pos[fi]
+            w = 2.0 * np.pi * freq
+            k0 = w * math.sqrt(MU0 * EPS0)
+            rad_coeff = w * MU0 * k0 / (4.0 * np.pi)
+
+            R_eff, X_eff = compute_skin_impedance_delta(
+                freq, self.R_vec, self.sigma_arr, self.w_arr, self.t_arr,
+                self.is_via_arr, self.is_tb_arr, self.is_side_arr,
+                use_half_skin=bool(self._use_hs), apply_dowell=False,
+            )
+
+            t_h0 = time.perf_counter()
+            Hz_list = []
+            z_vram = 0
+            do_probe = (self._probe_f_max_done < 0.0) or (freq > self._probe_f_max_done * 1.25)
+            for zg in self.z_groups:
+                hz = zg.build_freq_gpu(
+                    w, k0, rad_coeff, R_eff, len(self.fil_z_unique), self.rho_grid,
+                    gtabs["dga_re"][k_ac], gtabs["dga_im"][k_ac],
+                    tol=self.aca_tol_z, max_rank=self.aca_max_rank, n_threads=self.n_threads,
+                    x_eff_global=X_eff, copy_near_cpu=HAS_CUPY,
+                )
+                self.aca_max_rank_used = max(self.aca_max_rank_used, hz.max_rank_used)
+                self.aca_n_rank_saturated += hz.n_rank_saturated
+                self.n_x_clamped_tot += int(getattr(hz, "n_x_clamped", 0))
+                if do_probe:
+                    pe_z = zg.probe_far_error(
+                        hz, w, k0, rad_coeff, len(self.fil_z_unique), self.rho_grid,
+                        gtabs["dga_re"][k_ac], gtabs["dga_im"][k_ac], n_probe=6,
+                    )
+                    self.op_err_est_max = max(self.op_err_est_max, pe_z)
+                Hz_list.append((zg, hz, cp.asarray(zg.orig_indices)))
+                z_vram += hz.vram_bytes
+
+            c_inf_re_f = gtabs["c_inf_re"][k_ac] if "c_inf_re" in gtabs else gtabs["c_inf_mat"]
+            c_inf_im_f = gtabs["c_inf_im"][k_ac] if "c_inf_im" in gtabs else None
+            Hp = self.p_haca.build_freq_gpu(
+                np.zeros(np_g, dtype=np.complex128), len(self.pan_z_unique), self.rho_grid,
+                gtabs["dgp_re"][k_ac], gp_re_cs[k_ac], gp_im_cs[k_ac], c_inf_re_f,
+                tol=self.aca_tol_p, max_rank=self.aca_max_rank, n_threads=self.n_threads,
+                c_inf_im_mat=c_inf_im_f, copy_near_cpu=HAS_CUPY,
+            )
+            self.aca_max_rank_used = max(self.aca_max_rank_used, Hp.max_rank_used)
+            self.aca_n_rank_saturated += Hp.n_rank_saturated
+            if do_probe:
+                pe_p = self.p_haca.probe_far_error(
+                    Hp, len(self.pan_z_unique), self.rho_grid, gp_re_cs[k_ac], gp_im_cs[k_ac],
+                    c_inf_re_f, c_inf_im_f, n_probe=6,
+                )
+                self.op_err_est_max = max(self.op_err_est_max, pe_p)
+                self._probe_f_max_done = max(self._probe_f_max_done, freq)
+            t_haca_f = time.perf_counter() - t_h0
+            self.t_haca_tot += t_haca_f
+            self.hmat_vram_peak = max(self.hmat_vram_peak, z_vram + Hp.vram_bytes)
+            _poll()
+
+            # Zero-length z-redistribution diagonal operator (O(n), exact!)
+            if has_z_zero:
+                z_zero_diag = (R_eff[self.i_z_zero] + 1j * X_eff[self.i_z_zero]).astype(np.complex128)
+                z_zero_inv = (1.0 / z_zero_diag).astype(np.complex128)
+                z_zero_diag_g = cp.asarray(z_zero_diag)[:, None]
+                z_zero_inv_g = cp.asarray(z_zero_inv)[:, None]
+            else:
+                z_zero_diag = z_zero_inv = z_zero_diag_g = z_zero_inv_g = None
+
+            t_p0 = time.perf_counter()
+            # Keep Schur sub-block sizes compact on CPU and on large full-chip meshes (nn_eff > 10k)
+            # where CPU SuperLU dominates: cuts LU fill-in ~2x and splu/triangular-solve time 2-3x!
+            if HAS_CUPY:
+                if nn_eff > 10000:
+                    eff_sub = min(36, max(24, self.z_leaf_size))
+                    eff_sub_p = min(48, max(32, self.p_leaf_size))
+                else:
+                    eff_sub = max(64, self.z_leaf_size + 24)
+                    eff_sub_p = max(96, self.p_leaf_size + 24)
+            else:
+                eff_sub = min(40, max(24, self.z_leaf_size // 2))
+                eff_sub_p = min(48, max(28, self.p_leaf_size // 2))
+            z_bdiag_packs, z_diag_mags = [], []
+            zr, zc, zv = [], [], []
+            if has_z_zero:
+                z_diag_mags.append(np.abs(z_zero_diag))
+                zr.append(self.i_z_zero); zc.append(self.i_z_zero); zv.append(z_zero_inv)
+
+            if not self.has_oblique_h:
+                for zg, hz, _ in Hz_list:
+                    for bi in hz.part.diag_near_indices:
+                        m = int(hz.part.n_m[bi]); off = int(hz.part.n_data_off[bi])
+                        z_diag_mags.append(np.abs(np.diag(hz._near_cpu_ref[off:off + m * m].reshape(m, m))))
+                    (rr, cc, vv), gpack = _build_bdiag_inv_from_hmat(hz, zg.orig_indices, max_sub=eff_sub)
+                    hz.release_cpu_buffers()
+                    zr.append(rr); zc.append(cc); zv.append(vv)
+                    z_bdiag_packs.append(gpack)
+            else:
+                is_oblique_mask = np.zeros(nf, dtype=bool)
+                is_oblique_mask[self.i_rem_h] = True
+                oblique_pos = np.full(nf, -1, dtype=np.int32)
+                oblique_pos[self.i_rem_h] = np.arange(len(self.i_rem_h), dtype=np.int32)
+                n_oh = len(self.i_rem_h)
+                oh_r, oh_c, oh_v = [], [], []
+                for zg, hz, _ in Hz_list:
+                    part = hz.part
+                    g_map = zg.orig_indices
+                    if zg.name in ("HX", "HY"):
+                        own_perm_blocks = []
+                        own_g_list = []
+                        for bi in part.diag_near_indices:
+                            r0 = int(part.n_row_off[bi]); m = int(part.n_m[bi]); off = int(part.n_data_off[bi])
+                            blk = hz._near_cpu_ref[off:off + m * m].reshape(m, m)
+                            g_ids = g_map[part.perm[r0:r0 + m]]
+                            ob_loc = np.where(is_oblique_mask[g_ids])[0]
+                            ax_loc = np.where(~is_oblique_mask[g_ids])[0]
+                            if len(ax_loc) > 0:
+                                z_diag_mags.append(np.abs(np.diag(blk[np.ix_(ax_loc, ax_loc)])))
+                                for s0 in range(0, len(ax_loc), eff_sub):
+                                    sl = ax_loc[s0:s0 + eff_sub]
+                                    sub_b = blk[np.ix_(sl, sl)]
+                                    own_perm_blocks.append(np.linalg.inv(sub_b))
+                                    own_g_list.append(g_ids[sl])
+                            if len(ob_loc) > 0:
+                                g_ob = oblique_pos[g_ids[ob_loc]]
+                                sub_o = blk[np.ix_(ob_loc, ob_loc)]
+                                rr_o, cc_o = np.meshgrid(g_ob, g_ob, indexing="ij")
+                                oh_r.append(rr_o.ravel()); oh_c.append(cc_o.ravel()); oh_v.append(sub_o.ravel())
+                        hz.release_cpu_buffers()
+                        if own_perm_blocks:
+                            n_own = sum(len(g) for g in own_g_list)
+                            inv_m = np.array([len(g) for g in own_g_list], dtype=np.int32)
+                            inv_off = np.zeros(len(own_perm_blocks), dtype=np.int32)
+                            inv_doff = np.zeros(len(own_perm_blocks), dtype=np.int64)
+                            if len(own_perm_blocks) > 1:
+                                inv_off[1:] = np.cumsum(inv_m[:-1])
+                                inv_doff[1:] = np.cumsum(inv_m[:-1].astype(np.int64) ** 2)
+                            inv_data = np.concatenate([b.ravel() for b in own_perm_blocks]).astype(np.complex128)
+                            own_g_concat = np.concatenate(own_g_list).astype(np.int32)
+                            for b_inv, g_sl in zip(own_perm_blocks, own_g_list):
+                                rg, cg = np.meshgrid(g_sl, g_sl, indexing="ij")
+                                zr.append(rg.ravel()); zc.append(cg.ravel()); zv.append(b_inv.ravel())
+                            gpack = {
+                                "n_blks": len(own_perm_blocks),
+                                "orig_map_g": cp.asarray(own_g_concat),
+                                "inv_perm_g": cp.arange(n_own, dtype=cp.int32),
+                                "perm_g": cp.arange(n_own, dtype=cp.int32),
+                                "blk_off_g": cp.asarray(inv_off),
+                                "blk_m_g": cp.asarray(inv_m),
+                                "doff_g": cp.asarray(inv_doff),
+                                "invB_g": cp.asarray(inv_data),
+                            }
+                            z_bdiag_packs.append(gpack)
+                    else:
+                        for bi in part.diag_near_indices:
+                            m = int(part.n_m[bi]); off = int(part.n_data_off[bi])
+                            z_diag_mags.append(np.abs(np.diag(hz._near_cpu_ref[off:off + m * m].reshape(m, m))))
+                        (rr, cc, vv), gpack = _build_bdiag_inv_from_hmat(hz, g_map, max_sub=eff_sub)
+                        hz.release_cpu_buffers()
+                        zr.append(rr); zc.append(cc); zv.append(vv)
+                        z_bdiag_packs.append(gpack)
+                if n_oh > 0:
+                    Z_oh_sp = sp.csc_matrix(
+                        (np.concatenate(oh_v), (np.concatenate(oh_r), np.concatenate(oh_c))),
+                        shape=(n_oh, n_oh),
+                    )
+                    z_diag_mags.append(np.abs(Z_oh_sp.diagonal()))
+                    oh_blocks, oh_g_list = [], []
+                    for s0 in range(0, n_oh, eff_sub):
+                        s1 = min(n_oh, s0 + eff_sub)
+                        sub_b = Z_oh_sp[s0:s1, s0:s1].toarray()
+                        oh_blocks.append(np.linalg.inv(sub_b))
+                        g_sl = self.i_rem_h[s0:s1]
+                        oh_g_list.append(g_sl)
+                        rg, cg = np.meshgrid(g_sl, g_sl, indexing="ij")
+                        zr.append(rg.ravel()); zc.append(cg.ravel()); zv.append(oh_blocks[-1].ravel())
+                    inv_m = np.array([len(g) for g in oh_g_list], dtype=np.int32)
+                    inv_off = np.zeros(len(oh_blocks), dtype=np.int32)
+                    inv_doff = np.zeros(len(oh_blocks), dtype=np.int64)
+                    if len(oh_blocks) > 1:
+                        inv_off[1:] = np.cumsum(inv_m[:-1])
+                        inv_doff[1:] = np.cumsum(inv_m[:-1].astype(np.int64) ** 2)
+                    inv_data = np.concatenate([b.ravel() for b in oh_blocks]).astype(np.complex128)
+                    z_bdiag_packs.append({
+                        "n_blks": len(oh_blocks),
+                        "orig_map_g": cp.asarray(np.concatenate(oh_g_list).astype(np.int32)),
+                        "inv_perm_g": cp.arange(n_oh, dtype=cp.int32),
+                        "perm_g": cp.arange(n_oh, dtype=cp.int32),
+                        "blk_off_g": cp.asarray(inv_off),
+                        "blk_m_g": cp.asarray(inv_m),
+                        "doff_g": cp.asarray(inv_doff),
+                        "invB_g": cp.asarray(inv_data),
+                    })
+            Z_inv_sp = sp.csc_matrix((np.concatenate(zv), (np.concatenate(zr), np.concatenate(zc))), shape=(nf, nf))
+            del zr, zc, zv
+            Y_Z_sp = (A_sp @ Z_inv_sp @ A_sp.T).tocsc()
+            del Z_inv_sp
+
+            p_diag_mags = []
+            for bi in Hp.part.diag_near_indices:
+                m = int(Hp.part.n_m[bi]); off = int(Hp.part.n_data_off[bi])
+                p_diag_mags.append(np.abs(np.diag(Hp._near_cpu_ref[off:off + m * m].reshape(m, m))))
+            (pr, pc, pv), p_bdiag_pack = _build_bdiag_inv_from_hmat(Hp, np.arange(np_g, dtype=np.int32), max_sub=eff_sub_p)
+            Hp.release_cpu_buffers()
+            P_inv_sp = sp.csc_matrix((pv, (pr, pc)), shape=(np_g, np_g))
+            del pr, pc, pv
+            Y_P_sp = (S_sp @ P_inv_sp @ S_sp.T).tocsc()
+            del P_inv_sp
+
+            if all_mom_stamps:
+                sr_m, sc_m, sv_m = [], [], []
+                for st in all_mom_stamps:
+                    na_list = st["nodes_a"]
+                    nb_list = st["nodes_b"]
+                    Yf = st["Y_schur"][k_ac]
+                    wa = 1.0 / len(na_list)
+                    wb = 1.0 / len(nb_list)
+                    y00, y01, y10, y11 = complex(Yf[0, 0]), complex(Yf[0, 1]), complex(Yf[1, 0]), complex(Yf[1, 1])
+                    for r_a in na_list:
+                        for c_a in na_list:
+                            sr_m.append(r_a); sc_m.append(c_a); sv_m.append(y00 * wa * wa)
+                        for c_b in nb_list:
+                            sr_m.append(r_a); sc_m.append(c_b); sv_m.append(y01 * wa * wb)
+                    for r_b in nb_list:
+                        for c_a in na_list:
+                            sr_m.append(r_b); sc_m.append(c_a); sv_m.append(y10 * wb * wa)
+                        for c_b in nb_list:
+                            sr_m.append(r_b); sc_m.append(c_b); sv_m.append(y11 * wb * wb)
+                Y_rf_mom_sp = sp.csc_matrix(
+                    (np.asarray(sv_m, dtype=np.complex128), (np.asarray(sr_m, dtype=np.int32), np.asarray(sc_m, dtype=np.int32))),
+                    shape=(nn_eff, nn_eff),
+                )
+                Y_stamp_f_sp = (Y_port_term_sp + Y_rf_mom_sp).tocsc()
+                Y_stamp_gpu = cpsp.csr_matrix(Y_stamp_f_sp)
+            else:
+                Y_stamp_f_sp = Y_port_term_sp
+                Y_stamp_gpu = Y_port_term_gpu
+            Y_tilde_sp = (Y_Z_sp + (1j * w) * Y_P_sp + Y_stamp_f_sp + 1e-12 * sp.eye(nn_eff, format="csc")).tocsc()
+            del Y_Z_sp, Y_P_sp
+            lu_Y = _build_nodal_lu(Y_tilde_sp)
+            del Y_tilde_sp
+            t_pre_f = time.perf_counter() - t_p0
+            self.t_precond_tot += t_pre_f
+
+            s_Z = float(np.median(np.concatenate(z_diag_mags))) if z_diag_mags else 1.0
+            s_P = float(np.median(np.concatenate(p_diag_mags))) if p_diag_mags else 1e14
+            a_I = math.sqrt(z0 / max(s_Z, 1e-12))
+            a_Q = math.sqrt((w * z0) / max(s_P, 1.0))
+            c_I = a_I / z0; inv_cI = 1.0 / c_I
+            c_Q = a_Q / (w * z0); inv_cQ = 1.0 / c_Q
+            off_Q = nf; off_V = nf + np_g; N_tot = nf + np_g + nn_eff
+
+            _use_fp64_far = bool(float(self.gmres_tol) < 5e-6)
+            for _, hz, _ in Hz_list:
+                hz.fp64_far_accum = _use_fp64_far
+            Hp.fp64_far_accum = _use_fp64_far
+
+            def _mv(X_s: cp.ndarray) -> cp.ndarray:
+                k_c = int(X_s.shape[1])
+                I_g = X_s[:off_Q] * c_I; Q_g = X_s[off_Q:off_V] * c_Q; V_g = X_s[off_V:]
+                Y_out = cp.empty_like(X_s)
+                ZI = cp.zeros((nf, k_c), dtype=cp.complex128)
+                for _, hz, idx_g in Hz_list:
+                    ZI[idx_g] += hz.matvec_orig(cp.ascontiguousarray(I_g[idx_g]))
+                if has_z_zero:
+                    ZI[self.i_z_zero_g] = z_zero_diag_g * I_g[self.i_z_zero_g]
+                Y_out[:off_Q] = (ZI - AT_gpu @ V_g) * a_I
+                Y_out[off_Q:off_V] = (Hp.matvec_orig(Q_g) - ST_gpu @ V_g) * a_Q
+                Y_out[off_V:] = z0 * (A_gpu @ I_g + (1j * w) * (S_gpu @ Q_g) + Y_stamp_gpu @ V_g)
+                return Y_out
+
+            def _pre(R_s: cp.ndarray) -> cp.ndarray:
+                k_c = int(R_s.shape[1])
+                R_I = R_s[:off_Q] * (1.0 / a_I); R_Q = R_s[off_Q:off_V] * (1.0 / a_Q); R_V = R_s[off_V:] * (1.0 / z0)
+                I0 = cp.empty((nf, k_c), dtype=cp.complex128)
+                for gpack in z_bdiag_packs:
+                    idx_g = gpack["orig_map_g"]
+                    I0[idx_g] = _apply_bdiag_gpu(gpack, cp.ascontiguousarray(R_I[idx_g]))
+                if has_z_zero:
+                    I0[self.i_z_zero_g] = z_zero_inv_g * R_I[self.i_z_zero_g]
+                Q0 = _apply_bdiag_gpu(p_bdiag_pack, R_Q)
+                rhs_V = R_V - A_gpu @ I0 - (1j * w) * (S_gpu @ Q0)
+                V_g = lu_Y.solve_gpu(rhs_V)
+                AT_V = AT_gpu @ V_g
+                dI = cp.empty((nf, k_c), dtype=cp.complex128)
+                for gpack in z_bdiag_packs:
+                    idx_g = gpack["orig_map_g"]
+                    dI[idx_g] = _apply_bdiag_gpu(gpack, cp.ascontiguousarray(AT_V[idx_g]))
+                if has_z_zero:
+                    dI[self.i_z_zero_g] = z_zero_inv_g * AT_V[self.i_z_zero_g]
+                dQ = _apply_bdiag_gpu(p_bdiag_pack, ST_gpu @ V_g)
+                X_out = cp.empty_like(R_s)
+                X_out[:off_Q] = (I0 + dI) * inv_cI
+                X_out[off_Q:off_V] = (Q0 + dQ) * inv_cQ
+                X_out[off_V:] = V_g
+                return X_out
+
+            B_g = cp.zeros((N_tot, n_ports), dtype=cp.complex128)
+            B_g[off_V:] = cp.asarray(2.0 * E_ports)
+            X0_g = None
+            warm = self._get_nearest_warm(freq)
+            if warm is not None:
+                pI, pQ, pV = warm
+                X0_g = cp.empty((N_tot, n_ports), dtype=cp.complex128)
+                X0_g[:off_Q] = cp.asarray(pI) * inv_cI
+                X0_g[off_Q:off_V] = cp.asarray(pQ) * inv_cQ
+                X0_g[off_V:] = cp.asarray(pV)
+
+            t_g0 = time.perf_counter()
+            try:
+                _free_b, _ = cp.cuda.runtime.memGetInfo()
+                _kcap = 5200.0 if (n_ports >= 8 and N_tot >= 100000) else 3200.0
+                _krylov_mb = max(850.0, min(_kcap, (_free_b / 1e6) * 0.42))
+            except Exception:
+                _krylov_mb = 1600.0
+            _conv_thr = max(float(self.gmres_tol), 1e-12)
+            if n_ports >= 2:
+                X_sol, nit, frel = _batched_block_gmres_fp64(
+                    _mv, _pre, B_g, tol=self.gmres_tol,
+                    max_block_steps=max(90, self.gmres_restart), max_restarts=8,
+                    max_krylov_mb=_krylov_mb, X0_g=X0_g, flexible=False, check_every=5,
+                )
+                if (not math.isfinite(float(frel))) or float(frel) > _conv_thr or (not bool(cp.all(cp.isfinite(X_sol)))):
+                    _x0_fb = X_sol if (math.isfinite(float(frel)) and float(frel) < 0.5 and bool(cp.all(cp.isfinite(X_sol)))) else X0_g
+                    if n_ports >= 4 and math.isfinite(float(frel)) and float(frel) < 0.05:
+                        X_sol, nit_c, frel = _batched_block_gmres_fp64(
+                            _mv, _pre, B_g, tol=self.gmres_tol,
+                            max_block_steps=max(90, self.gmres_restart), max_restarts=6,
+                            max_krylov_mb=_krylov_mb, X0_g=_x0_fb, flexible=False, check_every=5,
+                        )
+                        nit += int(nit_c)
+                    if (not math.isfinite(float(frel))) or float(frel) > _conv_thr or (not bool(cp.all(cp.isfinite(X_sol)))):
+                        _x0_fb2 = X_sol if (math.isfinite(float(frel)) and float(frel) < 0.5 and bool(cp.all(cp.isfinite(X_sol)))) else X0_g
+                        mempool.free_all_blocks()
+                        X_sol, nit_r, frel = _batched_right_gmres_fp64(
+                            _mv, _pre, B_g, tol=self.gmres_tol, restart=max(75, self.gmres_restart),
+                            max_restarts=10, X0_g=_x0_fb2, flexible=False, max_krylov_mb=min(2400.0, _krylov_mb),
+                        )
+                        nit += int(nit_r)
+            else:
+                X_sol, nit, frel = _batched_right_gmres_fp64(
+                    _mv, _pre, B_g, tol=self.gmres_tol, restart=self.gmres_restart,
+                    max_restarts=8, X0_g=X0_g, flexible=False, max_krylov_mb=_krylov_mb,
+                )
+            t_gmres_f = time.perf_counter() - t_g0
+            self.t_gmres_tot += t_gmres_f
+            sol_I = cp.asnumpy(X_sol[:off_Q]) * c_I
+            sol_Q = cp.asnumpy(X_sol[off_Q:off_V]) * c_Q
+            sol_V = cp.asnumpy(X_sol[off_V:])
+            if math.isfinite(float(frel)) and float(frel) < 1e-2 and np.all(np.isfinite(sol_V)):
+                if len(self._warm_cache) >= 12:
+                    self._warm_cache.pop(0)
+                self._warm_cache.append((freq, sol_I, sol_Q, sol_V))
+            Sp = E_ports.T @ sol_V - I_p
+            if not bool(np.all(np.isfinite(Sp))):
+                raise FloatingPointError(f"H-ACA solve produced non-finite S-matrix at f={freq/1e9:.3f} GHz.")
+            rm_f = compute_raw_sparam_metrics(Sp)
+            self.raw_rec_rel_list.append(rm_f["rec_raw_max"])
+            self.raw_rec_abs_list.append(rm_f["rec_raw_abs"])
+            self.raw_sv_list.append(rm_f["sv_raw_max"])
+            S_batch[fi] = Sp
+            self.gmres_iters.append(int(nit)); self.gmres_res.append(float(frel))
+            self.per_freq_timings.append({
+                "freq_ghz": round(freq / 1e9, 4),
+                "haca_s": round(t_haca_f, 3),
+                "precond_s": round(t_pre_f, 3),
+                "gmres_s": round(t_gmres_f, 3),
+                "gmres_iters": int(nit),
+                "gmres_res": float(frel),
+            })
+            _poll()
+            if self.verbose:
+                sv_f = float(np.max(np.linalg.svd(0.5 * (Sp + Sp.T), compute_uv=False)))
+                print(f"    [f={freq/1e9:6.2f} GHz] blk_it={nit:3d} rel={frel:.2e} "
+                      f"haca={t_haca_f:.2f}s pre={t_pre_f:.2f}s gmres={t_gmres_f:.2f}s "
+                      f"sv={sv_f:.6f} pool_peak={self.peak_vram/1e6:.1f}MB", flush=True)
+            # B5 critical fix: delete closures (_mv, _pre) holding Hz_list/Hp/lu_Y so previous freq VRAM & RAM free immediately!
+            del _mv, _pre, Hz_list, Hp, z_bdiag_packs, p_bdiag_pack, lu_Y, B_g, X_sol, X0_g
+            gc.collect()
+            mempool.free_all_blocks()
+
+        return S_batch
+
+    def solve_batch(self, freqs_hz: np.ndarray) -> Dict:
+        """Solve a batch of frequencies and return full symmetrized S-parameters & diagnostics."""
+        t0 = time.perf_counter()
+        freqs_arr = np.asarray(freqs_hz, dtype=np.float64)
+        S_raw_all = self.solve_batch_raw(freqs_arr)
+        S_out = 0.5 * (S_raw_all + np.swapaxes(S_raw_all, -1, -2))
+        n_f = len(freqs_arr)
+        sv_max = max(float(np.max(np.linalg.svd(S_out[k], compute_uv=False))) for k in range(n_f)) if n_f else 0.0
+        sv_raw_max = max(self.raw_sv_list) if self.raw_sv_list else sv_max
+        rec_raw_max = max(self.raw_rec_rel_list) if self.raw_rec_rel_list else 0.0
+        rec_raw_abs = max(self.raw_rec_abs_list) if self.raw_rec_abs_list else 0.0
+        return self._pack_result(
+            S_out, freqs_arr, sv_max, sv_raw_max, rec_raw_max, rec_raw_abs,
+            n_clamped=0, afs_info=None, wall_s=(time.perf_counter() - t0 + self.time_static_s),
+        )
+
+    def _pack_result(
+        self,
+        S_out: np.ndarray,
+        freqs_hz: np.ndarray,
+        sv_max: float,
+        sv_raw_max: float,
+        rec_raw_max: float,
+        rec_raw_abs: float,
+        n_clamped: int = 0,
+        afs_info: Optional[Dict] = None,
+        wall_s: float = 0.0,
+    ) -> Dict:
+        gmres_max_res = max(self.gmres_res) if self.gmres_res else 0.0
+        _conv_thr_pack = max(float(self.gmres_tol), 1e-12)
+        gmres_converged = all(math.isfinite(r) and r <= _conv_thr_pack for r in self.gmres_res)
+        if not gmres_converged:
+            _msg_h = (
+                f"H-ACA GMRES did not reach convergence tolerance: max_rel_res={gmres_max_res:.3e} (tol={self.gmres_tol:.1e})."
+            )
+            if self.raise_on_nonconvergence:
+                raise RuntimeError(_msg_h)
+            warnings.warn(_msg_h, RuntimeWarning, stacklevel=3)
+        out_dict = {
+            "S": S_out, "freqs_hz": freqs_hz,
+            "n_nodes": self.nn_eff, "n_filaments": self.nf, "n_panels": self.np_g, "n_ports": self.n_ports,
+            "port_names": self.port_names,
+            "nf_diag": int(len(self.i_rem)),
+            "n_z_zero_bypass": int(len(self.i_z_zero)),
+            "gmres_iters": list(self.gmres_iters),
+            "gmres_res_list": list(self.gmres_res),
+            "gmres_avg_iter": round(float(np.mean([x for x in self.gmres_iters if x > 0] or [0])), 2),
+            "gmres_max_iter": max(self.gmres_iters) if self.gmres_iters else 0,
+            "gmres_tol": float(self.gmres_tol),
+            "gmres_max_res": float(gmres_max_res),
+            "gmres_converged": bool(gmres_converged),
+            "aca_max_rank_used": int(self.aca_max_rank_used),
+            "aca_n_rank_saturated": int(self.aca_n_rank_saturated),
+            "n_x_clamped": int(self.n_x_clamped_tot),
+            "op_err_est": float(self.op_err_est_max),
+            "hmat_vram_mb": round(self.hmat_vram_peak / 1e6, 2),
+            "peak_vram_gb": round(self.peak_vram / (1024.0 ** 3), 4),
+            "sv_max": float(sv_max),
+            "sv_raw_max": float(sv_raw_max),
+            "rec_max": float(rec_raw_max),
+            "rec_raw_max": float(rec_raw_max),
+            "rec_raw_abs": float(rec_raw_abs),
+            "max_reciprocity": float(rec_raw_max),
+            "n_clamped": int(n_clamped),
+            "n_rf_moms_stamped": int(self.n_rf_moms_stamped),
+            "rf_mom_summary": self.rf_mom_summary_last,
+            "time_rf_mom_s": round(self.t_rf_mom, 3),
+            "n_bypass_moms_stamped": int(self.n_bypass_moms_stamped),
+            "bypass_mom_summary": self.bypass_mom_summary_last,
+            "time_bypass_mom_s": round(self.t_bypass_mom, 3),
+            "time_static_s": round(self.time_static_s, 3),
+            "time_green_s": round(self.t_green_tot, 3),
+            "time_haca_build_s": round(self.t_haca_tot, 3),
+            "time_precond_s": round(self.t_precond_tot, 3),
+            "time_gmres_s": round(self.t_gmres_tot, 3),
+            "per_freq_timings": list(self.per_freq_timings),
+            "wall_s": round(float(wall_s), 3),
+        }
+        if afs_info is not None:
+            out_dict["afs"] = afs_info
+            out_dict["afs_info"] = afs_info
+            out_dict["n_exact_freqs"] = int(afs_info["n_samples"])
+            out_dict["sv_interp_raw_max"] = float(afs_info.get("sv_interp_raw_max", sv_raw_max))
+            out_dict["clamped_freq_indices"] = list(afs_info.get("clamped_freq_indices", []))
+            out_dict["clamped_freqs_hz"] = list(afs_info.get("clamped_freqs_hz", []))
+        return out_dict
+
+
 def solve_mesh_haca_gpu(
     mesh: dict,
     pp,
@@ -3971,513 +5450,80 @@ def solve_mesh_haca_gpu(
     aca_tol_z: float = 1e-4,
     aca_tol_p: float = 1.5e-4,
     aca_max_rank: int = 18,
-    gmres_tol: float = 2e-6,
-    gmres_restart: int = 45,
+    gmres_tol: float = 1e-6,
+    gmres_restart: int = 75,
     skin_xi_thresh: float = 1.0,
     use_half_skin: Optional[bool] = None,
     z0: float = 50.0,
     verbose: bool = False,
+    afs: bool = False,
+    afs_kw: Optional[Dict] = None,
+    raise_on_nonconvergence: bool = False,
 ) -> Dict:
     """
     Zero-dense orientation-decoupled H-ACA + Block-LDU Nodal-Schur preconditioned FP64 GMRES
     for ANY arbitrary non-repeating PEEC mesh (`build_gds_mesh` output, n_cells = 0).
-    Supports multi-pin explicit-reference ports (`P1=SIG:REF1,REF2`) via port-merge matrix.
+    Supports multi-pin explicit-reference ports (`P1=SIG:REF1,REF2`) and persistent
+    HACAFullWaveBackend 1x static tree reuse + nearest-frequency warm-start under AFS.
     """
-    _ensure_single_thread_blas()
     t_tot0 = time.perf_counter()
     freqs_hz = np.asarray(freqs_hz, dtype=np.float64)
     n_f = len(freqs_hz)
-    mempool = cp.get_default_memory_pool()
-    peak_vram = 0
+    use_afs = bool(afs) and n_f > 6
 
-    def _poll():
-        nonlocal peak_vram
-        peak_vram = max(peak_vram, int(mempool.total_bytes()))
-
-    fils = mesh["filaments"]
-    panels = mesh["panels"]
-    nn = int(mesh["n_nodes"])
-    nf = len(fils)
-    np_g = len(panels)
-    green = NLayerGreen(pp.dielectric_layers, bottom_bc=pp.bottom_bc)
-
-    # Port merge & excitation matrix (supports multi-pin explicit ground reference ports!)
-    from .solver_dense import build_port_merge_and_excitation
-    nn_eff, node_map, E_ports, port_names = build_port_merge_and_excitation(nn, mesh["port_nodes"], port_defs, port_weights=mesh.get("port_weights"))
-    n_ports = E_ports.shape[1]
-    z0 = float(z0)
-    E_ports_sp = sp.csc_matrix(E_ports)
-    Y_port_term_sp = (1.0 / z0) * (E_ports_sp @ E_ports_sp.T)
-    I_p = np.eye(n_ports, dtype=np.complex128)
-
-    p0_arr = np.ascontiguousarray([f.p0 for f in fils], dtype=np.float64)
-    p1_arr = np.ascontiguousarray([f.p1 for f in fils], dtype=np.float64)
-    u_arr = np.ascontiguousarray([f.u_vec for f in fils], dtype=np.float64)
-    v_arr = np.ascontiguousarray([f.v_vec for f in fils], dtype=np.float64)
-    l_arr = np.ascontiguousarray([f.length for f in fils], dtype=np.float64)
-    w_arr = np.ascontiguousarray([f.width for f in fils], dtype=np.float64)
-    t_arr = np.ascontiguousarray([f.thickness for f in fils], dtype=np.float64)
-    R_vec = np.ascontiguousarray([f.resistance for f in fils], dtype=np.float64)
-    sigma_arr = np.ascontiguousarray([f.sigma for f in fils], dtype=np.float64)
-    is_via_arr = np.array([f.is_via for f in fils], dtype=bool)
-    is_tb_arr = np.array([f.is_tb_surf for f in fils], dtype=bool)
-    is_side_arr = np.array([f.is_side_surf for f in fils], dtype=bool)
-    horiz_mask = ~is_via_arr
-    fil_mid = 0.5 * (p0_arr + p1_arr)
-    z_fil = np.round(fil_mid[:, 2], 12)
-    fil_z_unique = sorted(set(z_fil[horiz_mask]))
-    fz_map = {z: i for i, z in enumerate(fil_z_unique)}
-    fil_zid = np.array([fz_map[z] if horiz_mask[k] else -1 for k, z in enumerate(z_fil)], dtype=np.int32)
-
-    panel_arrays = prepare_panel_arrays(panels)
-    p_centers, p_uvec, p_vvec, p_lu, p_lv = panel_arrays
-    p_z = np.round(np.array([p.z_level for p in panels], dtype=np.float64), 12)
-    pan_z_unique = sorted(set(p_z))
-    pz_map = {z: i for i, z in enumerate(pan_z_unique)}
-    pan_zid = np.array([pz_map[z] for z in p_z], dtype=np.int32)
-
-    # Merged incidence matrices A_sp (nn_eff x nf) and S_sp (nn_eff x np_g)
-    a_rows = np.empty(2 * nf, dtype=np.int32)
-    a_cols = np.empty(2 * nf, dtype=np.int32)
-    a_vals = np.empty(2 * nf, dtype=np.float64)
-    for k, fl in enumerate(fils):
-        a_rows[2 * k] = int(node_map[fl.n0]); a_cols[2 * k] = k; a_vals[2 * k] = 1.0
-        a_rows[2 * k + 1] = int(node_map[fl.n1]); a_cols[2 * k + 1] = k; a_vals[2 * k + 1] = -1.0
-    A_sp = sp.csc_matrix((a_vals, (a_rows, a_cols)), shape=(nn_eff, nf))
-    S_sp = sp.csc_matrix(
-        (np.ones(np_g, dtype=np.float64), (np.array([int(node_map[p.node_idx]) for p in panels], dtype=np.int32), np.arange(np_g, dtype=np.int32))),
-        shape=(nn_eff, np_g),
-    )
-    A_gpu = cpsp.csr_matrix(A_sp.astype(np.complex128))
-    AT_gpu = cpsp.csr_matrix(A_sp.T.tocsr().astype(np.complex128))
-    S_gpu = cpsp.csr_matrix(S_sp.astype(np.complex128))
-    ST_gpu = cpsp.csr_matrix(S_sp.T.tocsr().astype(np.complex128))
-    Y_stamp_gpu = cpsp.csr_matrix(Y_port_term_sp.astype(np.complex128))
-
-    # Orientation-decoupled H-ACA groups:
-    # - Pure Manhattan layouts (len(i_rem) == 0): X, Y, Z are mutually orthogonal -> 3 exact groups.
-    # - Layouts with oblique horizontal filaments (e.g. 45-deg octagonal inductors): merge all
-    #   horizontal filaments (X + Y + O_horiz) into one planar group "H" so O<->X/Y mutual
-    #   inductance is captured EXACTLY (eliminating ~3.3% octagonal H-ACA vs Dense error!).
-    ix = np.where(np.abs(u_arr[:, 0]) > 0.9999)[0].astype(np.int32)
-    iy = np.where(np.abs(u_arr[:, 1]) > 0.9999)[0].astype(np.int32)
-    iz = np.where(np.abs(u_arr[:, 2]) > 0.9999)[0].astype(np.int32)
-    used = np.zeros(nf, dtype=bool); used[ix] = True; used[iy] = True; used[iz] = True
-    i_rem = np.where(~used)[0].astype(np.int32)
-
-    i_rem_h = i_rem[np.abs(u_arr[i_rem, 2]) < 0.05] if len(i_rem) > 0 else np.empty(0, dtype=np.int32)
-    i_rem_3d = i_rem[np.abs(u_arr[i_rem, 2]) >= 0.05] if len(i_rem) > 0 else np.empty(0, dtype=np.int32)
-    has_oblique_h = len(i_rem_h) > 0
-    if not has_oblique_h:
-        group_specs = (("X", ix, -1), ("Y", iy, -1), ("Z", iz, -1), ("O3D", i_rem_3d, -1))
-    else:
-        # Exact vector-component decomposition Z_horiz = Z_HX(u_x*u_x) + Z_HY(u_y*u_y):
-        # Every filament in HX has |u_x| > 0 and every filament in HY has |u_y| > 0 ->
-        # ZERO orthogonal-zero ACA collapse, 100% exact O<->X, O<->Y, O<->O mutual inductance!
-        i_hx = np.sort(np.concatenate([ix, i_rem_h[np.abs(u_arr[i_rem_h, 0]) > 1e-3]])).astype(np.int32)
-        i_hy = np.sort(np.concatenate([iy, i_rem_h[np.abs(u_arr[i_rem_h, 1]) > 1e-3]])).astype(np.int32)
-        group_specs = (("HX", i_hx, 0), ("HY", i_hy, 1), ("Z", iz, -1), ("O3D", i_rem_3d, -1))
-
-    fil_bundle_id = np.array([min(f.n0, f.n1) * (nn + 1) + max(f.n0, f.n1) for f in fils], dtype=np.int64)
-    z_groups: List[StaticZGroupHACA] = []
-    for name, idx_grp, pax in group_specs:
-        if len(idx_grp) > 0:
-            z_groups.append(_make_atomic_z_group(
-                name, idx_grp, fil_bundle_id[idx_grp],
-                p0_arr, p1_arr, u_arr, v_arr, l_arr, w_arr, t_arr, fil_zid,
-                leaf_size=z_leaf_size, eta=aca_eta, n_threads=n_threads, proj_axis=pax,
-            ))
-
-    pan_atomic_id = np.array([p.node_idx for p in panels], dtype=np.int64)
-    p_haca = _make_atomic_p_haca(
-        p_centers, p_uvec, p_vvec, p_lu, p_lv, pan_zid,
-        np.zeros((0, 2), dtype=np.float64), 0.0, np.zeros(0, dtype=np.float64), len(pan_z_unique),
-        pan_atomic_id, leaf_size=p_leaf_size, eta=aca_eta, n_threads=n_threads,
+    backend = HACAFullWaveBackend(
+        mesh, pp, port_defs=port_defs, n_threads=n_threads,
+        z_leaf_size=z_leaf_size, p_leaf_size=p_leaf_size, aca_eta=aca_eta,
+        aca_tol_z=aca_tol_z, aca_tol_p=aca_tol_p, aca_max_rank=aca_max_rank,
+        gmres_tol=gmres_tol, gmres_restart=gmres_restart,
+        skin_xi_thresh=skin_xi_thresh, use_half_skin=use_half_skin,
+        z0=z0, verbose=verbose, raise_on_nonconvergence=raise_on_nonconvergence,
     )
 
-    all_xy = np.vstack([fil_mid[:, :2], p_centers[:, :2]])
-    max_pair = math.hypot(float(np.ptp(all_xy[:, 0])), float(np.ptp(all_xy[:, 1])))
-    rho_max_all = max(max_pair * 1.05 + 1.0e-6, 10.0e-6)
-    r_z1 = np.geomspace(0.01e-6, min(12.0e-6, 0.25 * rho_max_all), 64)
-    r_z2 = np.geomspace(r_z1[-1], min(160.0e-6, 0.65 * rho_max_all), 64)[1:]
-    r_z3 = np.linspace(r_z2[-1], rho_max_all, 128)[1:]
-    rho_grid = np.ascontiguousarray(np.concatenate([[0.0], r_z1, r_z2, r_z3]), dtype=np.float64)
-
-    ac_indices = [fi for fi in range(n_f) if freqs_hz[fi] > 0.0]
-    if ac_indices:
-        gtabs = batch_eval_green_tables(green, freqs_hz[ac_indices], fil_z_unique, pan_z_unique, rho_grid, n_threads=n_threads)
-        gp_re_cs = build_cubic_spline_coeffs(rho_grid, gtabs["dgp_re"])
-        gp_im_cs = build_cubic_spline_coeffs(rho_grid, gtabs["dgp_im"])
-        ac_pos = {fi: k for k, fi in enumerate(ac_indices)}
-        rf_mom_stamps, t_rf_mom = _resolve_and_solve_rf_mom_substructures(
-            mesh, pp, freqs_hz[ac_indices], node_map, n_threads=n_threads, verbose=verbose
+    if use_afs:
+        from .afs import adaptive_frequency_sweep
+        _akw = dict(afs_kw or {})
+        afs_res = adaptive_frequency_sweep(
+            solve_one_freq=lambda f: backend.solve_batch_raw(np.array([float(f)], dtype=np.float64))[0],
+            solve_batch_freq=backend.solve_batch_raw,
+            freqs_out=freqs_hz,
+            verbose=verbose,
+            **_akw,
         )
-        bypass_mom_stamps, t_bypass_mom = _resolve_and_solve_bypass_mom_substructures(
-            mesh, pp, freqs_hz[ac_indices], node_map, n_threads=n_threads, verbose=verbose
-        )
-        all_mom_stamps = rf_mom_stamps + bypass_mom_stamps
-        _poll()
-    else:
-        gtabs = gp_re_cs = gp_im_cs = None
-        ac_pos = {}
-        rf_mom_stamps, t_rf_mom = [], 0.0
-        bypass_mom_stamps, t_bypass_mom = [], 0.0
-        all_mom_stamps = []
-
-    S_out = np.zeros((n_f, n_ports, n_ports), dtype=np.complex128)
-    raw_rec_rel_list: List[float] = []
-    raw_rec_abs_list: List[float] = []
-    raw_sv_list: List[float] = []
-    gmres_iters: List[int] = []
-    gmres_res: List[float] = []
-    hmat_vram_peak = 0
-    t_haca_tot = 0.0
-    t_precond_tot = 0.0
-    t_gmres_tot = 0.0
-    prev_I = prev_Q = prev_V = None
-
-    for fi in range(n_f):
-        freq = float(freqs_hz[fi])
-        if freq == 0.0:
-            Y_dc = A_sp @ sp.diags(1.0 / R_vec) @ A_sp.T + Y_port_term_sp + 1e-12 * sp.eye(nn_eff, format="csc")
-            V_dc = _fast_splu(Y_dc.tocsc()).solve((2.0 / z0) * E_ports)
-            Sp = E_ports.T @ V_dc - I_p
-            from .postprocess import compute_raw_sparam_metrics
-            rm_dc = compute_raw_sparam_metrics(Sp)
-            raw_rec_rel_list.append(rm_dc["rec_raw_max"])
-            raw_rec_abs_list.append(rm_dc["rec_raw_abs"])
-            raw_sv_list.append(rm_dc["sv_raw_max"])
-            S_out[fi] = 0.5 * (Sp + Sp.T)
-            gmres_iters.append(0); gmres_res.append(0.0)
-            continue
-
-        k_ac = ac_pos[fi]
-        f_eff = max(freq, 1e3)
-        w = 2.0 * np.pi * f_eff
-        k0 = w * math.sqrt(MU0 * EPS0)
-        rad_coeff = w * MU0 * k0 / (4.0 * np.pi)
-
-        # Harmonized half-layer skin impedance (exact parity with solver_dense; avoids 2x double-counting when nt_thick>=2)
-        if use_half_skin is None:
-            _use_hs = any(c.thickness_um >= 1.5 for c in getattr(pp, "conductors", {}).values())
-        else:
-            _use_hs = bool(use_half_skin)
-        from .solver_dense import compute_skin_impedance_delta
-        R_eff, X_eff = compute_skin_impedance_delta(
-            freq, R_vec, sigma_arr, w_arr, t_arr,
-            is_via_arr, is_tb_arr, is_side_arr,
-            use_half_skin=bool(_use_hs), apply_dowell=False,
+        S_out = afs_res["S"]
+        sv_max = float(afs_res["sv_max"])
+        sv_raw_max = float(afs_res["sv_raw_max"])
+        rec_raw_max = float(afs_res["rec_raw_max"])
+        rec_raw_abs = float(afs_res["rec_raw_abs"])
+        n_clamped = int(afs_res["n_clamped"])
+        afs_info = {
+            "n_samples": int(afs_res["n_samples"]),
+            "n_exact_freqs": int(afs_res["n_samples"]),
+            "sampled_freqs_ghz": [round(float(x / 1e9), 4) for x in afs_res["sampled_freqs_hz"]],
+            "converged": bool(afs_res["converged"]),
+            "order": int(afs_res.get("order", 0)),
+            "est_max_srms": float(afs_res["est_max_srms"]),
+            "sv_interp_raw_max": float(afs_res["sv_interp_raw_max"]),
+            "n_clamped": n_clamped,
+            "clamped_freq_indices": list(afs_res.get("clamped_freq_indices", [])),
+            "clamped_freqs_hz": list(afs_res.get("clamped_freqs_hz", [])),
+            "interp_passivity_violation": bool(afs_res.get("interp_passivity_violation", False)),
+            "fallback_used": bool(afs_res.get("fallback_used", False)),
+            "n_rhp_poles": int(afs_res.get("n_rhp_poles", 0)),
+            "n_near_rhp_poles": int(afs_res.get("n_near_rhp_poles", 0)),
+        }
+        return backend._pack_result(
+            S_out, freqs_hz, sv_max, sv_raw_max, rec_raw_max, rec_raw_abs,
+            n_clamped=n_clamped, afs_info=afs_info, wall_s=(time.perf_counter() - t_tot0),
         )
 
-        t_h0 = time.perf_counter()
-        Hz_list = []
-        z_vram = 0
-        for zg in z_groups:
-            hz = zg.build_freq_gpu(
-                w, k0, rad_coeff, R_eff, len(fil_z_unique), rho_grid,
-                gtabs["dga_re"][k_ac], gtabs["dga_im"][k_ac],
-                tol=aca_tol_z, max_rank=aca_max_rank, n_threads=n_threads,
-                x_eff_global=X_eff,
-            )
-            Hz_list.append((zg, hz, cp.asarray(zg.orig_indices)))
-            z_vram += hz.vram_bytes
-
-        Hp = p_haca.build_freq_gpu(
-            np.zeros(np_g, dtype=np.complex128), len(pan_z_unique), rho_grid,
-            gtabs["dgp_re"][k_ac], gp_re_cs[k_ac], gp_im_cs[k_ac], gtabs["c_inf_mat"],
-            tol=aca_tol_p, max_rank=aca_max_rank, n_threads=n_threads,
-        )
-        t_haca_f = time.perf_counter() - t_h0
-        t_haca_tot += t_haca_f
-        hmat_vram_peak = max(hmat_vram_peak, z_vram + Hp.vram_bytes)
-        _poll()
-
-        t_p0 = time.perf_counter()
-        eff_sub = max(64, z_leaf_size + 24)
-        z_bdiag_packs, z_diag_mags = [], []
-        zr, zc, zv = [], [], []
-        if not has_oblique_h:
-            for zg, hz, _ in Hz_list:
-                for bi in hz.part.diag_near_indices:
-                    m = int(hz.part.n_m[bi]); off = int(hz.part.n_data_off[bi])
-                    z_diag_mags.append(np.abs(np.diag(hz._near_cpu_ref[off:off + m * m].reshape(m, m))))
-                (rr, cc, vv), gpack = _build_bdiag_inv_from_hmat(hz, zg.orig_indices, max_sub=eff_sub)
-                hz.release_cpu_buffers()
-                zr.append(rr); zc.append(cc); zv.append(vv)
-                z_bdiag_packs.append(gpack)
-        else:
-            # Disjoint block-diagonal preconditioner on X (from HX), Y (from HY), O_h (sum of HX+HY), Z, O3D!
-            is_oblique_mask = np.zeros(nf, dtype=bool)
-            is_oblique_mask[i_rem_h] = True
-            oblique_pos = np.full(nf, -1, dtype=np.int32)
-            oblique_pos[i_rem_h] = np.arange(len(i_rem_h), dtype=np.int32)
-            n_oh = len(i_rem_h)
-            oh_r, oh_c, oh_v = [], [], []
-            for zg, hz, _ in Hz_list:
-                part = hz.part
-                g_map = zg.orig_indices
-                if zg.name in ("HX", "HY"):
-                    # Split diagonal leaf blocks into pure-axis (X or Y) vs oblique O_h
-                    own_perm_blocks = []
-                    own_g_list = []
-                    for bi in part.diag_near_indices:
-                        r0 = int(part.n_row_off[bi]); m = int(part.n_m[bi]); off = int(part.n_data_off[bi])
-                        blk = hz._near_cpu_ref[off:off + m * m].reshape(m, m)
-                        g_ids = g_map[part.perm[r0:r0 + m]]
-                        ob_loc = np.where(is_oblique_mask[g_ids])[0]
-                        ax_loc = np.where(~is_oblique_mask[g_ids])[0]
-                        if len(ax_loc) > 0:
-                            z_diag_mags.append(np.abs(np.diag(blk[np.ix_(ax_loc, ax_loc)])))
-                            for s0 in range(0, len(ax_loc), eff_sub):
-                                sl = ax_loc[s0:s0 + eff_sub]
-                                sub_b = blk[np.ix_(sl, sl)]
-                                own_perm_blocks.append(np.linalg.inv(sub_b))
-                                own_g_list.append(g_ids[sl])
-                        if len(ob_loc) > 0:
-                            g_ob = oblique_pos[g_ids[ob_loc]]
-                            sub_o = blk[np.ix_(ob_loc, ob_loc)]
-                            rr_o, cc_o = np.meshgrid(g_ob, g_ob, indexing="ij")
-                            oh_r.append(rr_o.ravel()); oh_c.append(cc_o.ravel()); oh_v.append(sub_o.ravel())
-                    hz.release_cpu_buffers()
-                    if own_perm_blocks:
-                        n_own = sum(len(g) for g in own_g_list)
-                        inv_m = np.array([len(g) for g in own_g_list], dtype=np.int32)
-                        inv_off = np.zeros(len(own_perm_blocks), dtype=np.int32)
-                        inv_doff = np.zeros(len(own_perm_blocks), dtype=np.int64)
-                        if len(own_perm_blocks) > 1:
-                            inv_off[1:] = np.cumsum(inv_m[:-1])
-                            inv_doff[1:] = np.cumsum(inv_m[:-1].astype(np.int64) ** 2)
-                        inv_data = np.concatenate([b.ravel() for b in own_perm_blocks]).astype(np.complex128)
-                        own_g_concat = np.concatenate(own_g_list).astype(np.int32)
-                        for b_inv, g_sl in zip(own_perm_blocks, own_g_list):
-                            rg, cg = np.meshgrid(g_sl, g_sl, indexing="ij")
-                            zr.append(rg.ravel()); zc.append(cg.ravel()); zv.append(b_inv.ravel())
-                        gpack = {
-                            "n_blks": len(own_perm_blocks),
-                            "orig_map_g": cp.asarray(own_g_concat),
-                            "inv_perm_g": cp.arange(n_own, dtype=cp.int32),
-                            "perm_g": cp.arange(n_own, dtype=cp.int32),
-                            "blk_off_g": cp.asarray(inv_off),
-                            "blk_m_g": cp.asarray(inv_m),
-                            "doff_g": cp.asarray(inv_doff),
-                            "invB_g": cp.asarray(inv_data),
-                        }
-                        z_bdiag_packs.append(gpack)
-                else:
-                    for bi in part.diag_near_indices:
-                        m = int(part.n_m[bi]); off = int(part.n_data_off[bi])
-                        z_diag_mags.append(np.abs(np.diag(hz._near_cpu_ref[off:off + m * m].reshape(m, m))))
-                    (rr, cc, vv), gpack = _build_bdiag_inv_from_hmat(hz, g_map, max_sub=eff_sub)
-                    hz.release_cpu_buffers()
-                    zr.append(rr); zc.append(cc); zv.append(vv)
-                    z_bdiag_packs.append(gpack)
-            # Combine HX + HY diagonal blocks on oblique filaments O_h and invert in chunks
-            if n_oh > 0:
-                Z_oh_sp = sp.csc_matrix(
-                    (np.concatenate(oh_v), (np.concatenate(oh_r), np.concatenate(oh_c))),
-                    shape=(n_oh, n_oh),
-                )
-                z_diag_mags.append(np.abs(Z_oh_sp.diagonal()))
-                oh_blocks, oh_g_list = [], []
-                for s0 in range(0, n_oh, eff_sub):
-                    s1 = min(n_oh, s0 + eff_sub)
-                    sub_b = Z_oh_sp[s0:s1, s0:s1].toarray()
-                    oh_blocks.append(np.linalg.inv(sub_b))
-                    oh_g_list.append(i_rem_h[s0:s1])
-                inv_m = np.array([len(g) for g in oh_g_list], dtype=np.int32)
-                inv_off = np.zeros(len(oh_blocks), dtype=np.int32)
-                inv_doff = np.zeros(len(oh_blocks), dtype=np.int64)
-                if len(oh_blocks) > 1:
-                    inv_off[1:] = np.cumsum(inv_m[:-1])
-                    inv_doff[1:] = np.cumsum(inv_m[:-1].astype(np.int64) ** 2)
-                inv_data = np.concatenate([b.ravel() for b in oh_blocks]).astype(np.complex128)
-                for b_inv, g_sl in zip(oh_blocks, oh_g_list):
-                    rg, cg = np.meshgrid(g_sl, g_sl, indexing="ij")
-                    zr.append(rg.ravel()); zc.append(cg.ravel()); zv.append(b_inv.ravel())
-                z_bdiag_packs.append({
-                    "n_blks": len(oh_blocks),
-                    "orig_map_g": cp.asarray(i_rem_h.astype(np.int32)),
-                    "inv_perm_g": cp.arange(n_oh, dtype=cp.int32),
-                    "perm_g": cp.arange(n_oh, dtype=cp.int32),
-                    "blk_off_g": cp.asarray(inv_off),
-                    "blk_m_g": cp.asarray(inv_m),
-                    "doff_g": cp.asarray(inv_doff),
-                    "invB_g": cp.asarray(inv_data),
-                })
-        Z_inv_sp = sp.csc_matrix((np.concatenate(zv), (np.concatenate(zr), np.concatenate(zc))), shape=(nf, nf))
-        Y_Z_sp = (A_sp @ Z_inv_sp @ A_sp.T).tocsc()
-
-        p_diag_mags = []
-        for bi in Hp.part.diag_near_indices:
-            m = int(Hp.part.n_m[bi]); off = int(Hp.part.n_data_off[bi])
-            p_diag_mags.append(np.abs(np.diag(Hp._near_cpu_ref[off:off + m * m].reshape(m, m))))
-        (pr, pc, pv), p_bdiag_pack = _build_bdiag_inv_from_hmat(Hp, np.arange(np_g, dtype=np.int32), max_sub=max(96, p_leaf_size + 24))
-        Hp.release_cpu_buffers()
-        P_inv_sp = sp.csc_matrix((pv, (pr, pc)), shape=(np_g, np_g))
-        Y_P_sp = (S_sp @ P_inv_sp @ S_sp.T).tocsc()
-
-        if all_mom_stamps:
-            sr_m, sc_m, sv_m = [], [], []
-            for st in all_mom_stamps:
-                na_list = st["nodes_a"]
-                nb_list = st["nodes_b"]
-                Yf = st["Y_schur"][k_ac]
-                wa = 1.0 / len(na_list)
-                wb = 1.0 / len(nb_list)
-                y00, y01, y10, y11 = complex(Yf[0, 0]), complex(Yf[0, 1]), complex(Yf[1, 0]), complex(Yf[1, 1])
-                for r_a in na_list:
-                    for c_a in na_list:
-                        sr_m.append(r_a); sc_m.append(c_a); sv_m.append(y00 * wa * wa)
-                    for c_b in nb_list:
-                        sr_m.append(r_a); sc_m.append(c_b); sv_m.append(y01 * wa * wb)
-                for r_b in nb_list:
-                    for c_a in na_list:
-                        sr_m.append(r_b); sc_m.append(c_a); sv_m.append(y10 * wb * wa)
-                    for c_b in nb_list:
-                        sr_m.append(r_b); sc_m.append(c_b); sv_m.append(y11 * wb * wb)
-            Y_rf_mom_sp = sp.csc_matrix(
-                (np.asarray(sv_m, dtype=np.complex128), (np.asarray(sr_m, dtype=np.int32), np.asarray(sc_m, dtype=np.int32))),
-                shape=(nn_eff, nn_eff),
-            )
-            Y_stamp_f_sp = (Y_port_term_sp + Y_rf_mom_sp).tocsc()
-            Y_stamp_gpu = cpsp.csr_matrix(Y_stamp_f_sp)
-        else:
-            Y_stamp_f_sp = Y_port_term_sp
-        Y_tilde_sp = (Y_Z_sp + (1j * w) * Y_P_sp + Y_stamp_f_sp + 1e-12 * sp.eye(nn_eff, format="csc")).tocsc()
-        lu_Y = _build_nodal_lu(Y_tilde_sp)
-        t_pre_f = time.perf_counter() - t_p0
-        t_precond_tot += t_pre_f
-
-        # Exact symmetric power-norm equilibration across all 3 blocks (I, Q, V) with z0 Row-3 scaling!
-        s_Z = float(np.median(np.concatenate(z_diag_mags))) if z_diag_mags else 1.0
-        s_P = float(np.median(np.concatenate(p_diag_mags))) if p_diag_mags else 1e14
-        a_I = math.sqrt(z0 / max(s_Z, 1e-12))
-        a_Q = math.sqrt((w * z0) / max(s_P, 1.0))
-        c_I = a_I / z0; inv_cI = 1.0 / c_I
-        c_Q = a_Q / (w * z0); inv_cQ = 1.0 / c_Q
-        off_Q = nf; off_V = nf + np_g; N_tot = nf + np_g + nn_eff
-
-        def _mv(X_s: cp.ndarray) -> cp.ndarray:
-            k_c = int(X_s.shape[1])
-            I_g = X_s[:off_Q] * c_I; Q_g = X_s[off_Q:off_V] * c_Q; V_g = X_s[off_V:]
-            Y_out = cp.empty_like(X_s)
-            ZI = cp.zeros((nf, k_c), dtype=cp.complex128)
-            for _, hz, idx_g in Hz_list:
-                ZI[idx_g] += hz.matvec_orig(cp.ascontiguousarray(I_g[idx_g]))
-            Y_out[:off_Q] = (ZI - AT_gpu @ V_g) * a_I
-            Y_out[off_Q:off_V] = (Hp.matvec_orig(Q_g) - ST_gpu @ V_g) * a_Q
-            Y_out[off_V:] = z0 * (A_gpu @ I_g + (1j * w) * (S_gpu @ Q_g) + Y_stamp_gpu @ V_g)
-            return Y_out
-
-        def _pre(R_s: cp.ndarray) -> cp.ndarray:
-            k_c = int(R_s.shape[1])
-            R_I = R_s[:off_Q] * (1.0 / a_I); R_Q = R_s[off_Q:off_V] * (1.0 / a_Q); R_V = R_s[off_V:] * (1.0 / z0)
-            I0 = cp.empty((nf, k_c), dtype=cp.complex128)
-            for gpack in z_bdiag_packs:
-                idx_g = gpack["orig_map_g"]
-                I0[idx_g] = _apply_bdiag_gpu(gpack, cp.ascontiguousarray(R_I[idx_g]))
-            Q0 = _apply_bdiag_gpu(p_bdiag_pack, R_Q)
-            rhs_V = R_V - A_gpu @ I0 - (1j * w) * (S_gpu @ Q0)
-            V_g = lu_Y.solve_gpu(rhs_V)
-            AT_V = AT_gpu @ V_g
-            dI = cp.empty((nf, k_c), dtype=cp.complex128)
-            for gpack in z_bdiag_packs:
-                idx_g = gpack["orig_map_g"]
-                dI[idx_g] = _apply_bdiag_gpu(gpack, cp.ascontiguousarray(AT_V[idx_g]))
-            dQ = _apply_bdiag_gpu(p_bdiag_pack, ST_gpu @ V_g)
-            X_out = cp.empty_like(R_s)
-            X_out[:off_Q] = (I0 + dI) * inv_cI
-            X_out[off_Q:off_V] = (Q0 + dQ) * inv_cQ
-            X_out[off_V:] = V_g
-            return X_out
-
-        B_g = cp.zeros((N_tot, n_ports), dtype=cp.complex128)
-        B_g[off_V:] = cp.asarray(2.0 * E_ports)
-        X0_g = None
-        if prev_V is not None:
-            X0_g = cp.empty((N_tot, n_ports), dtype=cp.complex128)
-            X0_g[:off_Q] = cp.asarray(prev_I) * inv_cI
-            X0_g[off_Q:off_V] = cp.asarray(prev_Q) * inv_cQ
-            X0_g[off_V:] = cp.asarray(prev_V)
-
-        t_g0 = time.perf_counter()
-        if n_ports >= 2:
-            try:
-                _free_b, _ = cp.cuda.runtime.memGetInfo()
-                _krylov_mb = max(850.0, min(3200.0, (_free_b / 1e6) * 0.35))
-            except Exception:
-                _krylov_mb = 1600.0
-            X_sol, nit, frel = _batched_block_gmres_fp64(
-                _mv, _pre, B_g, tol=gmres_tol,
-                max_block_steps=max(85, gmres_restart), max_restarts=6,
-                max_krylov_mb=_krylov_mb, X0_g=X0_g, flexible=False, check_every=5,
-            )
-            # Guard against block-QR breakdown on high-port-count symmetric networks -> independent per-port FP64 GMRES!
-            if (not math.isfinite(float(frel))) or float(frel) > max(100.0 * gmres_tol, 1e-3) or (not bool(cp.all(cp.isfinite(X_sol)))):
-                _x0_fb = X_sol if (math.isfinite(float(frel)) and float(frel) < 0.5 and bool(cp.all(cp.isfinite(X_sol)))) else X0_g
-                X_sol, nit, frel = _batched_right_gmres_fp64(
-                    _mv, _pre, B_g, tol=gmres_tol, restart=max(60, gmres_restart), max_restarts=10, X0_g=_x0_fb, flexible=False
-                )
-        else:
-            X_sol, nit, frel = _batched_right_gmres_fp64(
-                _mv, _pre, B_g, tol=gmres_tol, restart=gmres_restart, max_restarts=8, X0_g=X0_g, flexible=False
-            )
-        t_gmres_f = time.perf_counter() - t_g0
-        t_gmres_tot += t_gmres_f
-        sol_I = cp.asnumpy(X_sol[:off_Q]) * c_I
-        sol_Q = cp.asnumpy(X_sol[off_Q:off_V]) * c_Q
-        sol_V = cp.asnumpy(X_sol[off_V:])
-        if math.isfinite(float(frel)) and float(frel) < 1e-2 and np.all(np.isfinite(sol_V)):
-            prev_I, prev_Q, prev_V = sol_I, sol_Q, sol_V
-        else:
-            prev_I = prev_Q = prev_V = None
-        Sp = E_ports.T @ sol_V - I_p
-        from .postprocess import compute_raw_sparam_metrics
-        rm_f = compute_raw_sparam_metrics(Sp)
-        raw_rec_rel_list.append(rm_f["rec_raw_max"])
-        raw_rec_abs_list.append(rm_f["rec_raw_abs"])
-        raw_sv_list.append(rm_f["sv_raw_max"])
-        S_out[fi] = 0.5 * (Sp + Sp.T)
-        gmres_iters.append(int(nit)); gmres_res.append(float(frel))
-        _poll()
-        if verbose:
-            sv_f = float(np.max(np.linalg.svd(S_out[fi], compute_uv=False)))
-            print(f"    [f={freq/1e9:6.2f} GHz] blk_it={nit:3d} rel={frel:.2e} "
-                  f"haca={t_haca_f:.2f}s pre={t_pre_f:.2f}s gmres={t_gmres_f:.2f}s "
-                  f"sv={sv_f:.6f} pool_peak={peak_vram/1e6:.1f}MB", flush=True)
-        del Hz_list, Hp, z_bdiag_packs, p_bdiag_pack, lu_Y, B_g, X_sol, X0_g
-        mempool.free_all_blocks()
-
-    sv_max = max(float(np.max(np.linalg.svd(S_out[k], compute_uv=False))) for k in range(n_f))
-    sv_raw_max = max(raw_sv_list) if raw_sv_list else sv_max
-    rec_raw_max = max(raw_rec_rel_list) if raw_rec_rel_list else 0.0
-    rec_raw_abs = max(raw_rec_abs_list) if raw_rec_abs_list else 0.0
-    return {
-        "S": S_out, "freqs_hz": freqs_hz,
-        "n_nodes": nn_eff, "n_filaments": nf, "n_panels": np_g, "n_ports": n_ports,
-        "port_names": port_names,
-        "nf_diag": int(len(i_rem)),
-        "gmres_iters": gmres_iters,
-        "gmres_res_list": gmres_res,
-        "gmres_avg_iter": round(float(np.mean([x for x in gmres_iters if x > 0] or [0])), 2),
-        "gmres_max_iter": max(gmres_iters) if gmres_iters else 0,
-        "gmres_max_res": max(gmres_res) if gmres_res else 0.0,
-        "hmat_vram_mb": round(hmat_vram_peak / 1e6, 2),
-        "peak_vram_gb": round(peak_vram / (1024.0 ** 3), 4),
-        "sv_max": round(sv_max, 6),
-        "sv_raw_max": round(float(sv_raw_max), 6),
-        "rec_max": float(rec_raw_max),
-        "rec_raw_max": float(rec_raw_max),
-        "rec_raw_abs": float(rec_raw_abs),
-        "max_reciprocity": float(rec_raw_max),
-        "n_rf_moms_stamped": len(rf_mom_stamps),
-        "rf_mom_summary": [st["info"] for st in rf_mom_stamps],
-        "time_rf_mom_s": round(t_rf_mom, 3),
-        "n_bypass_moms_stamped": len(bypass_mom_stamps),
-        "bypass_mom_summary": bypass_mom_stamps[0]["info"] if bypass_mom_stamps else None,
-        "time_bypass_mom_s": round(t_bypass_mom, 3),
-        "time_haca_build_s": round(t_haca_tot, 3),
-        "time_precond_s": round(t_precond_tot, 3),
-        "time_gmres_s": round(t_gmres_tot, 3),
-        "wall_s": round(time.perf_counter() - t_tot0, 3),
-    }
+    S_raw_all = backend.solve_batch_raw(freqs_hz)
+    S_out = 0.5 * (S_raw_all + np.swapaxes(S_raw_all, -1, -2))
+    sv_max = max(float(np.max(np.linalg.svd(S_out[k], compute_uv=False))) for k in range(n_f)) if n_f else 0.0
+    sv_raw_max = max(backend.raw_sv_list) if backend.raw_sv_list else sv_max
+    rec_raw_max = max(backend.raw_rec_rel_list) if backend.raw_rec_rel_list else 0.0
+    rec_raw_abs = max(backend.raw_rec_abs_list) if backend.raw_rec_abs_list else 0.0
+    return backend._pack_result(
+        S_out, freqs_hz, sv_max, sv_raw_max, rec_raw_max, rec_raw_abs,
+        n_clamped=0, afs_info=None, wall_s=(time.perf_counter() - t_tot0),
+    )

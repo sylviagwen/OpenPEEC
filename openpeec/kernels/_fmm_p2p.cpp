@@ -233,6 +233,94 @@ static inline void eval_filament_pair_geom(
     }
 }
 
+static inline void eval_filament_pair_geom_proj(
+    int i, int j, int proj_axis,
+    const double* p0, const double* p1,
+    const double* u_vec, const double* v_vec,
+    const double* lengths, const double* widths, const double* thicks,
+    double& out_L, double& out_R, double& out_rho, double& out_dot
+) {
+    double p0ix = p0[3*i], p0iy = p0[3*i+1], p0iz = p0[3*i+2];
+    double p1ix = p1[3*i], p1iy = p1[3*i+1], p1iz = p1[3*i+2];
+    double cix = 0.5*(p0ix + p1ix), ciy = 0.5*(p0iy + p1iy), ciz = 0.5*(p0iz + p1iz);
+    double uix = u_vec[3*i], uiy = u_vec[3*i+1], uiz = u_vec[3*i+2];
+    double vix = v_vec[3*i], viy = v_vec[3*i+1];
+    double li = lengths[i], wi = widths[i], ti = thicks[i];
+
+    if (i == j) {
+        out_R = 0.0;
+        out_rho = 0.0;
+        if (li <= 1e-8) {
+            out_L = 0.0;
+            out_dot = 0.0;
+            return;
+        }
+        double wt_ii = (proj_axis == 0) ? (uix * uix) : ((proj_axis == 1) ? (uiy * uiy) : 1.0);
+        out_L = wt_ii * hl_mutual_scalar(
+            -0.5*wi, 0.5*wi, -0.5*ti, 0.5*ti, 0.0, li,
+            -0.5*wi, 0.5*wi, -0.5*ti, 0.5*ti, 0.0, li
+        );
+        out_dot = wt_ii * li * li;
+        return;
+    }
+
+    double p0jx = p0[3*j], p0jy = p0[3*j+1], p0jz = p0[3*j+2];
+    double p1jx = p1[3*j], p1jy = p1[3*j+1], p1jz = p1[3*j+2];
+    double cjx = 0.5*(p0jx + p1jx), cjy = 0.5*(p0jy + p1jy), cjz = 0.5*(p0jz + p1jz);
+    double ujx = u_vec[3*j], ujy = u_vec[3*j+1], ujz = u_vec[3*j+2];
+    double lj = lengths[j], wj = widths[j], tj = thicks[j];
+
+    double dcx = cix - cjx, dcy = ciy - cjy, dcz = ciz - cjz;
+    out_R = std::sqrt(dcx*dcx + dcy*dcy + dcz*dcz);
+    out_rho = std::hypot(dcx, dcy);
+    double dot_u = uix*ujx + uiy*ujy + uiz*ujz;
+    double wt_ij = (proj_axis == 0) ? (uix * ujx) : ((proj_axis == 1) ? (uiy * ujy) : dot_u);
+    out_dot = wt_ij * li * lj;
+
+    if (li <= 1e-8 || lj <= 1e-8 || std::fabs(wt_ij) < 1e-12) {
+        out_L = 0.0;
+        if (li <= 1e-8 || lj <= 1e-8) out_dot = 0.0;
+        return;
+    }
+
+    if (std::fabs(dot_u) > 0.999999 && std::fabs(uiz) < 0.01 && std::fabs(ujz) < 0.01) {
+        double d0x = p0jx - p0ix, d0y = p0jy - p0iy;
+        double d1x = p1jx - p0ix, d1y = p1jy - p0iy;
+        double s0j = d0x*uix + d0y*uiy;
+        double s1j = d1x*uix + d1y*uiy;
+        double saj = std::min(s0j, s1j), sbj = std::max(s0j, s1j);
+        double t1j = 0.5*((d0x + d1x)*vix + (d0y + d1y)*viy);
+        double t2j = cjz - ciz;
+        out_L = wt_ij * eval_parallel_mutual_L(li, wi, ti, lj, wj, tj, t1j, t2j, saj, sbj);
+    } else if (std::fabs(dot_u) > 0.999999 && std::fabs(uiz) > 0.99) {
+        double dx = cjx - cix, dy = cjy - ciy;
+        double sai = std::min(p0iz, p1iz);
+        double saj = std::min(p0jz, p1jz) - sai;
+        double sbj = std::max(p0jz, p1jz) - sai;
+        out_L = wt_ij * eval_parallel_mutual_L(li, wi, ti, lj, wj, tj, dx, dy, saj, sbj);
+    } else {
+        static constexpr double gl_x[4] = {0.06943184420297371, 0.33000947820757187, 0.6699905217924281, 0.9305681557970262};
+        static constexpr double gl_w[4] = {0.17392742256872693, 0.3260725774312731, 0.3260725774312731, 0.17392742256872693};
+        double gmd_i = 0.22313 * (wi + ti);
+        double gmd_j = 0.22313 * (wj + tj);
+        double gmd2 = 0.25 * (gmd_i + gmd_j) * (gmd_i + gmd_j);
+        double acc = 0.0;
+        for (int a = 0; a < 4; ++a) {
+            double ax = p0ix + gl_x[a] * (p1ix - p0ix);
+            double ay = p0iy + gl_x[a] * (p1iy - p0iy);
+            double az = p0iz + gl_x[a] * (p1iz - p0iz);
+            for (int b = 0; b < 4; ++b) {
+                double bx = p0jx + gl_x[b] * (p1jx - p0jx);
+                double by = p0jy + gl_x[b] * (p1jy - p0jy);
+                double bz = p0jz + gl_x[b] * (p1jz - p0jz);
+                double dx = ax - bx, dy = ay - by, dz = az - bz;
+                acc += (gl_w[a] * gl_w[b]) / std::sqrt(dx*dx + dy*dy + dz*dz + gmd2);
+            }
+        }
+        out_L = INV_4PI_MU0 * wt_ij * li * lj * acc;
+    }
+}
+
 static inline double rect_self_pot(double a, double b) {
     double r = std::hypot(a, b);
     double val = (a*a*a + b*b*b - r*r*r) / (3.0 * a * b)
@@ -474,6 +562,131 @@ static inline double ghosh_pdf(double rho, double a, double b) {
 
 extern "C" {
 
+int openpeec_kernel_abi_version() {
+    return 705;
+}
+
+void fmm_precompute_z_p2p_static_proj(
+    int proj_axis,
+    int n_blocks,
+    const int* row_off, const int* col_off,
+    const int* blk_m,   const int* blk_n,
+    const int64_t* data_off,
+    const int* orig_idx,
+    const double* p0, const double* p1,
+    const double* u_vec, const double* v_vec,
+    const double* lengths, const double* widths, const double* thicks,
+    double* out_L, double* out_R, double* out_rho, double* out_dot,
+    int n_threads
+) {
+    if (n_threads > 0) omp_set_num_threads(n_threads);
+    #pragma omp parallel for schedule(dynamic, 4)
+    for (int b = 0; b < n_blocks; ++b) {
+        int r0 = row_off[b], c0 = col_off[b];
+        int m = blk_m[b], n = blk_n[b];
+        int64_t off = data_off[b];
+        bool diag_blk = (r0 == c0);
+        for (int ii = 0; ii < m; ++ii) {
+            int gi = r0 + ii;
+            int jj_start = diag_blk ? ii : 0;
+            for (int jj = jj_start; jj < n; ++jj) {
+                int gj = c0 + jj;
+                double lv, rv, rhov, dotv;
+                int qa = (orig_idx[gi] <= orig_idx[gj]) ? gi : gj;
+                int qb = (orig_idx[gi] <= orig_idx[gj]) ? gj : gi;
+                eval_filament_pair_geom_proj(qa, qb, proj_axis, p0, p1, u_vec, v_vec, lengths, widths, thicks, lv, rv, rhov, dotv);
+                int64_t idx = off + (int64_t)ii * n + jj;
+                out_L[idx] = lv; out_R[idx] = rv; out_rho[idx] = rhov; out_dot[idx] = dotv;
+                if (diag_blk && ii != jj) {
+                    int64_t idx_t = off + (int64_t)jj * n + ii;
+                    out_L[idx_t] = lv; out_R[idx_t] = rv; out_rho[idx_t] = rhov; out_dot[idx_t] = dotv;
+                }
+            }
+        }
+    }
+}
+
+void fmm_assemble_z_p2p_freq_proj(
+    int proj_axis,
+    double w, double k0, double rad_coeff, int bochner_rad,
+    const double* r_eff, const double* x_eff, const double* lengths, const double* u_vec,
+    const int* fil_zid, int n_fz, int n_grid,
+    const double* rho_grid,
+    const double* ga_re, const double* ga_im,
+    int n_blocks,
+    const int* n_row_off, const int* n_col_off,
+    const int* n_m, const int* n_n, const int64_t* n_data_off,
+    const double* near_L, const double* near_R, const double* near_rho, const double* near_dot,
+    double* out_near_c128,
+    int n_threads
+) {
+    if (n_threads > 0) omp_set_num_threads(n_threads);
+    #pragma omp parallel for schedule(dynamic, 4)
+    for (int b = 0; b < n_blocks; ++b) {
+        int r0 = n_row_off[b], c0 = n_col_off[b];
+        int m = n_m[b], n = n_n[b];
+        int64_t off = n_data_off[b];
+        bool diag_blk = (r0 == c0);
+        for (int ii = 0; ii < m; ++ii) {
+            int gi = r0 + ii;
+            int zi = fil_zid[gi];
+            double wt_ii = (proj_axis == 0) ? (u_vec[3*gi] * u_vec[3*gi])
+                         : ((proj_axis == 1) ? (u_vec[3*gi+1] * u_vec[3*gi+1]) : 1.0);
+            int jj_start = diag_blk ? ii : 0;
+            for (int jj = jj_start; jj < n; ++jj) {
+                int gj = c0 + jj;
+                int zj = fil_zid[gj];
+                int64_t idx = off + (int64_t)ii * n + jj;
+                double lf = near_L[idx];
+                double rff = near_R[idx];
+                double dll = near_dot[idx];
+                double ang = k0 * rff;
+                double s_ang = std::sin(ang);
+                double c_ang = std::cos(ang);
+                double re, im;
+                if (bochner_rad) {
+                    double sinc_val = (ang > 1e-12) ? (s_ang / ang) : 1.0;
+                    re = rad_coeff * dll * sinc_val;
+                    im = w * lf * c_ang;
+                    if (gi == gj) {
+                        re += wt_ii * r_eff[gi];
+                        if (x_eff && im > 0.0) {
+                            double x_add = wt_ii * x_eff[gi];
+                            if (im + x_add < 0.25 * im) x_add = -0.75 * im;
+                            im += x_add;
+                        }
+                    }
+                } else {
+                    re = w * lf * s_ang;
+                    im = w * lf * c_ang;
+                    if (gi == gj) {
+                        double li = lengths[gi];
+                        re += wt_ii * (r_eff[gi] + rad_coeff * li * li);
+                        if (x_eff && im > 0.0) {
+                            double x_add = wt_ii * x_eff[gi];
+                            if (im + x_add < 0.25 * im) x_add = -0.75 * im;
+                            im += x_add;
+                        }
+                    }
+                }
+                if (zi >= 0 && zj >= 0 && dll != 0.0) {
+                    int goff = (zi * n_fz + zj) * n_grid;
+                    double rho = near_rho[idx];
+                    re += dll * interp_lin(rho, n_grid, rho_grid, ga_re + goff);
+                    im += dll * interp_lin(rho, n_grid, rho_grid, ga_im + goff);
+                }
+                out_near_c128[2 * idx]     = re;
+                out_near_c128[2 * idx + 1] = im;
+                if (diag_blk && ii != jj) {
+                    int64_t idx_t = off + (int64_t)jj * n + ii;
+                    out_near_c128[2 * idx_t]     = re;
+                    out_near_c128[2 * idx_t + 1] = im;
+                }
+            }
+        }
+    }
+}
+
 void fmm_precompute_z_p2p_static(
     int n_blocks,
     const int* row_off, const int* col_off,
@@ -554,9 +767,9 @@ void fmm_assemble_z_p2p_freq(
                     im = w * lf * c_ang;
                     if (gi == gj) {
                         re += r_eff[gi];
-                        if (x_eff) {
+                        if (x_eff && im > 0.0) {
                             double x_add = x_eff[gi];
-                            if (im > 0.0 && im + x_add < 0.25 * im) x_add = -0.75 * im;
+                            if (im + x_add < 0.25 * im) x_add = -0.75 * im;
                             im += x_add;
                         }
                     }
@@ -566,9 +779,9 @@ void fmm_assemble_z_p2p_freq(
                     if (gi == gj) {
                         double li = lengths[gi];
                         re += r_eff[gi] + rad_coeff * li * li;
-                        if (x_eff) {
+                        if (x_eff && im > 0.0) {
                             double x_add = x_eff[gi];
-                            if (im > 0.0 && im + x_add < 0.25 * im) x_add = -0.75 * im;
+                            if (im + x_add < 0.25 * im) x_add = -0.75 * im;
                             im += x_add;
                         }
                     }
@@ -660,6 +873,7 @@ void fmm_assemble_p_p2p_freq(
     const double* gp_re, const double* gp_im,
     const double* gp_re_cs, const double* gp_im_cs,
     const double* c_inf_mat,
+    const double* c_inf_im_mat,
     int use_cubic_spline,
     int n_blocks,
     const int* n_row_off, const int* n_col_off,
@@ -692,6 +906,7 @@ void fmm_assemble_p_p2p_freq(
                 int64_t idx = off + (int64_t)ii * n + jj;
                 int zpair = zi * n_pz_all + zj;
                 double c_inf = c_inf_mat[zpair];
+                double c_inf_im = c_inf_im_mat ? c_inf_im_mat[zpair] : 0.0;
                 const double* tab_re = gp_re + (int64_t)zpair * n_grid;
                 const double* tab_im = gp_im + (int64_t)zpair * n_grid;
                 const double* cs_re  = gp_re_cs ? (gp_re_cs + (int64_t)zpair * n_seg * 4) : nullptr;
@@ -709,7 +924,7 @@ void fmm_assemble_p_p2p_freq(
                         double gr = (use_cubic_spline && cs_re) ? eval_cs(r_safe, n_grid, rho_grid, cs_re) : interp_lin(r_safe, n_grid, rho_grid, tab_re);
                         double gi_v = (use_cubic_spline && cs_im) ? eval_cs(r_safe, n_grid, rho_grid, cs_im) : interp_lin(r_safe, n_grid, rho_grid, tab_im);
                         re = c_inf * near_P0[idx] + gr;
-                        im = gi_v;
+                        im = c_inf_im * near_P0[idx] + gi_v;
                     }
                 } else if (ci || cj) {
                     int g_pan = ci ? gj : gi;
@@ -720,7 +935,7 @@ void fmm_assemble_p_p2p_freq(
                     double gr = (use_cubic_spline && cs_re) ? eval_cs(rho_eff, n_grid, rho_grid, cs_re) : interp_lin(rho_eff, n_grid, rho_grid, tab_re);
                     double gi_v = (use_cubic_spline && cs_im) ? eval_cs(rho_eff, n_grid, rho_grid, cs_im) : interp_lin(rho_eff, n_grid, rho_grid, tab_im);
                     re = c_inf * near_P0[idx] + gr;
-                    im = gi_v;
+                    im = c_inf_im * near_P0[idx] + gi_v;
                 } else {
                     // Exact v6.32-uhf parity with _haca_core.cpp / solver_dense.py:
                     // 64-pt cubic Ghosh (horiz self/coaxial), 32-pt triangular 1D (vert sidewall self!),
@@ -889,7 +1104,7 @@ void fmm_assemble_p_p2p_freq(
                         }
                     }
                     re = c_inf * near_P0[idx] + dgp_re;
-                    im = dgp_im;
+                    im = c_inf_im * near_P0[idx] + dgp_im;
                 }
                 out_near_c128[2 * idx]     = re;
                 out_near_c128[2 * idx + 1] = im;

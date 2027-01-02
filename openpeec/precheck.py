@@ -1,5 +1,5 @@
 """
-OpenPEEC v0.7.3 Pre-Simulation Layout Health Check (`precheck`).
+OpenPEEC v0.7.5 Pre-Simulation Layout Health Check (`precheck`).
 
 Performs a fast (< 2-3 s even on 44 MB / 13.7M-polygon tape-out GDSII) non-destructive audit:
   1. Dummy Fill (`FMET/FODPO/fill_m*`, dummy datatypes) & Seal Ring / CDU detection + one-click filtering.
@@ -72,6 +72,7 @@ class PortCheckItem:
     missing_vias: List[str] = field(default_factory=list)
     overlapping_adjacent_metals: List[str] = field(default_factory=list)
     recommendation: str = ""
+    sidewall_warning: str = ""
 
 
 @dataclass
@@ -131,6 +132,7 @@ class PrecheckReport:
                     "missing_vias": p.missing_vias,
                     "overlapping_adjacent_metals": p.overlapping_adjacent_metals,
                     "recommendation": p.recommendation,
+                    "sidewall_warning": p.sidewall_warning,
                 }
                 for p in self.ports_checked
             ],
@@ -143,7 +145,7 @@ class PrecheckReport:
 
     def summary_text(self) -> str:
         lines = [
-            f"=== OpenPEEC v0.7.3 Layout Precheck Report [{self.status}] ({self.elapsed_s:.3f} s) ===",
+            f"=== OpenPEEC v0.7.5 Layout Precheck Report [{self.status}] ({self.elapsed_s:.3f} s) ===",
             f"  GDS      : {self.gds_path} (top={self.top_cell}, cells={self.n_cells}, depth={self.max_depth}, polys={self.n_polygons_expanded:,})",
             f"  Process  : {self.proc_path}",
             f"  [1] Dummy Fill   : {self.dummy_fill['n_polygons']:,} polys across {self.dummy_fill['n_unique_cells']} cells ({self.dummy_fill['n_instances']:,} refs) | dummy_datatypes={self.dummy_fill['dummy_datatypes'][:6]}",
@@ -216,13 +218,14 @@ def filter_gds_clutter(
     strip_cell_names: Optional[Set[str]] = None,
     dummy_datatypes: Optional[Set[Tuple[int, int]]] = None,
     cell_name: Optional[str] = None,
+    gds_lib: Optional[gdstk.Library] = None,
 ) -> Dict[str, Any]:
     """
     One-click non-destructive GDSII clutter stripper (Dummy Fill, Seal Ring, optional Active/Resistors).
     Writes a clean hierarchical GDS to `out_gds_path` without modifying `gds_path`.
     """
     t0 = time.perf_counter()
-    lib = gdstk.read_gds(gds_path)
+    lib = gds_lib if gds_lib is not None else gdstk.read_gds(gds_path)
     top = _pick_top_cell_fast(lib, cell_name)
     explicit_strip = set(strip_cell_names or ())
     dummy_ldts = set(dummy_datatypes or ())
@@ -303,6 +306,7 @@ def precheck(
     strip_active: bool = False,
     strip_resistors: bool = False,
     verbose: bool = False,
+    gds_lib: Optional[gdstk.Library] = None,
 ) -> PrecheckReport:
     """
     Fast (< 2-3 s on 44 MB full-chip GDS) pre-simulation tape-out layout health check.
@@ -314,7 +318,7 @@ def precheck(
     proc : str or ParsedProcess
         Path to plain-text `.proc` stackup file or pre-loaded `ParsedProcess`.
     ports : sequence, optional
-        Optional port specifications: either port spec strings (`"P1=RFIN:RFIN_GN"`) or
+        Optional port specifications: either port strings (`"P1=RFIN:RFIN_GN"`) or
         explicit tuples `(name, x_um, y_um, layer_name_or_ldt)`.
         Even if omitted, automatically checks all GDS pin rectangles (`*.pin`) and text labels!
     out_clean_gds : str, optional
@@ -330,7 +334,9 @@ def precheck(
         pp = proc
         proc_path = getattr(pp, "proc_path", "<ParsedProcess>")
 
-    lib = gdstk.read_gds(gds_path)
+    lib = gds_lib if gds_lib is not None else gdstk.read_gds(gds_path)
+    # P1-27: Convert GDS coordinates to micrometers according to lib.unit (supports nm-unit GDS!)
+    unit_to_um = float(lib.unit) / 1e-6
     top = _pick_top_cell_fast(lib, cell_name)
     cell_by_name = {c.name: c for c in lib.cells}
 
@@ -398,8 +404,8 @@ def precheck(
     n_polys_expanded, max_depth = _tree_stats(top, set())
     top_bb = top.bounding_box()
     bbox_um = (
-        (round(float(top_bb[0][0]), 3), round(float(top_bb[0][1]), 3),
-         round(float(top_bb[1][0]), 3), round(float(top_bb[1][1]), 3))
+        (round(float(top_bb[0][0]) * unit_to_um, 3), round(float(top_bb[0][1]) * unit_to_um, 3),
+         round(float(top_bb[1][0]) * unit_to_um, 3), round(float(top_bb[1][1]) * unit_to_um, 3))
         if top_bb is not None else None
     )
 
@@ -531,7 +537,7 @@ def precheck(
             rc_bb = rc.bounding_box()
             is_compact = (
                 rc_bb is not None
-                and max(float(rc_bb[1][0] - rc_bb[0][0]), float(rc_bb[1][1] - rc_bb[0][1])) <= 120.0
+                and max(float(rc_bb[1][0] - rc_bb[0][0]), float(rc_bb[1][1] - rc_bb[0][1])) * unit_to_um <= 120.0
             )
             if is_compact:
                 c_act, c_res = _subtree_active_res_flags(rc, set())
@@ -541,11 +547,11 @@ def precheck(
                     if len(res_bboxes) < 32 and rc_bb is not None:
                         sub_refs = ([rf.copy()] + rf.copy().apply_repetition()) if rep > 1 else [rf]
                         for sr in sub_refs[:8]:
-                            ms = mat @ _ref_affine_matrix(sr)
+                            ms = mat @ _ref_affine_matrix(sr, unit_to_um=unit_to_um)
                             pts = np.array([
                                 [rc_bb[0][0], rc_bb[0][1]], [rc_bb[1][0], rc_bb[0][1]],
                                 [rc_bb[1][0], rc_bb[1][1]], [rc_bb[0][0], rc_bb[1][1]],
-                            ])
+                            ], dtype=np.float64) * unit_to_um
                             gp = pts @ ms[:2, :2].T + ms[:2, 2]
                             res_bboxes.append({
                                 "cell": rn,
@@ -559,11 +565,11 @@ def precheck(
                     if len(active_bboxes) < 32 and rc_bb is not None:
                         sub_refs = ([rf.copy()] + rf.copy().apply_repetition()) if rep > 1 else [rf]
                         for sr in sub_refs[:8]:
-                            ms = mat @ _ref_affine_matrix(sr)
+                            ms = mat @ _ref_affine_matrix(sr, unit_to_um=unit_to_um)
                             pts = np.array([
                                 [rc_bb[0][0], rc_bb[0][1]], [rc_bb[1][0], rc_bb[0][1]],
                                 [rc_bb[1][0], rc_bb[1][1]], [rc_bb[0][0], rc_bb[1][1]],
-                            ])
+                            ], dtype=np.float64) * unit_to_um
                             gp = pts @ ms[:2, :2].T + ms[:2, 2]
                             active_bboxes.append({
                                 "cell": rn,
@@ -574,10 +580,10 @@ def precheck(
 
             # Recurse into structural wrapper cells
             if rep == 1:
-                _walk_classify(rc, mat @ _ref_affine_matrix(rf), tot_m, st)
+                _walk_classify(rc, mat @ _ref_affine_matrix(rf, unit_to_um=unit_to_um), tot_m, st)
             else:
                 # For repeated wrappers (like bypasscell_m8_apm9 AREFs), traverse once with multiplicity
-                _walk_classify(rc, mat @ _ref_affine_matrix(rf), tot_m, st)
+                _walk_classify(rc, mat @ _ref_affine_matrix(rf, unit_to_um=unit_to_um), tot_m, st)
 
         st.remove(c.name)
 
@@ -589,6 +595,7 @@ def precheck(
     # Gather GDS text labels and *.pin rectangles from structural cells (skipping dummy/sr/bypass/dcpad!)
     discovered_ports: List[Tuple[str, float, float, str, Tuple[int, int]]] = []
     label_map: Dict[str, Tuple[float, float, str, Tuple[int, int]]] = {}
+    pin_rects_by_metal: Dict[str, List[Tuple[float, float, float, float]]] = defaultdict(list)
     pin_counter: Counter = Counter()
 
     def _collect_ports_walk(c: gdstk.Cell, mat: np.ndarray, st: Set[str]) -> None:
@@ -607,16 +614,19 @@ def precheck(
             ld = (int(lb.layer), int(lb.texttype))
             mname = cond_ldt_to_name.get(ld) or pin_ldt_to_metal.get(ld)
             if mname is not None:
-                gp = mat[:2, :2] @ np.array([float(lb.origin[0]), float(lb.origin[1])]) + mat[:2, 2]
+                gp = mat[:2, :2] @ np.array([float(lb.origin[0]) * unit_to_um, float(lb.origin[1]) * unit_to_um]) + mat[:2, 2]
                 label_map[txt] = (float(gp[0]), float(gp[1]), mname, ld)
         for p in c.polygons:
             ld = (int(p.layer), int(p.datatype))
             mname = pin_ldt_to_metal.get(ld)
             if mname is not None:
-                pts = np.asarray(p.points, dtype=np.float64)
+                pts = np.asarray(p.points, dtype=np.float64) * unit_to_um
                 gpts = pts @ mat[:2, :2].T + mat[:2, 2]
-                cx = 0.5 * float(gpts[:, 0].min() + gpts[:, 0].max())
-                cy = 0.5 * float(gpts[:, 1].min() + gpts[:, 1].max())
+                bx0, by0 = float(gpts[:, 0].min()), float(gpts[:, 1].min())
+                bx1, by1 = float(gpts[:, 0].max()), float(gpts[:, 1].max())
+                cx = 0.5 * (bx0 + bx1)
+                cy = 0.5 * (by0 + by1)
+                pin_rects_by_metal[mname].append((bx0, by0, bx1, by1))
                 pin_counter[mname] += 1
                 discovered_ports.append((f"{mname.upper()}_PIN_{pin_counter[mname]}", cx, cy, mname, ld))
         for rf in c.references:
@@ -632,13 +642,14 @@ def precheck(
             if rep <= 8:
                 sub_refs = ([rf.copy()] + rf.copy().apply_repetition()) if rep > 1 else [rf]
                 for sr in sub_refs:
-                    _collect_ports_walk(rf.cell, mat @ _ref_affine_matrix(sr), st)
+                    _collect_ports_walk(rf.cell, mat @ _ref_affine_matrix(sr, unit_to_um=unit_to_um), st)
         st.remove(c.name)
 
     _collect_ports_walk(top, np.eye(3, dtype=np.float64), set())
 
     # Resolve user-provided ports (if any), else use discovered labels + pin rectangles
     ports_to_check: List[Tuple[str, float, float, str, Tuple[int, int]]] = []
+    missing_requested_pins: List[str] = []
     if ports:
         for item in ports:
             if isinstance(item, (tuple, list)) and len(item) >= 4:
@@ -656,9 +667,13 @@ def precheck(
                 rhs = item.split("=", 1)[1] if "=" in item else item
                 for tok in re.split(r"[:,]", rhs):
                     t = tok.strip()
-                    if t and t in label_map:
+                    if not t:
+                        continue
+                    if t in label_map:
                         gx, gy, mn, ld = label_map[t]
                         ports_to_check.append((t, gx, gy, mn, ld))
+                    elif t not in missing_requested_pins:
+                        missing_requested_pins.append(t)
     else:
         # Use GDS labels if present, plus any pin rectangles not already covered by a label
         used_xy = []
@@ -709,13 +724,13 @@ def precheck(
                 cpts = np.array([
                     [cbb[0][0], cbb[0][1]], [cbb[1][0], cbb[0][1]],
                     [cbb[1][0], cbb[1][1]], [cbb[0][0], cbb[1][1]],
-                ])
+                ], dtype=np.float64) * unit_to_um
                 cg = cpts @ mat[:2, :2].T + mat[:2, 2]
                 if not _bbox_hits_any_port((float(cg[:, 0].min()), float(cg[:, 1].min()),
                                             float(cg[:, 0].max()), float(cg[:, 1].max()))):
                     return
             st.add(rn)
-            is_id = bool(np.allclose(mat, np.eye(3)))
+            is_id = bool(np.allclose(mat, np.eye(3)) and abs(unit_to_um - 1.0) <= 1e-9)
             # Fast path for dense raw via-array subcells (e.g. M*_M*_CDNS_* with hundreds/thousands of vias):
             # record the cell's transformed bounding box once per via layer instead of iterating 128k tiny rects!
             if len(c.polygons) > 32 and len(c.references) == 0:
@@ -724,7 +739,7 @@ def precheck(
                 cond_only_ldts = [ld for ld in ld_sample if ld in cond_ldt_to_name]
                 if via_only_ldts and cbb is not None:
                     cpts2 = np.array([[cbb[0][0], cbb[0][1]], [cbb[1][0], cbb[0][1]],
-                                      [cbb[1][0], cbb[1][1]], [cbb[0][0], cbb[1][1]]])
+                                      [cbb[1][0], cbb[1][1]], [cbb[0][0], cbb[1][1]]], dtype=np.float64) * unit_to_um
                     cg2 = cpts2 @ mat[:2, :2].T + mat[:2, 2]
                     vr_box = gdstk.rectangle((float(cg2[:, 0].min()), float(cg2[:, 1].min())),
                                              (float(cg2[:, 0].max()), float(cg2[:, 1].max())))
@@ -736,7 +751,7 @@ def precheck(
                             ld = (int(p.layer), int(p.datatype))
                             mn = cond_ldt_to_name.get(ld)
                             if mn is not None:
-                                gp = p if is_id else gdstk.Polygon(np.asarray(p.points, dtype=np.float64) @ mat[:2, :2].T + mat[:2, 2], layer=p.layer, datatype=p.datatype)
+                                gp = p if is_id else gdstk.Polygon((np.asarray(p.points, dtype=np.float64) * unit_to_um) @ mat[:2, :2].T + mat[:2, 2], layer=p.layer, datatype=p.datatype)
                                 local_metal_polys[mn].append(gp)
                         st.remove(rn)
                         return
@@ -753,7 +768,7 @@ def precheck(
                     gbb = (float(pbb[0][0]), float(pbb[0][1]), float(pbb[1][0]), float(pbb[1][1]))
                     gp = p
                 else:
-                    pts = np.asarray(p.points, dtype=np.float64)
+                    pts = np.asarray(p.points, dtype=np.float64) * unit_to_um
                     gpts = pts @ mat[:2, :2].T + mat[:2, 2]
                     gbb = (float(gpts[:, 0].min()), float(gpts[:, 1].min()),
                            float(gpts[:, 0].max()), float(gpts[:, 1].max()))
@@ -771,7 +786,7 @@ def precheck(
                 rep = max(1, int(rf.repetition.size)) if (rf.repetition and rf.repetition.size > 1) else 1
                 sub_refs = ([rf.copy()] + rf.copy().apply_repetition()) if rep > 1 else [rf]
                 for sr in sub_refs:
-                    _collect_local_geom(rf.cell, mat @ _ref_affine_matrix(sr), st)
+                    _collect_local_geom(rf.cell, mat @ _ref_affine_matrix(sr, unit_to_um=unit_to_um), st)
             st.remove(rn)
 
         _collect_local_geom(top, np.eye(3, dtype=np.float64), set())
@@ -793,8 +808,38 @@ def precheck(
             if bbs:
                 via_bbs_by_name[vn] = np.asarray(bbs, dtype=np.float64)
 
-        # Audit each port's 3D connectivity!
+        # Pre-resolve each port's local metal island so we can distinguish legal inter-layer
+        # parallel-plate / MIM capacitors (two distinct ported plates overlapping capacitively in XY
+        # with no DC via between them) from genuinely broken floating pads!
+        resolved_port_islands: List[Optional[Tuple[gdstk.Polygon, Tuple[float, float, float, float]]]] = []
         for pname, px, py, mname, ld in ports_to_check:
+            if mname not in pp.conductors:
+                resolved_port_islands.append(None)
+                continue
+            m_polys = merged_local_metals.get(mname, [])
+            hit_isl = None
+            pt_arr = np.array([[px, py]], dtype=np.float64)
+            for mp in m_polys:
+                mbb = mp.bounding_box()
+                if mbb is None:
+                    continue
+                if mbb[0][0] - 0.5 <= px <= mbb[1][0] + 0.5 and mbb[0][1] - 0.5 <= py <= mbb[1][1] + 0.5:
+                    if bool(gdstk.inside(pt_arr, [mp])[0]):
+                        hit_isl = mp
+                        break
+                    if hit_isl is None:
+                        hit_isl = mp
+            if hit_isl is None:
+                resolved_port_islands.append(None)
+            else:
+                ibb0 = hit_isl.bounding_box()
+                resolved_port_islands.append((
+                    hit_isl,
+                    (float(ibb0[0][0]), float(ibb0[0][1]), float(ibb0[1][0]), float(ibb0[1][1])),
+                ))
+
+        # Audit each port's 3D connectivity!
+        for p_idx, (pname, px, py, mname, ld) in enumerate(ports_to_check):
             if mname not in pp.conductors:
                 item = PortCheckItem(
                     name=pname, xy_um=(round(px, 3), round(py, 3)), layer_name=mname, gds_ldt=ld,
@@ -805,22 +850,8 @@ def precheck(
                 floating_ports.append(item)
                 continue
 
-            m_polys = merged_local_metals.get(mname, [])
-            hit_island = None
-            pt_arr = np.array([[px, py]], dtype=np.float64)
-            for mp in m_polys:
-                mbb = mp.bounding_box()
-                if mbb is None:
-                    continue
-                if mbb[0][0] - 0.5 <= px <= mbb[1][0] + 0.5 and mbb[0][1] - 0.5 <= py <= mbb[1][1] + 0.5:
-                    if bool(gdstk.inside(pt_arr, [mp])[0]):
-                        hit_island = mp
-                        break
-                    # Fallback tolerance 0.5 um from edge
-                    if hit_island is None:
-                        hit_island = mp
-
-            if hit_island is None:
+            isl_rec = resolved_port_islands[p_idx]
+            if isl_rec is None:
                 item = PortCheckItem(
                     name=pname, xy_um=(round(px, 3), round(py, 3)), layer_name=mname, gds_ldt=ld,
                     status="MISSING_METAL", has_metal_at_port=False, n_connecting_vias=0,
@@ -830,9 +861,8 @@ def precheck(
                 floating_ports.append(item)
                 continue
 
+            hit_island, (ix0, iy0, ix1, iy1) = isl_rec
             # Check all .proc vias connecting `mname` to adjacent layers!
-            ibb = hit_island.bounding_box()
-            ix0, iy0, ix1, iy1 = float(ibb[0][0]), float(ibb[0][1]), float(ibb[1][0]), float(ibb[1][1])
             island_area = abs(float(hit_island.area()))
             island_span = max(ix1 - ix0, iy1 - iy0)
 
@@ -870,7 +900,58 @@ def precheck(
             # Note: a long continuous routing trace or inductor on M7/M8/M9 (span > 250 um or connected to circuit)
             # may legitimately have vias further away than 95 um, whereas an isolated bondpad on AP (span <= 200 um)
             # with 0 vias over an underlying metal9 pad is a definitive DC-open floating port!
-            is_isolated_pad = (n_vias_hit == 0) and (island_span <= 220.0) and (len(adj_metals_overlapping) > 0 or mname.lower() in ("ap", "al", "rdl", "pad"))
+            # Sidewall / narrow-line label warning (helps avoid edge-port vs centerline-label mismatch!)
+            has_explicit_pin_rect = any(
+                (bx0 - 0.5 <= px <= bx1 + 0.5 and by0 - 0.5 <= py <= by1 + 0.5)
+                for bx0, by0, bx1, by1 in pin_rects_by_metal.get(mname, ())
+            )
+            sw_warn = ""
+            if not has_explicit_pin_rect:
+                iw = max(ix1 - ix0, 0.0)
+                ih = max(iy1 - iy0, 0.0)
+                w_short = min(iw, ih)
+                l_long = max(iw, ih)
+                aspect = l_long / max(w_short, 1e-6)
+                if l_long >= 20.0 and (w_short <= 15.0 or aspect >= 3.0):
+                    if iw >= ih:
+                        d_end = min(abs(px - ix0), abs(ix1 - px))
+                        d_side = min(abs(py - iy0), abs(iy1 - py))
+                    else:
+                        d_end = min(abs(py - iy0), abs(iy1 - py))
+                        d_side = min(abs(px - ix0), abs(ix1 - px))
+                    near_sidewall = (d_end > max(1.5, 0.35 * w_short)) and (d_side <= max(1.5, 0.55 * w_short))
+                    if near_sidewall:
+                        loc_tag = "长侧壁/线内居中"
+                        sw_warn = (
+                            f"Port '{pname}' ({mname}, {w_short:.1f}x{l_long:.1f} um, L/W={aspect:.1f}, "
+                            f"d_end={d_end:.1f} um, d_side={d_side:.2f} um): "
+                            f"{loc_tag}文本标签且无显式端口矩形 (pin rect)，在不同端口边界语义下可能存在差异（建议使用显式 pin 矩形或按需启用 --equipotential-ports）。"
+                        )
+
+            # Distinguish legal inter-layer parallel-plate / MIM capacitors (two distinct ported plates
+            # overlapping capacitively in 2D XY with no DC via between them) from floating bondpads!
+            cap_coupled_ports: List[str] = []
+            if n_vias_hit == 0 and mname.lower() not in ("ap", "al", "rdl", "pad"):
+                for q_idx, (qname, _qx, _qy, qmname, _qld) in enumerate(ports_to_check):
+                    if q_idx == p_idx or qmname == mname:
+                        continue
+                    q_rec = resolved_port_islands[q_idx]
+                    if q_rec is None:
+                        continue
+                    q_island, (qx0, qy0, qx1, qy1) = q_rec
+                    if qx1 < ix0 or qx0 > ix1 or qy1 < iy0 or qy0 > iy1:
+                        continue
+                    ov_polys = gdstk.boolean([hit_island], [q_island], "and", precision=1e-4)
+                    ov_area = sum(abs(float(op.area())) for op in ov_polys) if ov_polys else 0.0
+                    if ov_area > 0.01:
+                        cap_coupled_ports.append(f"{qname}({qmname}, ov={ov_area:.1f}um^2)")
+
+            is_isolated_pad = (
+                (n_vias_hit == 0)
+                and (len(cap_coupled_ports) == 0)
+                and (island_span <= 220.0)
+                and (len(adj_metals_overlapping) > 0 or mname.lower() in ("ap", "al", "rdl", "pad"))
+            )
             if is_isolated_pad:
                 rec_target = adj_metals_overlapping[0] if adj_metals_overlapping else "underlying routing metal"
                 rec_msg = (
@@ -884,15 +965,33 @@ def precheck(
                     connected_vias=conn_vias, missing_vias=miss_vias,
                     overlapping_adjacent_metals=adj_metals_overlapping,
                     recommendation=rec_msg,
+                    sidewall_warning=sw_warn,
                 )
                 ports_checked.append(item)
                 floating_ports.append(item)
             else:
+                # Count how many ports share this exact same-layer metal island
+                same_isl_ports = 0
+                for q_idx, (_qname, _qx, _qy, qmname, _qld) in enumerate(ports_to_check):
+                    if qmname == mname and resolved_port_islands[q_idx] is not None:
+                        if resolved_port_islands[q_idx][0] is hit_island:
+                            same_isl_ports += 1
+                if cap_coupled_ports:
+                    cap_note = f"Inter-layer capacitive plate coupling detected with {cap_coupled_ports} (no DC via expected)."
+                elif n_vias_hit == 0 and same_isl_ports <= 1 and island_span <= 220.0:
+                    cap_note = (
+                        f"ISOLATED_PORT_NOTICE: Port '{pname}' on {mname} sits on a single-port DC-isolated island "
+                        f"(0 connecting vias, 0 inter-layer capacitive overlaps); verify intentional open/coplanar coupling."
+                    )
+                else:
+                    cap_note = ""
                 ports_checked.append(PortCheckItem(
                     name=pname, xy_um=(round(px, 3), round(py, 3)), layer_name=mname, gds_ldt=ld,
                     status="OK", has_metal_at_port=True, n_connecting_vias=n_vias_hit,
                     connected_vias=conn_vias, missing_vias=miss_vias,
                     overlapping_adjacent_metals=adj_metals_overlapping,
+                    recommendation=cap_note,
+                    sidewall_warning=sw_warn,
                 ))
 
     # ------------------------------------------------------------------------
@@ -901,6 +1000,22 @@ def precheck(
     blockers: List[str] = []
     warnings: List[str] = []
     recommendations: List[str] = []
+
+    if missing_requested_pins:
+        avail_sample = sorted(label_map.keys())[:10]
+        for mp_name in missing_requested_pins:
+            ports_checked.append(PortCheckItem(
+                name=mp_name, xy_um=(0.0, 0.0), layer_name="MISSING", gds_ldt=(-1, -1),
+                status="MISSING_LABEL", has_metal_at_port=False, n_connecting_vias=0,
+                recommendation=f"Requested port pin '{mp_name}' does not exist among GDS labels (available: {avail_sample}).",
+            ))
+        blockers.append(
+            f"Requested -p/--ports pin(s) not found in GDS labels: {missing_requested_pins} "
+            f"(available labels sample: {avail_sample})!"
+        )
+        recommendations.append(
+            "Verify exact case-sensitive GDS text label names via `openpeec check` and fix `-p/--ports`."
+        )
 
     if floating_ports:
         fp_names = [f"{fp.name}({fp.layer_name})" for fp in floating_ports[:8]]
@@ -928,6 +1043,23 @@ def precheck(
         recommendations.append(
             "Strip poly resistor cells (RPO/RH/PO) before EM extraction to prevent .proc low-R salicided poly from shorting bias/damping resistors."
         )
+
+    sidewall_ports = [p for p in ports_checked if p.sidewall_warning]
+    if sidewall_ports:
+        sw_names = [p.name for p in sidewall_ports[:6]]
+        warnings.append(
+            f"Narrow-line / long-sidewall text-label port(s) without explicit pin rectangle ({len(sidewall_ports)}): "
+            f"{sw_names} — 窄线居中/长侧壁无显式端口矩形标签，请注意侧壁边界端口定义差异。"
+        )
+        recommendations.append(
+            "For consistent port-boundary definition on narrow traces or long sidewalls, draw explicit pin rectangles on the pin layer "
+            "(or place labels precisely on the intended terminal edge)."
+        )
+
+    isolated_ok_ports = [p for p in ports_checked if p.status == "OK" and p.recommendation.startswith("ISOLATED_PORT_NOTICE:")]
+    if isolated_ok_ports:
+        for ip in isolated_ok_ports:
+            warnings.append(ip.recommendation)
 
     if dummy_polys_total > 0 or dummy_cells:
         warnings.append(
@@ -960,6 +1092,7 @@ def precheck(
             strip_active=strip_active, strip_resistors=strip_resistors,
             dummy_datatypes=set(dummy_dts_seen.keys()),
             cell_name=top.name,
+            gds_lib=lib,
         )
         cleaned_path = flt["out_gds_path"]
 
@@ -1073,7 +1206,7 @@ def precheck(
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
         prog="openpeec-precheck",
-        description="OpenPEEC v0.7.3 Pre-Simulation Layout Health Check",
+        description="OpenPEEC v0.7.5 Pre-Simulation Layout Health Check",
     )
     ap.add_argument("gds", help="Input GDSII file path")
     ap.add_argument("topcell", help="Top cell name (or 'AUTO')")

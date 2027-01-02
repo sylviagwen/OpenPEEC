@@ -5,7 +5,7 @@ Demo 04: Open-Source IHP SG13G2 Chip-Scale High-Bypass RF Frontend (0.3-15.0 GHz
   - Dual-stage TopMetal2 RF spiral matching inductors + shunt bias-feed to decoupled VDD bus
   - Grounded 7-layer perimeter sealring (480 x 507 um die)
 
-Demonstrates OpenPEEC v0.7.3 GPU Archetype MBF Bypass Compression + 2.5D ML-bbFMM v2.0 +
+Demonstrates OpenPEEC v0.7.5 GPU Archetype MBF Bypass Compression + 2.5D ML-bbFMM v2.0 +
 Strictly-Passive AFS on an open-source 64-bypass chip-scale RF frontend layout.
 """
 from __future__ import annotations
@@ -24,8 +24,10 @@ sys.path.insert(0, str(DEMO_DIR.parent))
 
 from _common import (  # noqa: E402
     STACKUP_DIR,
+    audit_demo_qa,
     audit_passivity_reciprocity,
     ensure_openpeec_importable,
+    write_demo_qa_json,
 )
 
 
@@ -103,10 +105,27 @@ def main() -> dict:
     peak_ram_gb = (ru.ru_maxrss / (1024.0 ** 3)) if sys.platform == "darwin" else (ru.ru_maxrss / (1024.0 ** 2))
     peak_vram_gb = float(res.get("peak_vram_gb", res.get("global_peak_vram_gb", 0.0)))
 
+    qa = audit_demo_qa(freqs_hz, res["S"], solver_res=res)
+    write_demo_qa_json(
+        out_snp,
+        qa,
+        extra={
+            "id": "demo_04_high_bypass_chip_scale",
+            "engine": engine,
+            "wall_s": round(wall_s, 2),
+            "peak_ram_gb": round(peak_ram_gb, 2),
+            "peak_vram_gb": round(peak_vram_gb, 2),
+        },
+    )
+
     print(
         f"[Demo 04 RESULT] engine={engine} | wall={wall_s:.2f}s | peak_RAM={peak_ram_gb:.2f} GB | "
-        f"peak_VRAM={peak_vram_gb:.2f} GB | sv_max={sv_max:.6f} | rec_max={rec_max:.1e}"
+        f"peak_VRAM={peak_vram_gb:.2f} GB | sv_raw={qa['sv_raw_max']} | rec_raw={qa['rec_raw_max']:.1e} | "
+        f"n_clamped={qa['n_clamped']}"
     )
+    if not qa["qa_passed"]:
+        print(f"[Demo 04 QA_FAIL] {qa['qa_failures']}", file=sys.stderr, flush=True)
+        raise SystemExit(3)
     return {
         "id": "demo_04_high_bypass_chip_scale",
         "engine": engine,
@@ -115,6 +134,7 @@ def main() -> dict:
         "peak_vram_gb": round(peak_vram_gb, 2),
         "sv_max": sv_max,
         "rec_max": rec_max,
+        "qa": qa,
     }
 
 

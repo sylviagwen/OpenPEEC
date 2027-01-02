@@ -1,5 +1,5 @@
 """
-Unified OpenPEEC Auto-Router (`inspect_gds` + `solve`) — v0.7.3.
+Unified OpenPEEC Auto-Router (`inspect_gds` + `solve`) — v0.7.5.
 
 Automatically inspects any GDSII layout (< 1 s) and dispatches to the optimal GPU engine
 without manual tuning, with optional universal strictly-passive Adaptive Frequency Sweep
@@ -21,6 +21,7 @@ import math
 import os
 import resource
 import time
+import warnings
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 import gdstk
 import numpy as np
@@ -31,7 +32,7 @@ from .discovery import discover_from_gds, DiscoveryResult
 from .mesher import build_gds_mesh
 from .mbf import solve_unit_cell_gpu
 from .solver_dense import estimate_dense_vram_gb, solve_mesh_dense_gpu
-from .solver_haca import solve_fullchip_haca, solve_mesh_haca_gpu
+from .solver_haca import solve_fullchip_haca, solve_mesh_haca_gpu, HACAFullWaveBackend
 from .solver_fmm import solve_fullchip_fmm, solve_mesh_fmm_gpu
 from .postprocess import resolve_touchstone_ports, write_touchstone_snp, audit_sparams
 from ._xp import cp, HAS_CUPY, FMM_GPU_REQUIRED_MSG
@@ -106,16 +107,18 @@ def inspect_gds(
     dense_dof_threshold: int = 36000,
     port_defs: Optional[Sequence[str]] = None,
     meta: Optional[dict] = None,
+    gds_lib: Optional[gdstk.Library] = None,
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
     if isinstance(pp, str):
         pp = load_process(pp)
-    lib = gdstk.read_gds(gds_path)
+    lib = gds_lib if gds_lib is not None else gdstk.read_gds(gds_path)
     top = _pick_top_cell(lib, cell_name)
     n_refs = len(top.references)
     n_polys, n_refs_expanded, n_labels, max_depth, has_vdd_label = _count_cell_tree(top)
 
     disc: Optional[DiscoveryResult] = None
+    discovery_error: Optional[str] = None
     n_caps = 0
     n_arch = 0
     n_global = 0
@@ -123,13 +126,22 @@ def inspect_gds(
     if n_polys >= 24 or n_refs >= 1:
         try:
             disc = discover_from_gds(
-                gds_path, pp, force_flattened=force_flattened, cell_name=top.name
+                gds_path, pp, force_flattened=force_flattened, cell_name=top.name, gds_lib=lib,
             )
             n_caps = len(disc.instances)
             n_arch = len(disc.archetypes)
             n_global = len(disc.global_rects)
             n_rf_moms = len(disc.rf_mom_instances)
-        except Exception:
+        except (FileNotFoundError, ValueError, TypeError):
+            raise
+        except Exception as exc:
+            # P1-27: Never silently swallow discovery exceptions; warn & expose in inspect metadata
+            discovery_error = f"{type(exc).__name__}: {exc}"
+            warnings.warn(
+                f"inspect_gds: discover_from_gds failed ({discovery_error}); falling back to non-repeating route.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
             disc = None
             n_caps = n_arch = n_global = n_rf_moms = 0
 
@@ -168,7 +180,9 @@ def inspect_gds(
         "est_dofs": est_dofs,
         "reason": reason,
         "inspect_s": round(time.perf_counter() - t0, 3),
+        "discovery_error": discovery_error,
         "_disc": disc,
+        "_lib": lib,
     }
 
 
@@ -183,20 +197,31 @@ def _wrap_afs_generic(
     max_rec_raw = 0.0
     max_rec_abs = 0.0
     max_sv_raw = 0.0
+    seen_gmres = False
+    any_gmres_failed = False
+    max_gmres_res = 0.0
 
     def _batch_cb(f_b: np.ndarray) -> np.ndarray:
         nonlocal last_meta, max_rec_raw, max_rec_abs, max_sv_raw
+        nonlocal seen_gmres, any_gmres_failed, max_gmres_res
         r = solve_batch_fn(f_b)
         last_meta = {k: v for k, v in r.items() if k not in ("S", "freqs_hz")}
         max_rec_raw = max(max_rec_raw, float(r.get("rec_raw_max", r.get("rec_max", 0.0)) or 0.0))
         max_rec_abs = max(max_rec_abs, float(r.get("rec_raw_abs", 0.0) or 0.0))
         max_sv_raw = max(max_sv_raw, float(r.get("sv_raw_max", r.get("sv_max", 0.0)) or 0.0))
+        if "gmres_converged" in r:
+            seen_gmres = True
+            if r["gmres_converged"] is False:
+                any_gmres_failed = True
+        if "gmres_max_res" in r and r["gmres_max_res"] is not None:
+            g_r = float(r["gmres_max_res"])
+            max_gmres_res = g_r if (not math.isfinite(g_r)) else max(max_gmres_res, g_r)
         return r["S"]
 
     akw = dict(afs_kw or {})
-    akw.setdefault("tol", 3e-3)
+    akw.setdefault("tol", 1e-3)
     akw.setdefault("min_samples", 6)
-    akw.setdefault("max_samples", 16)
+    akw.setdefault("max_samples", 24)
     akw.setdefault("verbose", verbose)
     afs_res = adaptive_frequency_sweep(
         lambda f_hz: _batch_cb(np.array([f_hz], dtype=np.float64))[0],
@@ -211,6 +236,9 @@ def _wrap_afs_generic(
     afs_info["rec_raw_abs"] = max(float(afs_info.get("rec_raw_abs", 0.0)), max_rec_abs)
     afs_info["rec_max"] = afs_info["rec_raw_max"]
     afs_info["sv_raw_max"] = max(float(afs_info.get("sv_raw_max", 0.0)), max_sv_raw)
+    if seen_gmres:
+        last_meta["gmres_converged"] = (not any_gmres_failed)
+        last_meta["gmres_max_res"] = max_gmres_res
     return afs_res["S"], afs_info, last_meta
 
 
@@ -232,7 +260,7 @@ def solve(
     vram_cap_gb: float = 13.5,
     z0: float = 50.0,
     precision: str = "auto",
-    fast_sweep: bool = True,
+    fast_sweep: Optional[bool] = None,
     afs: bool = False,
     afs_kw: Optional[dict] = None,
     green_workers: int = 4,
@@ -244,6 +272,7 @@ def solve(
     haca_kw: Optional[dict] = None,
     fmm_kw: Optional[dict] = None,
     verbose: bool = False,
+    gds_lib: Optional[gdstk.Library] = None,
 ) -> Dict[str, Any]:
     """
     Unified OpenPEEC Entry Point (Dense + H-ACA + FMM v2.0 + FullChip + Passive AFS).
@@ -261,6 +290,8 @@ def solve(
     """
     t_entry0 = time.perf_counter()
     freqs_arr = np.asarray(freqs_hz, dtype=np.float64)
+    # Honor afs=False / --no-afs strictly: disable ALL interpolation (including Dense AAA) unless fast_sweep=True is explicitly requested!
+    eff_fast_sweep = bool(afs) if fast_sweep is None else bool(fast_sweep)
     pdk_lbl = pdk_name or (meta.get("pdk") if meta else None) or os.path.splitext(os.path.basename(proc_path))[0]
     defs = def_files if def_files is not None else (meta.get("def_files", []) if meta else [])
     pp = parsed_proc if parsed_proc is not None else load_process(pdk_lbl, proc_path, def_files=defs)
@@ -270,7 +301,10 @@ def solve(
     info = inspect_gds(
         gds_path, pp, cell_name=cell_name, force_flattened=force_flattened,
         dense_dof_threshold=dense_dof_threshold, port_defs=port_defs, meta=meta,
+        gds_lib=gds_lib,
     )
+    lib_cached = info.get("_lib")
+    public_inspect = {k: v for k, v in info.items() if k not in ("_disc", "_lib")}
     if mode == "auto":
         route = info["recommended_mode"]
         sub_route = info["sub_route"]
@@ -301,32 +335,19 @@ def solve(
             fkw.setdefault("aca_tol_z", 1.5e-4)
             fkw.setdefault("aca_tol_p", 2.0e-4)
             fkw.setdefault("aca_max_rank", 18)
-        if afs and len(freqs_arr) > 6:
-            S_afs, afs_info, meta_last = _wrap_afs_generic(
-                lambda fb: solve_fullchip_haca(
-                    gds_path, port_defs, pp, fb,
-                    force_flattened=force_flattened, n_threads=n_threads, verbose=verbose,
-                    prediscovered=info.get("_disc"), z0=z0, **fkw,
-                ),
-                freqs_arr, afs_kw, verbose,
-            )
-            res = {**meta_last, "S": S_afs, "freqs_hz": freqs_arr, "afs_info": afs_info}
-            res["sv_max"] = afs_info["sv_max"]
-            res["sv_raw_max"] = afs_info["sv_raw_max"]
-            res["sv_interp_raw_max"] = afs_info.get("sv_interp_raw_max", afs_info["sv_raw_max"])
-            res["rec_max"] = afs_info["rec_raw_max"]
-            res["rec_raw_max"] = afs_info["rec_raw_max"]
-            res["rec_raw_abs"] = afs_info.get("rec_raw_abs", 0.0)
-            res["n_clamped"] = int(afs_info.get("n_clamped", 0))
-        else:
-            res = solve_fullchip_haca(
-                gds_path, port_defs, pp, freqs_arr,
-                force_flattened=force_flattened, n_threads=n_threads, verbose=verbose,
-                prediscovered=info.get("_disc"), z0=z0, **fkw,
-            )
+        # P2-6: Native AFS inside solve_fullchip_haca reuses mesh, cluster trees, and near-field caches!
+        res = solve_fullchip_haca(
+            gds_path, port_defs, pp, freqs_arr,
+            force_flattened=force_flattened, n_threads=fkw.pop("n_threads", n_threads),
+            verbose=fkw.pop("verbose", verbose),
+            prediscovered=info.get("_disc"),
+            gds_lib=lib_cached,
+            afs=fkw.pop("afs", afs), afs_kw=fkw.pop("afs_kw", afs_kw),
+            z0=z0, **fkw,
+        )
         res["route_selected"] = "fullchip"
         res["sub_route"] = sub_route
-        res["inspect_info"] = {k: v for k, v in info.items() if k != "_disc"}
+        res["inspect_info"] = public_inspect
         res["wall_s"] = round(time.perf_counter() - t_entry0, 3)
 
     elif route == "fmm" and sub_route == "fullchip_mbf_fmm":
@@ -336,11 +357,12 @@ def solve(
         res = solve_fullchip_fmm(
             gds_path, port_defs, pp, freqs_arr,
             force_flattened=force_flattened, n_threads=fkw.pop("n_threads", n_threads), verbose=eff_v,
-            prediscovered=info.get("_disc"), afs=fkw.pop("afs", afs), afs_kw=fkw.pop("afs_kw", afs_kw), z0=z0, **fkw,
+            prediscovered=info.get("_disc"), gds_lib=lib_cached,
+            afs=fkw.pop("afs", afs), afs_kw=fkw.pop("afs_kw", afs_kw), z0=z0, **fkw,
         )
         res["route_selected"] = "fmm"
         res["sub_route"] = sub_route
-        res["inspect_info"] = {k: v for k, v in info.items() if k != "_disc"}
+        res["inspect_info"] = public_inspect
         res["wall_s"] = round(time.perf_counter() - t_entry0, 3)
 
     # ------------------------------------------------------------------------
@@ -348,7 +370,11 @@ def solve(
     # ------------------------------------------------------------------------
     elif route == "dense" and sub_route == "mom_unit_dense":
         t_d0 = time.perf_counter()
-        disc = info.get("_disc") if info.get("_disc") is not None else discover_from_gds(gds_path, pp, force_flattened=True)
+        disc = (
+            info.get("_disc")
+            if info.get("_disc") is not None
+            else discover_from_gds(gds_path, pp, force_flattened=True, gds_lib=lib_cached)
+        )
         t_disc = time.perf_counter() - t_d0
         arch = next(iter(disc.archetypes.values()))
         # P0-16: Map GDS label coordinates into canonical archetype frame and forward port_defs!
@@ -398,10 +424,10 @@ def solve(
             **ures,
             "route_selected": "dense",
             "sub_route": "mom_unit_dense",
-            "inspect_info": {k: v for k, v in info.items() if k != "_disc"},
+            "inspect_info": public_inspect,
             "n_ports": S_arr.shape[1],
-            "sv_max": round(sv_max, 6),
-            "sv_raw_max": round(sv_raw_max, 6),
+            "sv_max": float(sv_max),
+            "sv_raw_max": float(sv_raw_max),
             "rec_max": float(rec_raw_max),
             "rec_raw_max": float(rec_raw_max),
             "rec_raw_abs": float(rec_raw_abs),
@@ -450,7 +476,7 @@ def solve(
                 cur_kw.setdefault("nt_thin", 2)
                 cur_kw.setdefault("independent_z", True)
         else:
-            if has_thick_metal and (not is_large_flat) and max_thick_um >= 2.5 and f_max_req >= 120e9:
+            if has_thick_metal and (not is_large_flat) and max_thick_um >= 2.5 and f_max_req >= 80e9:
                 cur_kw.setdefault("nt_thick", 5)
 
         if has_thick_metal:
@@ -460,8 +486,8 @@ def solve(
                 cur_kw["nt_thick"] = 2
             cur_kw.setdefault("adaptive_lanes", True)
         cur_kw.setdefault("rf_adaptive_refine", True)
-        # v7.2 Track B1: Enable Kramers-Kronig complex 2D half-layer skin whenever thick metal is present
-        use_half_skin = cur_kw.pop("use_half_skin", True if (has_thick_metal or max_thick_um >= 0.85) else False)
+        # P1-6: Per-filament Kramers-Kronig complex 2D half-layer skin enabled by default across all PDKs
+        use_half_skin = cur_kw.pop("use_half_skin", True)
 
         if route in ("haca", "fmm"):
             if info.get("n_rf_moms", 0) > 0:
@@ -474,7 +500,7 @@ def solve(
                 cur_kw.setdefault("nt_thin", 1)
                 cur_kw.setdefault("merge_vias", True)
                 cur_kw.setdefault("heal_slots_um", 5.0)
-        mesh = build_gds_mesh(gds_path, cname, pp, meta=meta, port_defs=port_defs, **cur_kw)
+        mesh = build_gds_mesh(gds_path, cname, pp, meta=meta, port_defs=port_defs, gds_lib=lib_cached, **cur_kw)
         nf, np_cnt, nn = len(mesh["filaments"]), len(mesh["panels"]), int(mesh["n_nodes"])
         n_mna = nf + np_cnt + nn
 
@@ -499,7 +525,7 @@ def solve(
             res["route_selected"] = "fmm"
             res["sub_route"] = sub_route
             res["gds_stats"] = mesh.get("gds_stats", {})
-            res["inspect_info"] = {k: v for k, v in info.items() if k != "_disc"}
+            res["inspect_info"] = public_inspect
             res["wall_s"] = round(time.perf_counter() - t_entry0, 3)
 
         elif route == "haca":
@@ -512,19 +538,16 @@ def solve(
                 hkw.setdefault("aca_tol_p", 5e-5)
                 hkw.setdefault("gmres_tol", 5e-7)
             hkw.setdefault("z0", z0)
-            if afs and len(freqs_arr) > 6:
-                res = _solve_mesh_haca_with_afs(
-                    mesh, pp, freqs_arr, port_defs=port_defs, n_threads=n_threads,
-                    afs_kw=afs_kw, verbose=verbose, haca_kw=hkw,
-                )
-            else:
-                res = solve_mesh_haca_gpu(
-                    mesh, pp, freqs_arr, port_defs=port_defs, n_threads=n_threads, verbose=verbose, **hkw
-                )
+            # P2-6: Native AFS inside solve_mesh_haca_gpu reuses cluster trees & near-field caches!
+            res = solve_mesh_haca_gpu(
+                mesh, pp, freqs_arr, port_defs=port_defs, n_threads=hkw.pop("n_threads", n_threads),
+                verbose=hkw.pop("verbose", verbose),
+                afs=hkw.pop("afs", afs), afs_kw=hkw.pop("afs_kw", afs_kw), **hkw,
+            )
             res["route_selected"] = "haca"
             res["sub_route"] = "pure_haca_rf_mom_mbf" if res.get("n_rf_moms_stamped", 0) > 0 else sub_route
             res["gds_stats"] = mesh.get("gds_stats", {})
-            res["inspect_info"] = {k: v for k, v in info.items() if k != "_disc"}
+            res["inspect_info"] = public_inspect
             res["wall_s"] = round(time.perf_counter() - t_entry0, 3)
 
         else:
@@ -542,20 +565,16 @@ def solve(
                     hkw.setdefault("aca_tol_p", 5e-5)
                     hkw.setdefault("gmres_tol", 5e-7)
                 hkw.setdefault("z0", z0)
-                if afs and len(freqs_arr) > 6:
-                    res = _solve_mesh_haca_with_afs(
-                        mesh, pp, freqs_arr, port_defs=port_defs, n_threads=n_threads,
-                        afs_kw=afs_kw, verbose=verbose, haca_kw=hkw,
-                    )
-                else:
-                    res = solve_mesh_haca_gpu(
-                        mesh, pp, freqs_arr, port_defs=port_defs, n_threads=n_threads, verbose=verbose, **hkw
-                    )
+                res = solve_mesh_haca_gpu(
+                    mesh, pp, freqs_arr, port_defs=port_defs, n_threads=hkw.pop("n_threads", n_threads),
+                    verbose=hkw.pop("verbose", verbose),
+                    afs=hkw.pop("afs", afs), afs_kw=hkw.pop("afs_kw", afs_kw), **hkw,
+                )
                 res["vram_coarsened"] = False
                 res["route_selected"] = "haca"
                 res["sub_route"] = "pure_haca_vram_upgrade"
                 res["gds_stats"] = mesh.get("gds_stats", {})
-                res["inspect_info"] = {k: v for k, v in info.items() if k != "_disc"}
+                res["inspect_info"] = public_inspect
                 res["wall_s"] = round(time.perf_counter() - t_entry0, 3)
             else:
                 if afs and len(freqs_arr) > 6:
@@ -567,9 +586,9 @@ def solve(
                         port_defs=port_defs, use_half_skin=use_half_skin, v5_passivity=True,
                     )
                     akw = dict(afs_kw or {})
-                    akw.setdefault("tol", 3e-3)
+                    akw.setdefault("tol", 1e-3)
                     akw.setdefault("min_samples", 6)
-                    akw.setdefault("max_samples", 16)
+                    akw.setdefault("max_samples", 24)
                     akw.setdefault("verbose", verbose)
                     afs_res = adaptive_frequency_sweep(
                         lambda f_hz: backend.solve_batch(np.array([f_hz], dtype=np.float64))[0],
@@ -592,6 +611,9 @@ def solve(
                         "rec_raw_abs": afs_info.get("rec_raw_abs", 0.0),
                         "max_reciprocity": afs_info["rec_raw_max"],
                         "n_clamped": int(afs_info.get("n_clamped", 0)),
+                        "clamped_freq_indices": list(afs_info.get("clamped_freq_indices", [])),
+                        "clamped_freqs_hz": list(afs_info.get("clamped_freqs_hz", [])),
+                        "n_exact_freqs": int(afs_info.get("n_samples", len(freqs_arr))),
                         "peak_vram_gb": round(float(cp.get_default_memory_pool().total_bytes() / (1024.0 ** 3)), 4),
                         "afs_info": afs_info,
                     }
@@ -599,13 +621,14 @@ def solve(
                 else:
                     res = solve_mesh_dense_gpu(
                         mesh, pp, freqs_arr, port_defs=port_defs, z0=z0, precision=precision,
-                        fast_sweep=fast_sweep, green_workers=green_workers, use_half_skin=use_half_skin,
+                        fast_sweep=eff_fast_sweep, green_workers=green_workers, use_half_skin=use_half_skin,
+                        accuracy=acc_tier, haca_fallback_kw=haca_kw,
                     )
                 res["vram_coarsened"] = False
                 res["route_selected"] = "haca" if res.get("fallback_from_dense") else "dense"
                 res["sub_route"] = "pure_haca_vram_upgrade" if res.get("fallback_from_dense") else sub_route
                 res["gds_stats"] = mesh.get("gds_stats", {})
-                res["inspect_info"] = {k: v for k, v in info.items() if k != "_disc"}
+                res["inspect_info"] = public_inspect
                 res["wall_s"] = round(time.perf_counter() - t_entry0, 3)
 
     res.setdefault("accuracy", str(accuracy or "standard").strip().lower())
@@ -613,7 +636,7 @@ def solve(
     res.setdefault("device_used", "gpu" if HAS_CUPY else "cpu")
     res.setdefault("peak_ram_gb", round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024.0 * 1024.0), 3))
     if out_snp:
-        write_touchstone_snp(out_snp, freqs_arr, res["S"], port_names=res.get("port_names"), z0=float(z0))
+        write_touchstone_snp(out_snp, freqs_arr, res["S"], port_names=res.get("port_names"), z0=float(z0), qa_meta=res)
         res["out_snp"] = os.path.abspath(out_snp)
     return res
 
@@ -628,21 +651,11 @@ def _solve_mesh_haca_with_afs(
     verbose: bool = False,
     haca_kw: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Helper invoking solve_mesh_haca_gpu with universal strictly-passive AFS."""
+    """Helper invoking solve_mesh_haca_gpu with native tree-reusing strictly-passive AFS (P2-6)."""
     hkw = dict(haca_kw or {})
-    S_afs, afs_info, meta_last = _wrap_afs_generic(
-        lambda fb: solve_mesh_haca_gpu(
-            mesh, pp, fb, port_defs=port_defs, n_threads=n_threads, verbose=verbose, **hkw
-        ),
-        freqs_arr, afs_kw, verbose,
+    return solve_mesh_haca_gpu(
+        mesh, pp, freqs_arr, port_defs=port_defs,
+        n_threads=hkw.pop("n_threads", n_threads),
+        verbose=hkw.pop("verbose", verbose),
+        afs=True, afs_kw=afs_kw, **hkw,
     )
-    out = {**meta_last, "S": S_afs, "freqs_hz": freqs_arr, "afs_info": afs_info}
-    out["sv_max"] = afs_info["sv_max"]
-    out["sv_raw_max"] = afs_info["sv_raw_max"]
-    out["sv_interp_raw_max"] = afs_info.get("sv_interp_raw_max", afs_info["sv_raw_max"])
-    out["rec_max"] = afs_info["rec_raw_max"]
-    out["rec_raw_max"] = afs_info["rec_raw_max"]
-    out["rec_raw_abs"] = afs_info.get("rec_raw_abs", 0.0)
-    out["max_reciprocity"] = afs_info["rec_raw_max"]
-    out["n_clamped"] = int(afs_info.get("n_clamped", 0))
-    return out
